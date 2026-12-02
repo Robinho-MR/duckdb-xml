@@ -23,7 +23,7 @@ use duckdb_ext::vector::{StringT, Vector};
 use duckdb_ext::{Error, Result};
 use xml_format::dom::{Document, NodeId, NodeKind, ParseOptions};
 use xml_format::escape::{escape_attribute, escape_text, unescape, EntityMap};
-use xml_format::infer::{finalize, Inferrer, MappingOptions, XmlType};
+use xml_format::infer::{finalize, Inferrer, MappingOptions, XmlType, MAX_DEPTH};
 use xml_format::xpath::{string_of, to_boolean, to_number, to_string, write_xml, XPath, XValue};
 
 use crate::builder::{Builder, ConvertContext, Strings, StructBuilder};
@@ -77,7 +77,11 @@ struct XPathLocal {
 }
 
 fn compile(path: &str, function: &str) -> Result<XPath> {
-    XPath::compile(path).map_err(|e| invalid(format!("{function}: invalid XPath expression '{path}': {e}")))
+    XPath::compile(path).map_err(|e| {
+        let shown: String = path.chars().take(80).collect();
+        let ellipsis = if shown.len() < path.len() { "..." } else { "" };
+        invalid(format!("{function}: invalid XPath expression '{shown}{ellipsis}': {e}"))
+    })
 }
 
 impl ScalarFunctionCallbacks for XPathFunction {
@@ -311,7 +315,10 @@ fn json_string(text: &str, out: &mut String) {
 
 /// An element as JSON: text for a text-only element, else an object of `@attributes`, children (arrays when
 /// repeated) and `#text`. This is the convention of xmltodict and most XML-to-JSON tools.
-fn element_json(doc: &Document, id: NodeId, out: &mut String) {
+fn element_json(doc: &Document, id: NodeId, out: &mut String, depth: usize) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(invalid("xml_to_json: elements are nested too deeply"));
+    }
     let attributes: Vec<(&str, &str)> = doc.attributes(id).collect();
     let mut groups: Vec<(&str, Vec<NodeId>)> = Vec::new();
     let mut text = String::new();
@@ -335,7 +342,7 @@ fn element_json(doc: &Document, id: NodeId, out: &mut String) {
         } else {
             json_string(text, out);
         }
-        return;
+        return Ok(());
     }
     out.push('{');
     let mut first = true;
@@ -356,14 +363,14 @@ fn element_json(doc: &Document, id: NodeId, out: &mut String) {
         json_string(name, out);
         out.push(':');
         if nodes.len() == 1 {
-            element_json(doc, nodes[0], out);
+            element_json(doc, nodes[0], out, depth + 1)?;
         } else {
             out.push('[');
             for (i, node) in nodes.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                element_json(doc, *node, out);
+                element_json(doc, *node, out, depth + 1)?;
             }
             out.push(']');
         }
@@ -374,6 +381,7 @@ fn element_json(doc: &Document, id: NodeId, out: &mut String) {
         json_string(text, out);
     }
     out.push('}');
+    Ok(())
 }
 
 fn type_name(factory: Factory, ty: &XmlType) -> Result<String> {
@@ -427,7 +435,7 @@ impl ScalarFunctionCallbacks for UnaryFunction {
                     local.out.push('{');
                     json_string(doc.name(root), &mut local.out);
                     local.out.push(':');
-                    element_json(doc, root, &mut local.out);
+                    element_json(doc, root, &mut local.out, 0)?;
                     local.out.push('}');
                 }
                 TextFunction::SchemaOf => {

@@ -67,7 +67,11 @@ pub struct XPath {
 impl XPath {
     pub fn compile(expr: &str) -> Result<XPath, String> {
         let tokens = lex(expr)?;
-        let mut parser = Parser { tokens, pos: 0 };
+        // Expressions are parsed and evaluated recursively: bound their size and nesting
+        if tokens.len() > MAX_TOKENS {
+            return Err(format!("the XPath expression is too long (more than {MAX_TOKENS} tokens)"));
+        }
+        let mut parser = Parser { tokens, pos: 0, depth: 0 };
         let mut parsed = parser.parse_expr()?;
         if parser.pos < parser.tokens.len() {
             return Err(format!("unexpected {} in XPath expression", parser.tokens[parser.pos].describe()));
@@ -800,9 +804,14 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // Parser
 
+const MAX_TOKENS: usize = 4096;
+const MAX_NESTING: usize = 128;
+
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    /// Nesting of the subexpression being parsed.
+    depth: usize,
 }
 
 fn descendant_or_self_step() -> Step {
@@ -843,7 +852,22 @@ impl Parser {
         }
     }
 
+    /// Runs `parse` one level deeper, failing past [`MAX_NESTING`].
+    fn nested(&mut self, parse: impl FnOnce(&mut Self) -> Result<Expr, String>) -> Result<Expr, String> {
+        if self.depth >= MAX_NESTING {
+            return Err(format!("the XPath expression nests more than {MAX_NESTING} deep"));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.nested(Self::parse_or)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_and()?;
         while self.eat(&Tok::Or) {
             left = Expr::Or(Box::new(left), Box::new(self.parse_and()?));
@@ -916,7 +940,7 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.eat(&Tok::Minus) {
-            return Ok(Expr::Neg(Box::new(self.parse_unary()?)));
+            return Ok(Expr::Neg(Box::new(self.nested(Self::parse_unary)?)));
         }
         let mut left = self.parse_path_expr()?;
         while self.eat(&Tok::Pipe) {

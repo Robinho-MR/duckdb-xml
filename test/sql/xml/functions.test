@@ -100,3 +100,29 @@ query I
 SELECT from_xml(to_xml({'_id': 7, 'name': 'n', 'v': [1.5, 2.5]}), '_id INT, name VARCHAR, v DOUBLE[]')
 ----
 {'_id': 7, 'name': n, 'v': [1.5, 2.5]}
+
+# Expressions and documents nested too deeply for recursion are errors, not crashes
+statement error
+SELECT xpath_string('<a/>', repeat('(', 1000) || '1' || repeat(')', 1000))
+----
+nests more than 128 deep
+
+statement error
+SELECT xpath_string('<a/>', repeat('-', 1000) || '1')
+----
+nests more than 128 deep
+
+statement error
+SELECT xpath_string('<a/>', repeat('1+', 5000) || '1')
+----
+too long
+
+statement error
+SELECT xml_to_json(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000))
+----
+nested too deeply
+
+query I
+SELECT xpath_count(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000), '//a')
+----
+100000

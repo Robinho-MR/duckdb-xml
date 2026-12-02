@@ -180,3 +180,34 @@ SELECT count(*) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT
 end tag </b> does not match <a>
 
 endloop
+
+# file row numbers in parallel: each range is numbered once the ranges before it are, from where their records end,
+# so they are exact even where the row tag appears inside comments, CDATA sections or other records
+foreach file tricky.xml notes.xml.gz nested_rows.xml streams.xml.bz2
+
+foreach buffer_size 4096 65536
+
+query I
+SELECT max(file_row_number) + 1 = count(*) AND count(*) > 100000
+FROM read_xml_objects('__TEST_DIR__/${file}', file_row_number=true, buffer_size=${buffer_size})
+----
+true
+
+query I
+SELECT count(*) FROM (
+	FROM read_xml_objects('__TEST_DIR__/${file}', file_row_number=true, buffer_size=${buffer_size})
+	EXCEPT
+	FROM read_xml_objects('__TEST_DIR__/${file}', file_row_number=true, parallel=false)
+)
+----
+0
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, ignore_errors=true, file_row_number=true)
+WHERE a = file_row_number
+----
+199600

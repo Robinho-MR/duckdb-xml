@@ -32,8 +32,8 @@ use crate::options::{parameters, ReadOptions};
 use crate::parser::{RecordError, RecordParser};
 use crate::schema::{logical_type_for, record_spec, StructSpec};
 use crate::source::{
-    open_stream, plan_parallel, reads_in_place, repair_range, Batch, BufferPool, DecodedStream, FileReader, LazyRange,
-    ParallelPlan, RangeInput, RangeOutcome, RangeValidator, RecordSource, SourceError,
+    open_stream, plan_parallel, reads_in_place, repair_range, split_range, Batch, BufferPool, DecodedStream,
+    FileReader, LazyRange, ParallelPlan, RangeInput, RangeOutcome, RangeValidator, RecordSource, SourceError,
 };
 
 /// The table function that reads one file into columns.
@@ -166,9 +166,30 @@ struct ParallelScan {
     /// Set when a thread stops with a range it did not finish (the query was cancelled, or needs no more rows):
     /// the ranges will never all be checked, so threads must not wait for that.
     abandoned: Arc<AtomicBool>,
+    /// With file row numbers: the ranges are numbered one after the other, each once the one before is.
+    numbering: Option<Mutex<Numbering>>,
+}
+
+/// How far the ranges of a scan with file row numbers are numbered.
+#[derive(Default)]
+struct Numbering {
+    /// The next range to number.
+    frontier: u64,
+    /// Where the next record starts, as the ranges numbered so far found it.
+    expected: Option<u64>,
+    /// The records of the ranges numbered so far.
+    records: u64,
 }
 
 impl ParallelScan {
+    /// The first range that is not checked (or numbered) yet.
+    fn frontier(&self) -> u64 {
+        match &self.numbering {
+            Some(numbering) => lock(numbering).frontier,
+            None => lock(&self.validator).frontier(),
+        }
+    }
+
     fn bounds(&self, range: u64) -> (u64, u64) {
         let start = self.plan.first_offset + range * self.range_size;
         (start, (start + self.range_size).min(self.input.size().unwrap_or(u64::MAX)))
@@ -311,7 +332,7 @@ impl TableFunctionCallbacks for XmlScan {
         let options = &bind_data.options;
         let wants_row_numbers = outputs.iter().any(|o| matches!(o, Output::FileRowNumber));
         let range_size = options.buffer_size as u64;
-        let parallel = if options.parallel && !wants_row_numbers {
+        let parallel = if options.parallel {
             let in_place = reads_in_place(
                 &bind_data.file,
                 bind_data.size,
@@ -355,6 +376,7 @@ impl TableFunctionCallbacks for XmlScan {
             repairs: Mutex::new(Vec::new()),
             pool: Arc::new(BufferPool::default()),
             abandoned: Arc::new(AtomicBool::new(false)),
+            numbering: wants_row_numbers.then(|| Mutex::new(Numbering::default())),
         });
         let global_state =
             GlobalState { source: Mutex::new(source), parallel, spec, outputs, consumed, failed: Mutex::new(None) };
@@ -394,9 +416,17 @@ impl TableFunctionCallbacks for XmlScan {
         let local = required(local_state, "local state")?;
         if let Some(range) = local.range.take() {
             let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
-            local.lazy = open_parallel_range(bind_data, global_state, parallel, range)?.map(|lazy| (range, lazy));
-            if local.lazy.is_none() {
-                return Ok(());
+            if parallel.numbering.is_some() {
+                local.batch = open_numbered_range(bind_data, global_state, parallel, range)?;
+                local.next_record = 0;
+                if local.batch.is_none() {
+                    return Ok(());
+                }
+            } else {
+                local.lazy = open_parallel_range(bind_data, global_state, parallel, range)?.map(|lazy| (range, lazy));
+                if local.lazy.is_none() {
+                    return Ok(());
+                }
             }
         }
         let capacity = output.capacity()?;
@@ -613,6 +643,68 @@ fn open_parallel_range(
     }
 }
 
+/// Splits a range of a scan with file row numbers into records, and numbers them once the ranges before are: when
+/// the range did not start where the one before says its next record starts, it is split again from there.
+fn open_numbered_range(
+    bind_data: &BindData,
+    global_state: &GlobalState,
+    parallel: &ParallelScan,
+    range: u64,
+) -> Result<Option<Batch>> {
+    let numbering = required(parallel.numbering.as_ref(), "numbering")?;
+    let (start, end) = parallel.bounds(range);
+    let max_record_size = bind_data.options.max_record_size;
+    let lenient = bind_data.options.skips_bad_records();
+    let split = |from: u64, exact: bool| {
+        split_range(&parallel.input, &parallel.plan, from, end, exact, lenient, max_record_size, &parallel.pool, range)
+    };
+    // Split ahead of the turn: usually the range did start at a record
+    let speculative = split(start, range == 0);
+    if parallel.input.size().is_some() {
+        global_state.consumed.fetch_add(end - start, Ordering::Relaxed);
+    }
+    loop {
+        if lock(numbering).frontier == range {
+            break;
+        }
+        if let Some(message) = lock(&global_state.failed).as_ref() {
+            return Err(Error::invalid_input(message.clone()));
+        }
+        if parallel.abandoned.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+    let mut numbering = lock(numbering);
+    let expected = numbering.expected;
+    let split = match (range, expected) {
+        (0, _) => speculative,
+        // The next record starts in this range
+        (_, Some(expected)) if expected < end => match speculative {
+            Ok((batch, outcome)) if outcome.first == Some(expected) => Ok((batch, outcome)),
+            _ => split(expected, true),
+        },
+        // The records of the ranges before reach past this one, or have ended
+        _ => Ok((None, RangeOutcome { first: None, next: expected })),
+    };
+    let (mut batch, outcome) = match split {
+        Ok(split) => split,
+        // As in a sequential scan: the rest of the file cannot be split into records
+        Err(_) if bind_data.options.skips_bad_records() => (None, RangeOutcome { first: None, next: None }),
+        Err(error) => return Err(fail(global_state, source_error(&bind_data.path, error).raw_message)),
+    };
+    if let Some(batch) = batch.as_mut() {
+        batch.first_record = Some(numbering.records);
+        numbering.records += batch.records.len() as u64;
+    }
+    numbering.expected = outcome.next;
+    numbering.frontier += 1;
+    let (frontier, _) = parallel.bounds(numbering.frontier);
+    drop(numbering);
+    parallel.input.release(frontier.saturating_sub(1 << 16));
+    Ok(batch)
+}
+
 /// An error reading a record of a parallel range may come from the range having started inside a record: finds the
 /// rest of the record starts of the range, and waits for the ranges before to be checked, to report that instead.
 fn confirm_range_error(
@@ -642,7 +734,7 @@ fn confirm_range_error(
             return split_error;
         }
     }
-    while lock(&parallel.validator).frontier() <= range {
+    while parallel.frontier() <= range {
         if lock(&global_state.failed).is_some() || parallel.abandoned.load(Ordering::Relaxed) {
             break;
         }
@@ -808,7 +900,7 @@ impl TableClaimBatchCallbacks for XmlScan {
         if let Some(parallel) = &global_state.parallel {
             loop {
                 // Read before taking a repair: repairs are queued before the frontier moves past their range
-                let frontier = lock(&parallel.validator).frontier();
+                let frontier = parallel.frontier();
                 if let Some(batch) = lock(&parallel.repairs).pop() {
                     local.batch = Some(batch);
                     local.next_record = 0;

@@ -708,12 +708,15 @@ fn grow(
 /// The records starting in `[start, end)` of the data. `exact` says that `start` is known to be the start of a
 /// record; otherwise the range starts at the first `<tag` in it.
 #[allow(clippy::too_many_arguments)]
+/// With `lenient`, malformed data ends the range after the records before it, instead of failing it.
+#[allow(clippy::too_many_arguments)]
 pub fn split_range(
     input: &RangeInput,
     plan: &ParallelPlan,
     start: u64,
     end: u64,
     exact: bool,
+    lenient: bool,
     max_record_size: usize,
     pool: &Arc<BufferPool>,
     index: u64,
@@ -747,6 +750,7 @@ pub fn split_range(
                 }
                 eof = input.ends_by(base + data.len() as u64)?;
             }
+            Err(_) if lenient => break None,
             Err(e) => return Err(SourceError::Malformed { offset: base + e.offset as u64, message: e.message }),
         }
     };
@@ -857,7 +861,7 @@ pub fn repair_range(
     if mismatch.expected >= end {
         return Ok(None);
     }
-    let (batch, outcome) = split_range(input, plan, mismatch.expected, end, true, max_record_size, pool, index)?;
+    let (batch, outcome) = split_range(input, plan, mismatch.expected, end, true, false, max_record_size, pool, index)?;
     let Some(first) = mismatch.outcome.first else {
         // The range produced nothing: everything it should have is missing
         return Ok(Some((batch, outcome.next)));

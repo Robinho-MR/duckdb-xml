@@ -93,8 +93,9 @@ streams, as pbzip2 and lbzip2 write them (and the writer below), are also decode
 every piece is checked against the one before it: when a piece started at a `<row_tag` that is inside a comment, a
 CDATA section or another record, the records it missed are read again, and when it produced records it should not
 have, the query fails rather than return them. That only happens when the row tag is nested in itself, where
-`parallel = false` reads the file sequentially. Scans of `file_row_number` are split by one thread and parsed by all of
-them.
+`parallel = false` reads the file sequentially. Scans of `file_row_number` are split in parallel too, and each piece is
+numbered once the pieces before it are, from where their records end, so the numbers are exact (and such scans also
+handle nested row tags).
 
 ## Functions
 

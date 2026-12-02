@@ -7,7 +7,7 @@
 //!
 //! The splitter is incremental: it works on a buffer that may end in the middle of a record, and reports how much of
 //! the buffer it is done with, so that the caller can read more and continue.
-use memchr::{memchr, memmem};
+use memchr::memmem;
 
 use crate::error::{XmlError, XmlResult};
 use crate::escape::EntityMap;

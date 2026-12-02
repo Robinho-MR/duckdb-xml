@@ -1,0 +1,151 @@
+//! Mutates sample documents and runs every part of the crate on them, checking for panics and that splitting a
+//! document in pieces finds what splitting it whole does: `cargo run --release --example fuzz -- [iterations]`
+use std::panic;
+
+use xml_format::dom::{Document, ParseOptions};
+use xml_format::escape::EntityMap;
+use xml_format::infer::{Inferrer, MappingOptions};
+use xml_format::records::{RecordSelector, RecordSplitter, Split};
+use xml_format::tokenizer::Tokenizer;
+use xml_format::xpath::XPath;
+
+const SEEDS: &[&str] = &[
+    r#"<?xml version="1.0"?><r><a x="1" y='2'>t<b/>&amp;&#65;</a><!-- c --><a><![CDATA[<x>]]></a></r>"#,
+    r#"<!DOCTYPE r [<!ENTITY e "v&amp;"><!ENTITY f "&e;&e;">]><r><row id="1"><v>&f;</v></row><row><v>2</v></row></r>"#,
+    r#"<ns:r xmlns:ns="u"><ns:row ns:a="1"><ns:v>1.5</ns:v><w>2020-01-01</w></ns:row><?pi x?><ns:row/></ns:r>"#,
+    "<r>\n  <row><l>1</l><l>2</l><s><t>x</t></s></row>\n  <row><l>3</l></row>\n</r>",
+];
+
+const PATHS: &[&str] = &["//a", "/r/*[1]/@x", "count(//row)", "sum(//l) div 2", "string(/*)", "//*[text()='t']/..", "name(//*[last()])"];
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+const PIECES: &[&[u8]] = &[b"<", b">", b"/", b"</a>", b"<a>", b"<row>", b"</row>", b"&", b";", b"&amp;", b"\"", b"'", b"<!--", b"-->", b"<![CDATA[", b"]]>", b"<?", b"?>", b"=", b" ", b"\r\n", b"\xff", b"\xc3", b"&#x10FFFF;", b"&#0;", b"&e;"];
+
+fn mutate(rng: &mut Rng, doc: &[u8]) -> Vec<u8> {
+    let mut out = doc.to_vec();
+    for _ in 0..1 + rng.below(4) {
+        let at = rng.below(out.len() + 1);
+        match rng.below(3) {
+            0 if !out.is_empty() => {
+                let len = rng.below(8).min(out.len() - at.min(out.len()));
+                out.drain(at.min(out.len())..at.min(out.len()) + len);
+            }
+            1 => {
+                let piece = PIECES[rng.below(PIECES.len())];
+                out.splice(at..at, piece.iter().copied());
+            }
+            _ => {
+                // Duplicate a slice
+                let from = rng.below(out.len());
+                let len = rng.below(16).min(out.len() - from);
+                let slice = out[from..from + len].to_vec();
+                out.splice(at..at, slice);
+            }
+        }
+    }
+    out
+}
+
+fn split_whole(doc: &[u8], selector: &RecordSelector) -> Result<Vec<Vec<u8>>, ()> {
+    let mut splitter = RecordSplitter::new(selector.clone(), false);
+    let mut pos = 0;
+    let mut out = Vec::new();
+    loop {
+        match splitter.next_record(doc, &mut pos, true) {
+            Ok(Split::Record { start, end }) => out.push(doc[start..end].to_vec()),
+            Ok(Split::End) => return Ok(out),
+            Ok(Split::NeedMore) => return Err(()),
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+/// Splits as a scan does, with the buffer growing by `step` bytes at a time.
+fn split_pieces(doc: &[u8], selector: &RecordSelector, step: usize) -> Result<Vec<Vec<u8>>, ()> {
+    let mut splitter = RecordSplitter::new(selector.clone(), false);
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut fed = 0;
+    let mut pos = 0;
+    let mut out = Vec::new();
+    loop {
+        let eof = fed == doc.len();
+        match splitter.next_record(&buffer, &mut pos, eof) {
+            Ok(Split::Record { start, end }) => out.push(buffer[start..end].to_vec()),
+            Ok(Split::End) => return Ok(out),
+            Ok(Split::NeedMore) => {
+                if eof {
+                    return Err(());
+                }
+                buffer.drain(..pos);
+                pos = 0;
+                let take = step.min(doc.len() - fed);
+                buffer.extend_from_slice(&doc[fed..fed + take]);
+                fed += take;
+            }
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+fn exercise(doc: &[u8], rng: &mut Rng) {
+    let mut tokenizer = Tokenizer::new(doc);
+    while let Ok(Some(_)) = tokenizer.next_token() {}
+    for selector in [RecordSelector::root_children(), RecordSelector::parse("row").unwrap(), RecordSelector::parse("//a").unwrap()] {
+        let whole = split_whole(doc, &selector);
+        let step = 1 + rng.below(40);
+        let pieces = split_pieces(doc, &selector, step);
+        if let (Ok(whole), Ok(pieces)) = (&whole, &pieces) {
+            assert_eq!(whole, pieces, "splitting in pieces of {step} differs for {:?}", String::from_utf8_lossy(doc));
+        }
+        if let Ok(records) = whole {
+            let mut inferrer = Inferrer::new(MappingOptions::default());
+            for record in records {
+                let _ = inferrer.add_record(&record, &EntityMap::default(), 0);
+            }
+        }
+    }
+    for keep_whitespace_text in [false, true] {
+        let options = ParseOptions { keep_whitespace_text, ..ParseOptions::default() };
+        if let Ok(document) = Document::parse(doc, &options) {
+            for path in PATHS {
+                let _ = XPath::compile(path).unwrap().evaluate(&document, document.root());
+            }
+            let mut out = String::new();
+            document.outer_xml(document.document_element(), &mut out);
+        }
+    }
+}
+
+fn main() {
+    let iterations: usize = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(200_000);
+    let mut rng = Rng(0x9E3779B97F4A7C15);
+    let mut failures = 0;
+    for i in 0..iterations {
+        let seed = SEEDS[i % SEEDS.len()].as_bytes();
+        let doc = mutate(&mut rng, seed);
+        let mut inner = Rng(rng.next() | 1);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| exercise(&doc, &mut inner)));
+        if result.is_err() {
+            failures += 1;
+            eprintln!("PANIC on input {:?}", String::from_utf8_lossy(&doc));
+            if failures > 5 {
+                break;
+            }
+        }
+    }
+    println!("{iterations} iterations, {failures} failures");
+}

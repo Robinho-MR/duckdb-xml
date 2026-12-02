@@ -658,10 +658,7 @@ pub fn append_text(
         }
         Kind::Other(_) => {
             let Builder::Values(b) = builder else { unreachable!() };
-            match cast_text(text, kind, context) {
-                Ok(value) => b.values.push(Some(value)),
-                Err(e) => return Err(e),
-            }
+            b.values.push(Some(cast_text(text, kind, context)?));
         }
         Kind::Struct(_) | Kind::List(_) | Kind::Map(_) => unreachable!("nested values are not converted from text"),
     }

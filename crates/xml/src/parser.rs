@@ -406,13 +406,12 @@ impl<'a> RecordParser<'a> {
                 }
                 json.push(b'[');
                 json.extend_from_within(field.key_end..field.end);
-                for j in i + 1..fields.len() {
-                    let other = fields[j];
+                for other in fields[i + 1..].iter_mut() {
                     if other.element && !other.done && json[other.key..other.key_end] == json[field.key..field.key_end]
                     {
                         json.push(b',');
                         json.extend_from_within(other.key_end..other.end);
-                        fields[j].done = true;
+                        other.done = true;
                     }
                 }
                 json.push(b']');
@@ -433,7 +432,6 @@ impl<'a> RecordParser<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Reads the attributes and child elements of an element into a MAP, by name. Text next to them is the value tag.
     #[allow(clippy::too_many_arguments)]
     fn map_element(
@@ -534,6 +532,7 @@ impl<'a> RecordParser<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn struct_element(
         &mut self,
         tokenizer: &mut Tokenizer<'_>,

@@ -96,7 +96,7 @@ fn names_match(pattern: &[u8], name: &[u8], ignore_namespaces: bool) -> bool {
 /// Whether the open elements `stack` (outermost first), plus `name`, match `steps`.
 fn path_matches(steps: &[PathStep], stack: &[Vec<u8>], name: &[u8], ignore_namespaces: bool) -> bool {
     fn step_matches(step: &PathStep, name: &[u8], ignore_namespaces: bool) -> bool {
-        step.name.as_deref().map_or(true, |pattern| names_match(pattern, name, ignore_namespaces))
+        step.name.as_deref().is_none_or(|pattern| names_match(pattern, name, ignore_namespaces))
     }
     // Backtracking match of the steps against the full path, last step against `name`
     fn matches(steps: &[PathStep], path: &[&[u8]], ignore_namespaces: bool) -> bool {

@@ -61,3 +61,32 @@ query I
 SELECT count(*) FROM read_xml('__TEST_DIR__/nested_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, parallel=false)
 ----
 200000
+
+# records that are malformed or do not convert, in ranges split in parallel
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i % 1000 = 7 THEN '<row><a>' || i || '</b></row>' WHEN i % 1000 = 9 THEN '<row><a>bad' || i || '</a></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/bad_rows.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+foreach parallel true false
+
+query III
+SELECT count(*), count(a), count(bad) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, corrupt_record_column='bad', parallel=${parallel})
+----
+200000	199600	400
+
+query II
+SELECT count(*), sum(a) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, ignore_errors=true, parallel=${parallel})
+----
+199600	19960096800
+
+statement error
+SELECT count(*) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, parallel=${parallel})
+----
+end tag </b> does not match <a>
+
+endloop

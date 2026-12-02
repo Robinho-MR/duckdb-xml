@@ -211,3 +211,61 @@ SELECT count(*) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT
 WHERE a = file_row_number
 ----
 199600
+
+# Inference over the whole file runs on several threads, with the result of a sequential one: fields in the order
+# they first appear, wherever that is
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT '<row a="' || i || '">' || CASE WHEN i = 150000 THEN '<late>x</late>' ELSE '' END || CASE WHEN i % 3 = 0 THEN '<b>' || i || '.5</b>' ELSE '' END || '<c>' || i || '</c>' || CASE WHEN i = 199999 THEN '<c>2</c><z k="1"/>' ELSE '' END || '</row>' FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/infer.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement ok
+SET threads=8
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('__TEST_DIR__/infer.xml', sample_size=-1, buffer_size=4096))
+----
+_a	BIGINT
+b	DOUBLE
+c	BIGINT[]
+late	VARCHAR
+z	STRUCT(_k BIGINT)
+
+statement ok
+SET threads=1
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('__TEST_DIR__/infer.xml', sample_size=-1, buffer_size=4096))
+----
+_a	BIGINT
+b	DOUBLE
+c	BIGINT[]
+late	VARCHAR
+z	STRUCT(_k BIGINT)
+
+statement ok
+SET threads=8
+
+# A record that is not well-formed is reported, or skipped
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i = 180000 THEN '<row><a x="1></a></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/infer_bad.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement error
+DESCRIBE FROM read_xml('__TEST_DIR__/infer_bad.xml', sample_size=-1, buffer_size=4096)
+----
+is not well-formed
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('__TEST_DIR__/infer_bad.xml', sample_size=-1, buffer_size=4096, ignore_errors=true))
+----
+a	BIGINT

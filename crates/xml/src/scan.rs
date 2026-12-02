@@ -25,7 +25,7 @@ use duckdb_ext::table_function::{
 use duckdb_ext::value::Value;
 use duckdb_ext::{Error, Result};
 use xml_format::dom::Document;
-use xml_format::infer::{record_columns, Inferrer};
+use xml_format::infer::{record_columns, Inferrer, MappingOptions, XmlType};
 use xml_format::records::element_end;
 use xml_format::validate::Validator;
 
@@ -132,36 +132,138 @@ fn xsd_columns(context: &Context, bind_data: &BindData, path: &str) -> Result<Ve
     Ok(columns)
 }
 
-/// Infers the columns of a file from a sample of its records.
-fn infer_columns(context: &Context, bind_data: &BindData) -> Result<Vec<(String, LogicalType)>> {
-    let options = &bind_data.options;
-    let mut source = open_source(bind_data, Arc::new(AtomicU64::new(0)))?;
-    let mut inferrer = Inferrer::new(options.mapping.clone());
-    let limit = options.sample_size.unwrap_or(usize::MAX);
-    'sample: while inferrer.records < limit {
-        let batch = match source.next_batch(limit - inferrer.records) {
-            Ok(Some(batch)) => batch,
-            Ok(None) => break,
-            // A sample that stops at a malformed spot is still a sample, when errors are ignored
-            Err(_) if options.skips_bad_records() && inferrer.records > 0 => break,
-            Err(e) => return Err(source_error(&bind_data.path, e)),
-        };
-        for &(start, end) in &batch.records {
-            let record = &batch.data[start as usize..end as usize];
-            if let Err(e) = inferrer.add_record(record, &batch.entities, (batch.base_offset + start as u64) as usize) {
-                if options.skips_bad_records() {
-                    continue;
-                }
-                return Err(Error::invalid_input(format!("XML: \"{}\" is not well-formed: {e}", bind_data.path)));
-            }
-            if inferrer.records >= limit {
-                break 'sample;
+/// Samples of at least this many records are inferred by several threads.
+const PARALLEL_INFERENCE_RECORDS: usize = 100_000;
+
+/// The threads DuckDB may use.
+fn thread_count(context: &Context) -> usize {
+    let setting = context.get_setting("threads").ok().flatten();
+    let threads = setting.and_then(|v| v.as_i64().ok()).and_then(|t| usize::try_from(t).ok());
+    threads.unwrap_or(1).clamp(1, 64)
+}
+
+/// What inferring a batch gave: its type, or the first record that is not well-formed.
+struct BatchInference {
+    index: u64,
+    record_type: XmlType,
+    error: Option<String>,
+}
+
+fn infer_batch(mapping: &MappingOptions, batch: &Batch, skip_bad: bool) -> BatchInference {
+    let mut inferrer = Inferrer::new(mapping.clone());
+    let mut error = None;
+    for &(start, end) in &batch.records {
+        let record = &batch.data[start as usize..end as usize];
+        if let Err(e) = inferrer.add_record(record, &batch.entities, (batch.base_offset + start as u64) as usize) {
+            if !skip_bad {
+                error = Some(e.to_string());
+                break;
             }
         }
     }
+    BatchInference { index: batch.index, record_type: inferrer.record_type, error }
+}
+
+/// Infers the type of the records of a file, from up to `limit` of them.
+fn infer_record_type(context: &Context, bind_data: &BindData, limit: usize) -> Result<XmlType> {
+    let options = &bind_data.options;
+    let mut source = open_source(bind_data, Arc::new(AtomicU64::new(0)))?;
+    let not_well_formed =
+        |e: String| Error::invalid_input(format!("XML: \"{}\" is not well-formed: {e}", bind_data.path));
+    let threads = thread_count(context);
+    if threads <= 1 || limit < PARALLEL_INFERENCE_RECORDS {
+        let mut inferrer = Inferrer::new(options.mapping.clone());
+        'sample: while inferrer.records < limit {
+            let batch = match source.next_batch(limit - inferrer.records) {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                // A sample that stops at a malformed spot is still a sample, when errors are ignored
+                Err(_) if options.skips_bad_records() && inferrer.records > 0 => break,
+                Err(e) => return Err(source_error(&bind_data.path, e)),
+            };
+            for &(start, end) in &batch.records {
+                let record = &batch.data[start as usize..end as usize];
+                let offset = (batch.base_offset + start as u64) as usize;
+                if let Err(e) = inferrer.add_record(record, &batch.entities, offset) {
+                    if options.skips_bad_records() {
+                        continue;
+                    }
+                    return Err(not_well_formed(e.to_string()));
+                }
+                if inferrer.records >= limit {
+                    break 'sample;
+                }
+            }
+        }
+        return Ok(inferrer.record_type);
+    }
+    // Batches are split off in order and inferred by a pool of threads; their types merge in file order, so the
+    // fields come in the order a sequential inference would give them
+    let skip_bad = options.skips_bad_records();
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Batch>(threads * 2);
+    let receiver = Mutex::new(receiver);
+    let results = Mutex::new(Vec::new());
+    let mapping = &options.mapping;
+    let split = std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let batch = match lock(&receiver).recv() {
+                    Ok(batch) => batch,
+                    Err(_) => return,
+                };
+                let inferred = infer_batch(mapping, &batch, skip_bad);
+                let failed = inferred.error.is_some();
+                lock(&results).push(inferred);
+                if failed {
+                    return;
+                }
+            });
+        }
+        let mut dispatched = 0;
+        let outcome = loop {
+            if dispatched >= limit {
+                break Ok(());
+            }
+            match source.next_batch(limit - dispatched) {
+                Ok(Some(batch)) => {
+                    dispatched += batch.records.len();
+                    if sender.send(batch).is_err() {
+                        break Ok(());
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(_) if skip_bad && dispatched > 0 => break Ok(()),
+                Err(e) => break Err(e),
+            }
+            // A thread that found a record that is not well-formed ends the sample
+            if !skip_bad && lock(&results).iter().any(|r: &BatchInference| r.error.is_some()) {
+                break Ok(());
+            }
+        };
+        drop(sender);
+        outcome
+    });
+    let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    results.sort_by_key(|r| r.index);
+    let mut record_type = XmlType::Null;
+    for result in results {
+        if let Some(error) = result.error {
+            return Err(not_well_formed(error));
+        }
+        record_type = xml_format::infer::merge(record_type, result.record_type, &mapping.value_tag);
+    }
+    split.map_err(|e| source_error(&bind_data.path, e))?;
+    Ok(record_type)
+}
+
+/// Infers the columns of a file from a sample of its records.
+fn infer_columns(context: &Context, bind_data: &BindData) -> Result<Vec<(String, LogicalType)>> {
+    let options = &bind_data.options;
+    let limit = options.sample_size.unwrap_or(usize::MAX);
+    let record_type = infer_record_type(context, bind_data, limit)?;
     let factory = context.factory();
     let mut columns = Vec::new();
-    for (name, ty) in record_columns(inferrer.record_type, &options.mapping) {
+    for (name, ty) in record_columns(record_type, &options.mapping) {
         let logical_type = match options.column_types.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
             Some((_, ty)) => ty.try_clone()?,
             None => logical_type_for(factory, &ty)?,

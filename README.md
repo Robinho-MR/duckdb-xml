@@ -84,7 +84,7 @@ FROM read_xml('books.xml', single_variant_column = 'book');
 | `columns` | | `{'name': 'TYPE', ...}`: the columns to read, instead of inferring them |
 | `column_types` | | `{'name': 'TYPE', ...}`: types for some of the inferred columns |
 | `auto_detect` | true | Infer the schema; without it, `columns` is required |
-| `sample_size` | 20480 | Records inference reads, -1 for all |
+| `sample_size` | 20480 | Records inference reads, -1 for all (samples of 100000 records and more are inferred by all threads) |
 | `all_varchar` | false | Infer every value as VARCHAR |
 | `prefer_decimal` | false | Infer numbers with a fractional part as DECIMAL (of their scale, at least 18 digits wide) rather than DOUBLE |
 | `attribute_prefix` | `_` | Prefix of attribute columns |

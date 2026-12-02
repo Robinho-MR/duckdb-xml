@@ -1,5 +1,5 @@
 # name: test/sql/xml/parallel.test_slow
-# description: threads splitting an uncompressed file themselves agree with a sequential split
+# description: threads splitting a file (or its decompressed stream) themselves agree with a sequential split
 # group: [xml]
 
 require xml
@@ -35,6 +35,59 @@ query III
 SELECT count(*), count(a), sum(a) FROM read_xml('__TEST_DIR__/tricky.xml', columns={'a': 'BIGINT', 'c': 'VARCHAR'}, buffer_size=4096, parallel=false)
 ----
 319801	319801	44999830198
+
+# compressed files are split the same way, by offsets of the decompressed stream
+statement ok
+COPY (FROM read_text('__TEST_DIR__/tricky.xml')) TO '__TEST_DIR__/tricky.xml.gz' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', COMPRESSION gzip)
+
+foreach file tricky.xml.gz
+
+foreach buffer_size 4096 65536 1000000
+
+query III
+SELECT count(*), count(a), sum(a) FROM read_xml('__TEST_DIR__/${file}', columns={'a': 'BIGINT', 'c': 'VARCHAR'}, buffer_size=${buffer_size})
+----
+319801	319801	44999830198
+
+endloop
+
+query I
+SELECT count(*) FROM (SELECT a, lag(a) OVER () AS prev FROM read_xml('__TEST_DIR__/${file}', columns={'a': 'BIGINT'}, row_tag='row', buffer_size=4096)) WHERE a < prev
+----
+0
+
+endloop
+
+# the records of the first buffer are all <note>s, and the ranges at the end hold none: every one of those is read
+# again from where the range before ended, which threads still running must not miss
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE
+		WHEN i < 1000 THEN '<note><a>-1</a></note>'
+		WHEN i < 200000 AND i % 10 = 0 THEN '<note><a>-1</a></note><row><a>' || i || '</a></row>'
+		ELSE '<row><a>' || i || '</a></row>'
+	END FROM range(220000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '<footer><a>-2</a></footer></root>'
+) TO '__TEST_DIR__/notes.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement ok
+COPY (FROM read_text('__TEST_DIR__/notes.xml')) TO '__TEST_DIR__/notes.xml.gz' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', COMPRESSION gzip)
+
+foreach file notes.xml notes.xml.gz
+
+loop i 0 5
+
+query II
+SELECT count(*), sum(a) FROM read_xml('__TEST_DIR__/${file}', columns={'a': 'BIGINT'}, buffer_size=4096)
+----
+239901	24199369598
+
+endloop
+
+endloop
 
 # insertion order is kept
 query I

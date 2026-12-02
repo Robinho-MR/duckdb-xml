@@ -64,7 +64,7 @@ element by name (for elements whose children vary); a VARCHAR column for an elem
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
 | `maximum_record_size` | 256 MiB | Bound of a record |
 | `buffer_size` | 4 MiB | Size of the reads, and of the pieces of a file the threads take |
-| `parallel` | true | Let threads split an uncompressed file themselves (see below) |
+| `parallel` | true | Let threads split a file themselves (see below) |
 
 Errors name the file, the record and the byte offset:
 
@@ -74,13 +74,14 @@ Conversion Error: XML: record 2 of "rows.xml" (at byte 39): could not convert "o
 
 ### Parallel reading
 
-An uncompressed UTF-8 file is cut into `buffer_size` pieces, and each thread finds the records of its piece itself,
-starting at the first `<row_tag` in it, like Spark's and Hadoop's XML input formats do. Unlike those, every piece is
-checked against the one before it: when a piece started at a `<row_tag` that is inside a comment, a CDATA section or
-another record, the records it missed are read again, and when it produced records it should not have, the query fails
-rather than return them. That only happens when the row tag is nested in itself, where `parallel = false` reads the file
-sequentially. Compressed files, other encodings and scans of `file_row_number` are split by one thread and parsed by
-all of them.
+A file is cut into `buffer_size` pieces, and each thread finds the records of its piece itself, starting at the first
+`<row_tag` in it, like Spark's and Hadoop's XML input formats do. Compressed files and other encodings are split the
+same way, by the offsets of the decoded document, which one thread decodes ahead of the others. Unlike those formats,
+every piece is checked against the one before it: when a piece started at a `<row_tag` that is inside a comment, a
+CDATA section or another record, the records it missed are read again, and when it produced records it should not
+have, the query fails rather than return them. That only happens when the row tag is nested in itself, where
+`parallel = false` reads the file sequentially. Scans of `file_row_number` are split by one thread and parsed by all of
+them.
 
 ## Functions
 

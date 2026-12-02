@@ -2,9 +2,10 @@
 //! decompression and transcoding to UTF-8, and are then cut into batches of whole records by the splitter.
 //!
 //! Splitting is sequential and cheap; the batches are parsed by the scanning threads in parallel.
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use duckdb_ext::file_system::File;
 use duckdb_ext::{Error, Result};
@@ -395,33 +396,29 @@ pub struct ParallelPlan {
     pub entities: Arc<EntityMap>,
 }
 
-/// Decides whether a file can be split in parallel, from its first buffer of records: an uncompressed UTF-8 file
-/// whose records all have one name, which only appears as the start of a record.
+/// Whether a file can be split in place, by byte offsets of the file itself: it is not compressed, and UTF-8.
+pub fn reads_in_place(file: &File, size: u64, path: &str, compression: Compression, encoding: Option<&str>) -> bool {
+    let mut head = vec![0u8; size.min(512) as usize];
+    if file.read_at(&mut head, 0).is_err() || compression.resolve(path, &head) != Compression::None {
+        return false;
+    }
+    if let Some(label) = encoding {
+        if !matches!(label.to_ascii_lowercase().as_str(), "auto" | "utf-8" | "utf8" | "ascii" | "us-ascii") {
+            return false;
+        }
+    }
+    matches!(detect(&head), Detected::Utf8 { .. })
+}
+
+/// Decides whether a document can be split in parallel, from its first buffer of records: its records all have one
+/// name, which only appears as the start of a record.
 pub fn plan_parallel(
-    file: &File,
-    size: u64,
-    path: &str,
-    compression: Compression,
-    encoding: Option<&str>,
     selector: &RecordSelector,
     ignore_namespaces: bool,
     mut source: RecordSource,
 ) -> Option<ParallelPlan> {
     let strict_siblings = *selector == RecordSelector::root_children();
     if !strict_siblings && !matches!(selector, RecordSelector::Tag(_)) {
-        return None;
-    }
-    let mut head = vec![0u8; size.min(512) as usize];
-    file.read_at(&mut head, 0).ok()?;
-    if compression.resolve(path, &head) != Compression::None {
-        return None;
-    }
-    if let Some(label) = encoding {
-        if !matches!(label.to_ascii_lowercase().as_str(), "auto" | "utf-8" | "utf8" | "ascii" | "us-ascii") {
-            return None;
-        }
-    }
-    if !matches!(detect(&head), Detected::Utf8 { .. }) {
         return None;
     }
     let batch = source.next_batch(usize::MAX).ok()??;
@@ -448,6 +445,183 @@ pub fn plan_parallel(
     })
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The bytes a parallel split reads ranges of: a file, read in place, or the decoded stream of a compressed or
+/// transcoded file, which is decoded once, in order, and kept for as long as ranges may still read it.
+pub enum RangeInput {
+    File { file: Arc<File>, size: u64 },
+    Stream(DecodedStream),
+}
+
+impl RangeInput {
+    /// Appends the bytes `[offset, offset + len)` to `out`, fewer at the end of the data.
+    pub fn read(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> std::result::Result<(), SourceError> {
+        match self {
+            RangeInput::File { file, size } => {
+                let end = (offset + len as u64).min(*size);
+                if end > offset {
+                    let old = out.len();
+                    out.resize(old + (end - offset) as usize, 0);
+                    file.read_at(&mut out[old..], offset).map_err(|e| SourceError::Io(e.raw_message))?;
+                }
+                Ok(())
+            }
+            RangeInput::Stream(stream) => stream.read(offset, len, out),
+        }
+    }
+
+    /// Whether the data ends at `offset` (or before).
+    pub fn ends_by(&self, offset: u64) -> std::result::Result<bool, SourceError> {
+        match self {
+            RangeInput::File { size, .. } => Ok(offset >= *size),
+            RangeInput::Stream(stream) => {
+                let (end, eof) = stream.ensure(offset + 1)?;
+                Ok(eof && offset >= end)
+            }
+        }
+    }
+
+    /// The size of the data, when it is known up front.
+    pub fn size(&self) -> Option<u64> {
+        match self {
+            RangeInput::File { size, .. } => Some(*size),
+            RangeInput::Stream(_) => None,
+        }
+    }
+
+    /// Lets go of the data before `offset`, which no range reads anymore.
+    pub fn release(&self, offset: u64) {
+        if let RangeInput::Stream(stream) = self {
+            stream.release(offset);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Chunks {
+    list: VecDeque<Arc<Vec<u8>>>,
+    /// Offset of the first chunk.
+    start: u64,
+    /// Offset past the last chunk.
+    end: u64,
+    eof: bool,
+    error: Option<String>,
+    spare: Vec<Vec<u8>>,
+}
+
+/// A stream decoded into chunks, for the ranges of a parallel split to read. One thread decodes at a time, while the
+/// others read what is decoded already.
+pub struct DecodedStream {
+    decoder: Mutex<Stream>,
+    chunks: Mutex<Chunks>,
+    chunk_size: usize,
+}
+
+impl DecodedStream {
+    pub fn new(stream: Stream, chunk_size: usize) -> Self {
+        DecodedStream { decoder: Mutex::new(stream), chunks: Mutex::new(Chunks::default()), chunk_size }
+    }
+
+    /// Decodes until the data reaches `target` or ends; returns how far it reaches, and whether it ends there.
+    fn ensure(&self, target: u64) -> std::result::Result<(u64, bool), SourceError> {
+        loop {
+            let mut buffer = {
+                let mut chunks = lock(&self.chunks);
+                if let Some(error) = &chunks.error {
+                    return Err(SourceError::Io(error.clone()));
+                }
+                if chunks.end >= target || chunks.eof {
+                    return Ok((chunks.end, chunks.eof));
+                }
+                chunks.spare.pop().unwrap_or_default()
+            };
+            let mut decoder = lock(&self.decoder);
+            {
+                // Another thread may have decoded it in the meantime
+                let mut chunks = lock(&self.chunks);
+                if chunks.end >= target || chunks.eof || chunks.error.is_some() {
+                    chunks.spare.push(buffer);
+                    continue;
+                }
+            }
+            buffer.clear();
+            buffer.resize(self.chunk_size, 0);
+            let mut filled = 0;
+            let mut eof = false;
+            while filled < buffer.len() {
+                match decoder.read(&mut buffer[filled..]) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        lock(&self.chunks).error = Some(e.to_string());
+                        return Err(SourceError::Io(e.to_string()));
+                    }
+                }
+            }
+            buffer.truncate(filled);
+            let mut chunks = lock(&self.chunks);
+            chunks.end += filled as u64;
+            chunks.eof = eof;
+            if filled > 0 {
+                chunks.list.push_back(Arc::new(buffer));
+            }
+        }
+    }
+
+    fn read(&self, offset: u64, len: usize, out: &mut Vec<u8>) -> std::result::Result<(), SourceError> {
+        self.ensure(offset + len as u64)?;
+        let mut pieces = Vec::new();
+        {
+            let chunks = lock(&self.chunks);
+            if offset < chunks.start {
+                return Err(SourceError::Io(format!("decoded data at byte {offset} is no longer kept")));
+            }
+            let end = (offset + len as u64).min(chunks.end);
+            let mut chunk_start = chunks.start;
+            for chunk in &chunks.list {
+                let chunk_end = chunk_start + chunk.len() as u64;
+                if chunk_start >= end {
+                    break;
+                }
+                if chunk_end > offset {
+                    let from = (offset.max(chunk_start) - chunk_start) as usize;
+                    let to = (end.min(chunk_end) - chunk_start) as usize;
+                    pieces.push((chunk.clone(), from, to));
+                }
+                chunk_start = chunk_end;
+            }
+        }
+        for (chunk, from, to) in pieces {
+            out.extend_from_slice(&chunk[from..to]);
+        }
+        Ok(())
+    }
+
+    fn release(&self, offset: u64) {
+        let mut chunks = lock(&self.chunks);
+        while let Some(first) = chunks.list.front() {
+            let len = first.len() as u64;
+            if chunks.start + len > offset {
+                break;
+            }
+            let first = chunks.list.pop_front().expect("a first chunk");
+            chunks.start += len;
+            if let Ok(buffer) = Arc::try_unwrap(first) {
+                if chunks.spare.len() < 4 {
+                    chunks.spare.push(buffer);
+                }
+            }
+        }
+    }
+}
+
 /// Where the records of a range start, as the range sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeOutcome {
@@ -458,34 +632,28 @@ pub struct RangeOutcome {
     pub next: Option<u64>,
 }
 
-/// The records starting in `[start, end)` of a file. `exact` says that `start` is known to be the start of a
-/// record; otherwise the range starts at the first `<tag` in it.
-pub fn split_range(
-    file: &File,
-    size: u64,
+/// How much a range reads before its start, to see whether its first candidate is inside markup that opens before.
+const LOOKBACK: u64 = 1 << 16;
+
+/// Reads the start of a range and finds its first record: `(base, data, first)`, with `first` relative to `base`.
+fn open_range(
+    input: &RangeInput,
     plan: &ParallelPlan,
     start: u64,
     end: u64,
     exact: bool,
-    max_record_size: usize,
     pool: &Arc<BufferPool>,
-    index: u64,
-) -> std::result::Result<(Option<Batch>, RangeOutcome), SourceError> {
-    let io = |e: Error| SourceError::Io(e.raw_message);
-    // A range that does not start at a known record reads a little before it too, to see whether its first
-    // candidate is inside markup that opens before the range
-    let lookback = if exact { 0 } else { (start - plan.first_offset).min(1 << 16) };
+) -> std::result::Result<(u64, Vec<u8>, Option<usize>), SourceError> {
+    let lookback = if exact { 0 } else { (start - plan.first_offset).min(LOOKBACK) };
     let base = start - lookback;
-    let read_end = |len: u64| (base + len).min(size);
     // A little past the range, for the last record of it
-    let mut data = pool.get((end - base) as usize + (1 << 16));
-    let mut loaded = read_end(end - base + (1 << 16));
-    data.resize((loaded - base) as usize, 0);
-    file.read_at(&mut data, base).map_err(io)?;
+    let len = (end - base + LOOKBACK) as usize;
+    let mut data = pool.get(len);
+    input.read(base, len, &mut data)?;
     let skip = lookback as usize;
-    let range_end = (end - base) as usize;
+    let range_end = ((end - base) as usize).min(data.len());
     let first = if exact {
-        Some(0)
+        (!data.is_empty()).then_some(0)
     } else {
         let mut from = 0;
         loop {
@@ -495,6 +663,43 @@ pub fn split_range(
             }
         }
     };
+    Ok((base, data, first))
+}
+
+/// Reads more of the data after `data`, which starts at `base`; false at its end.
+fn grow(
+    input: &RangeInput,
+    base: u64,
+    data: &mut Vec<u8>,
+    pos: usize,
+    max_record_size: usize,
+) -> std::result::Result<bool, SourceError> {
+    if data.len() - pos.min(data.len()) > max_record_size {
+        return Err(SourceError::Malformed {
+            offset: base + pos as u64,
+            message: format!("a record is larger than maximum_record_size ({max_record_size} bytes)"),
+        });
+    }
+    let old_len = data.len();
+    input.read(base + old_len as u64, old_len.max(1 << 20), data)?;
+    Ok(data.len() > old_len)
+}
+
+/// The records starting in `[start, end)` of the data. `exact` says that `start` is known to be the start of a
+/// record; otherwise the range starts at the first `<tag` in it.
+#[allow(clippy::too_many_arguments)]
+pub fn split_range(
+    input: &RangeInput,
+    plan: &ParallelPlan,
+    start: u64,
+    end: u64,
+    exact: bool,
+    max_record_size: usize,
+    pool: &Arc<BufferPool>,
+    index: u64,
+) -> std::result::Result<(Option<Batch>, RangeOutcome), SourceError> {
+    let (base, mut data, first) = open_range(input, plan, start, end, exact, pool)?;
+    let range_end = (end - base) as usize;
     let Some(first) = first else {
         pool.put(data);
         return Ok((None, RangeOutcome { first: None, next: None }));
@@ -502,8 +707,8 @@ pub fn split_range(
     let mut splitter = RecordSplitter::fragment(plan.tag.clone(), plan.ignore_namespaces, plan.strict_siblings);
     let mut records = Vec::new();
     let mut pos = first;
+    let mut eof = input.ends_by(base + data.len() as u64)?;
     let next = loop {
-        let eof = loaded == size;
         match splitter.next_record(&data, &mut pos, eof) {
             Ok(Split::Record { start: record_start, end: record_end }) => {
                 if record_start >= range_end {
@@ -516,18 +721,11 @@ pub fn split_range(
                 if eof {
                     break None;
                 }
-                if data.len() - pos.min(data.len()) > max_record_size {
-                    return Err(SourceError::Malformed {
-                        offset: base + pos as u64,
-                        message: format!("a record is larger than maximum_record_size ({max_record_size} bytes)"),
-                    });
+                if !grow(input, base, &mut data, pos, max_record_size)? {
+                    eof = true;
+                    continue;
                 }
-                let grow = (data.len() as u64).max(1 << 20);
-                let new_loaded = read_end(loaded - base + grow);
-                let old_len = data.len();
-                data.resize((new_loaded - base) as usize, 0);
-                file.read_at(&mut data[old_len..], loaded).map_err(io)?;
-                loaded = new_loaded;
+                eof = input.ends_by(base + data.len() as u64)?;
             }
             Err(e) => return Err(SourceError::Malformed { offset: base + e.offset as u64, message: e.message }),
         }
@@ -569,6 +767,11 @@ pub struct RangeValidator {
 }
 
 impl RangeValidator {
+    /// The first range not checked yet.
+    pub fn frontier(&self) -> u64 {
+        self.frontier
+    }
+
     /// Records the outcome of range `index`, and checks the ranges that can be checked now; `ends` gives the end of
     /// a range. Stops at the first range that disagrees, which [`RangeValidator::resolve`] continues from.
     pub fn add(
@@ -621,9 +824,9 @@ impl RangeValidator {
 /// range were already produced from its own start, so this only works when that start was a real record start too:
 /// then the records between the two starts are what the range missed, which this returns. `None` when the range
 /// produced records it should not have.
+#[allow(clippy::too_many_arguments)]
 pub fn repair_range(
-    file: &File,
-    size: u64,
+    input: &RangeInput,
     plan: &ParallelPlan,
     mismatch: &Mismatch,
     end: u64,
@@ -634,7 +837,7 @@ pub fn repair_range(
     if mismatch.expected >= end {
         return Ok(None);
     }
-    let (batch, outcome) = split_range(file, size, plan, mismatch.expected, end, true, max_record_size, pool, index)?;
+    let (batch, outcome) = split_range(input, plan, mismatch.expected, end, true, max_record_size, pool, index)?;
     let Some(first) = mismatch.outcome.first else {
         // The range produced nothing: everything it should have is missing
         return Ok(Some((batch, outcome.next)));
@@ -654,7 +857,7 @@ pub fn repair_range(
 /// twice.
 pub struct LazyRange {
     pub data: Vec<u8>,
-    /// Offset of `data` in the file.
+    /// Offset of `data` in the decoded document.
     pub base: u64,
     /// The position in `data` up to which the records of the range start.
     range_end: usize,
@@ -664,8 +867,9 @@ pub struct LazyRange {
     first: u64,
     /// Where the first record after the range starts, once the range is done.
     next: Option<Option<u64>>,
-    file: Arc<File>,
-    size: u64,
+    /// Whether `data` reaches the end of the document.
+    eof: bool,
+    input: Arc<RangeInput>,
     max_record_size: usize,
     pool: Arc<BufferPool>,
     pub entities: Arc<EntityMap>,
@@ -680,10 +884,8 @@ impl Drop for LazyRange {
 impl LazyRange {
     /// Opens range `[start, end)`; `None` with the outcome when no record starts in it. `exact` says that `start` is
     /// known to be the start of a record.
-    #[allow(clippy::too_many_arguments)]
     pub fn open(
-        file: &Arc<File>,
-        size: u64,
+        input: &Arc<RangeInput>,
         plan: &ParallelPlan,
         start: u64,
         end: u64,
@@ -691,68 +893,40 @@ impl LazyRange {
         max_record_size: usize,
         pool: &Arc<BufferPool>,
     ) -> std::result::Result<std::result::Result<LazyRange, RangeOutcome>, SourceError> {
-        let io = |e: Error| SourceError::Io(e.raw_message);
-        let lookback = if exact { 0 } else { (start - plan.first_offset).min(1 << 16) };
-        let base = start - lookback;
-        let loaded = (end + (1 << 16)).min(size);
-        let mut data = pool.get((loaded - base) as usize);
-        data.resize((loaded - base) as usize, 0);
-        file.read_at(&mut data, base).map_err(io)?;
-        let skip = lookback as usize;
-        let range_end = (end - base) as usize;
-        let first = if exact {
-            Some(0)
-        } else {
-            let mut from = 0;
-            loop {
-                match find_start_tag_outside_markup(&data[from..], &plan.tag).map(|at| from + at) {
-                    Some(at) if at < skip => from = at + 1,
-                    other => break other.filter(|&at| at < range_end),
-                }
-            }
-        };
+        let (base, data, first) = open_range(input, plan, start, end, exact, pool)?;
         let Some(first) = first else {
             pool.put(data);
             return Ok(Err(RangeOutcome { first: None, next: None }));
         };
+        let eof = input.ends_by(base + data.len() as u64)?;
         let splitter =
             RecordSplitter::fragment(plan.tag.clone(), plan.ignore_namespaces, plan.strict_siblings).starts_only();
         Ok(Ok(LazyRange {
             data,
             base,
-            range_end,
+            range_end: (end - base) as usize,
             pos: first,
             splitter,
             first: base + first as u64,
             next: None,
-            file: file.clone(),
-            size,
+            eof,
+            input: input.clone(),
             max_record_size,
             pool: pool.clone(),
             entities: plan.entities.clone(),
         }))
     }
 
-    fn at_eof(&self) -> bool {
-        self.base + self.data.len() as u64 >= self.size
-    }
-
-    /// Reads more of the file; false at its end.
+    /// Reads more of the document; false at its end.
     pub fn grow(&mut self) -> std::result::Result<bool, SourceError> {
-        if self.at_eof() {
+        if self.eof {
             return Ok(false);
         }
-        if self.data.len() - self.pos.min(self.data.len()) > self.max_record_size {
-            return Err(SourceError::Malformed {
-                offset: self.base + self.pos as u64,
-                message: format!("a record is larger than maximum_record_size ({} bytes)", self.max_record_size),
-            });
+        if !grow(&self.input, self.base, &mut self.data, self.pos, self.max_record_size)? {
+            self.eof = true;
+            return Ok(false);
         }
-        let loaded = self.base + self.data.len() as u64;
-        let grow = (self.data.len() as u64).max(1 << 20).min(self.size - loaded);
-        let old_len = self.data.len();
-        self.data.resize(old_len + grow as usize, 0);
-        self.file.read_at(&mut self.data[old_len..], loaded).map_err(|e| SourceError::Io(e.raw_message))?;
+        self.eof = self.input.ends_by(self.base + self.data.len() as u64)?;
         Ok(true)
     }
 
@@ -763,8 +937,7 @@ impl LazyRange {
             return Ok(None);
         }
         loop {
-            let eof = self.at_eof();
-            match self.splitter.next_record(&self.data, &mut self.pos, eof) {
+            match self.splitter.next_record(&self.data, &mut self.pos, self.eof) {
                 Ok(Split::Record { start, .. }) => {
                     if start >= self.range_end {
                         self.next = Some(Some(self.base + start as u64));

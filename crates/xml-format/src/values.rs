@@ -44,7 +44,7 @@ impl Primitive {
             (BigInt, Decimal { width, scale }) => decimal((width - scale).max(19), scale),
             (HugeInt | Decimal { .. }, Double) | (HugeInt, Decimal { .. }) => Double,
             (BigInt, HugeInt) => HugeInt,
-            (BigInt | HugeInt, Double) => Double,
+            (BigInt, Double) => Double,
             (Date, Timestamp) => Timestamp,
             (Date | Timestamp, TimestampTz) => TimestampTz,
             _ => Varchar,

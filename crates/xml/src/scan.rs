@@ -6,7 +6,7 @@
 //!
 //! Within a file, one thread at a time reads the next buffer and cuts it into whole records (see
 //! [`crate::source`]); the parsing and conversion of the records, which is most of the work, runs on all of them.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use duckdb_ext::bind_arguments::BindArgument;
@@ -32,8 +32,8 @@ use crate::options::{parameters, ReadOptions};
 use crate::parser::{RecordError, RecordParser};
 use crate::schema::{logical_type_for, record_spec, StructSpec};
 use crate::source::{
-    open_stream, plan_parallel, repair_range, Batch, BufferPool, FileReader, LazyRange, ParallelPlan, RangeOutcome,
-    RangeValidator, RecordSource, SourceError,
+    open_stream, plan_parallel, reads_in_place, repair_range, Batch, BufferPool, DecodedStream, FileReader, LazyRange,
+    ParallelPlan, RangeInput, RangeOutcome, RangeValidator, RecordSource, SourceError,
 };
 
 /// The table function that reads one file into columns.
@@ -148,22 +148,30 @@ enum Output {
     FileRowNumber,
 }
 
+/// How many ranges of a decoded stream threads may take beyond the first one not checked yet.
+const MAX_RANGES_AHEAD: u64 = 48;
+
 /// A file split into byte ranges, which the threads cut into records themselves.
 struct ParallelScan {
     plan: ParallelPlan,
-    ranges: u64,
+    input: Arc<RangeInput>,
+    /// The number of ranges, when the size of the data is known.
+    ranges: Option<u64>,
     range_size: u64,
     next_range: Mutex<u64>,
     validator: Mutex<RangeValidator>,
     /// Records ranges missed, for any thread to produce.
     repairs: Mutex<Vec<Batch>>,
     pool: Arc<BufferPool>,
+    /// Set when a thread stops with a range it did not finish (the query was cancelled, or needs no more rows):
+    /// the ranges will never all be checked, so threads must not wait for that.
+    abandoned: Arc<AtomicBool>,
 }
 
 impl ParallelScan {
-    fn bounds(&self, size: u64, range: u64) -> (u64, u64) {
+    fn bounds(&self, range: u64) -> (u64, u64) {
         let start = self.plan.first_offset + range * self.range_size;
-        (start, (start + self.range_size).min(size))
+        (start, (start + self.range_size).min(self.input.size().unwrap_or(u64::MAX)))
     }
 }
 
@@ -190,6 +198,17 @@ pub struct LocalState {
     row_numbers: Vec<i64>,
     /// For each output row, the record when it could not be read (with a corrupt record column).
     corrupt: Vec<Option<(u32, u32)>>,
+    /// The abandoned flag of a parallel scan.
+    abandoned: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for LocalState {
+    fn drop(&mut self) {
+        let unfinished = self.range.is_some() || self.lazy.as_ref().is_some_and(|(_, lazy)| !lazy.is_done());
+        if let (true, Some(abandoned)) = (unfinished, &self.abandoned) {
+            abandoned.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 struct XmlScan {
@@ -285,28 +304,50 @@ impl TableFunctionCallbacks for XmlScan {
         let options = &bind_data.options;
         let wants_row_numbers = outputs.iter().any(|o| matches!(o, Output::FileRowNumber));
         let range_size = options.buffer_size as u64;
-        let parallel = if options.parallel && !wants_row_numbers && bind_data.size >= 2 * range_size {
-            plan_parallel(
+        let parallel = if options.parallel && !wants_row_numbers {
+            let in_place = reads_in_place(
                 &bind_data.file,
                 bind_data.size,
                 &bind_data.path,
                 options.compression,
                 options.encoding.as_deref(),
-                &options.selector,
-                options.mapping.ignore_namespaces,
-                open_source(bind_data, Arc::new(AtomicU64::new(0)))?,
-            )
+            );
+            // A compressed file decodes to several times its size
+            let large = bind_data.size >= if in_place { 2 * range_size } else { range_size / 4 };
+            let plan = if large {
+                plan_parallel(
+                    &options.selector,
+                    options.mapping.ignore_namespaces,
+                    open_source(bind_data, Arc::new(AtomicU64::new(0)))?,
+                )
+            } else {
+                None
+            };
+            match plan {
+                Some(plan) if in_place => {
+                    Some((plan, RangeInput::File { file: bind_data.file.clone(), size: bind_data.size }))
+                }
+                Some(plan) => {
+                    let reader = FileReader::new(bind_data.file.clone(), bind_data.size, consumed.clone());
+                    let stream =
+                        open_stream(reader, &bind_data.path, options.compression, options.encoding.as_deref())?;
+                    Some((plan, RangeInput::Stream(DecodedStream::new(stream, range_size as usize))))
+                }
+                None => None,
+            }
         } else {
             None
         };
-        let parallel = parallel.map(|plan| ParallelScan {
-            ranges: (bind_data.size - plan.first_offset).div_ceil(range_size),
+        let parallel = parallel.map(|(plan, input)| ParallelScan {
+            ranges: input.size().map(|size| (size - plan.first_offset).div_ceil(range_size)),
+            input: Arc::new(input),
             plan,
             range_size,
             next_range: Mutex::new(0),
             validator: Mutex::new(RangeValidator::default()),
             repairs: Mutex::new(Vec::new()),
             pool: Arc::new(BufferPool::default()),
+            abandoned: Arc::new(AtomicBool::new(false)),
         });
         let global_state =
             GlobalState { source: Mutex::new(source), parallel, spec, outputs, consumed, failed: Mutex::new(None) };
@@ -329,6 +370,7 @@ impl TableFunctionCallbacks for XmlScan {
             builder: StructBuilder::new(&global_state.spec),
             row_numbers: Vec::new(),
             corrupt: Vec::new(),
+            abandoned: global_state.parallel.as_ref().map(|p| p.abandoned.clone()),
         }))
     }
 
@@ -525,10 +567,9 @@ fn open_parallel_range(
     parallel: &ParallelScan,
     range: u64,
 ) -> Result<Option<LazyRange>> {
-    let (start, end) = parallel.bounds(bind_data.size, range);
+    let (start, end) = parallel.bounds(range);
     let opened = LazyRange::open(
-        &bind_data.file,
-        bind_data.size,
+        &parallel.input,
         &parallel.plan,
         start,
         end,
@@ -536,7 +577,10 @@ fn open_parallel_range(
         bind_data.options.max_record_size,
         &parallel.pool,
     );
-    global_state.consumed.fetch_add(end - start, Ordering::Relaxed);
+    if parallel.input.size().is_some() {
+        // A decoded stream counts what it reads itself
+        global_state.consumed.fetch_add(end - start, Ordering::Relaxed);
+    }
     match opened {
         Ok(Ok(lazy)) => Ok(Some(lazy)),
         Ok(Err(outcome)) => {
@@ -555,14 +599,13 @@ fn check_range(
     range: u64,
     outcome: RangeOutcome,
 ) -> Result<()> {
-    let ends = |r| parallel.bounds(bind_data.size, r).1;
+    let ends = |r| parallel.bounds(r).1;
     let mut validator = lock(&parallel.validator);
     let mut checked = validator.add(range, outcome, ends);
     while let Err(mismatch) = checked {
         let end = ends(mismatch.range);
         let repaired = repair_range(
-            &bind_data.file,
-            bind_data.size,
+            &parallel.input,
             &parallel.plan,
             &mismatch,
             end,
@@ -588,6 +631,9 @@ fn check_range(
         }
         checked = validator.resolve(next, ends);
     }
+    // Ranges from the frontier on, and repairs, only read from there on (and a little before)
+    let (frontier, _) = parallel.bounds(validator.frontier());
+    parallel.input.release(frontier.saturating_sub(1 << 16));
     Ok(())
 }
 
@@ -691,22 +737,57 @@ impl TableClaimBatchCallbacks for XmlScan {
         let global_state = required(global_state, "global state")?;
         let local = required(local_state, "local state")?;
         local.batch = None;
+        // A range that is done: whatever is claimed next replaces it
+        local.lazy = None;
         if let Some(message) = lock(&global_state.failed).as_ref() {
             return Err(Error::invalid_input(message.clone()));
         }
         if let Some(parallel) = &global_state.parallel {
-            if let Some(batch) = lock(&parallel.repairs).pop() {
-                local.batch = Some(batch);
-                local.next_record = 0;
-                return Ok(true);
+            loop {
+                // Read before taking a repair: repairs are queued before the frontier moves past their range
+                let frontier = lock(&parallel.validator).frontier();
+                if let Some(batch) = lock(&parallel.repairs).pop() {
+                    local.batch = Some(batch);
+                    local.next_record = 0;
+                    return Ok(true);
+                }
+                if let Some(message) = lock(&global_state.failed).as_ref() {
+                    return Err(Error::invalid_input(message.clone()));
+                }
+                if parallel.abandoned.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                let mut next = lock(&parallel.next_range);
+                let exhausted = match parallel.ranges {
+                    Some(ranges) => *next >= ranges,
+                    // A decoded stream is kept from the frontier on: do not run too far ahead of it
+                    None if *next >= frontier + MAX_RANGES_AHEAD => {
+                        drop(next);
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        continue;
+                    }
+                    None => {
+                        let (start, _) = parallel.bounds(*next);
+                        parallel
+                            .input
+                            .ends_by(start)
+                            .map_err(|error| fail(global_state, source_error(&bind_data.path, error).raw_message))?
+                    }
+                };
+                if !exhausted {
+                    local.range = Some(*next);
+                    *next += 1;
+                    return Ok(true);
+                }
+                if frontier >= *next {
+                    // Every range is checked: no more repairs can come
+                    return Ok(false);
+                }
+                // Ranges still being read may turn out to have missed records, and ending the scan of this thread
+                // ends it for all of them
+                drop(next);
+                std::thread::sleep(std::time::Duration::from_micros(200));
             }
-            let mut next = lock(&parallel.next_range);
-            if *next >= parallel.ranges {
-                return Ok(false);
-            }
-            local.range = Some(*next);
-            *next += 1;
-            return Ok(true);
         }
         let mut source = lock(&global_state.source);
         match source.next_batch(usize::MAX) {

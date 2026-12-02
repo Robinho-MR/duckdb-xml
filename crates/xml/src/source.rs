@@ -232,6 +232,8 @@ pub struct RecordSource {
     read_size: usize,
     /// Largest record allowed, to bound memory on documents whose selector matches nothing small.
     max_record_size: usize,
+    /// An error found after the records of the last batch.
+    pending_error: Option<SourceError>,
 }
 
 impl RecordSource {
@@ -257,6 +259,7 @@ impl RecordSource {
             pool,
             read_size,
             max_record_size,
+            pending_error: None,
         }
     }
 
@@ -309,6 +312,9 @@ impl RecordSource {
     /// The next batch of records, or `None` at the end of the document. A batch holds the complete records of one
     /// buffer, at most `max_records` of them.
     pub fn next_batch(&mut self, max_records: usize) -> std::result::Result<Option<Batch>, SourceError> {
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
         loop {
             if self.finished {
                 return Ok(None);
@@ -334,10 +340,14 @@ impl RecordSource {
                     }
                     Err(e) => {
                         self.finished = true;
-                        return Err(SourceError::Malformed {
-                            offset: self.base_offset + e.offset as u64,
-                            message: e.message,
-                        });
+                        let error =
+                            SourceError::Malformed { offset: self.base_offset + e.offset as u64, message: e.message };
+                        if records.is_empty() {
+                            return Err(error);
+                        }
+                        // The records before the error first
+                        self.pending_error = Some(error);
+                        break;
                     }
                 }
             }
@@ -960,6 +970,11 @@ impl LazyRange {
                 }
             }
         }
+    }
+
+    /// Ends the range at its current position, as if the document ended there.
+    pub fn finish(&mut self) {
+        self.next.get_or_insert(None);
     }
 
     /// Whether the range is done: [`LazyRange::next_start`] returned `None`.

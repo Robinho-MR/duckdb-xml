@@ -452,6 +452,11 @@ impl TableFunctionCallbacks for XmlScan {
                                         break;
                                     }
                                     Ok(None) if lazy.grow().map_err(source)? => continue,
+                                    _ if options.skips_bad_records() => {
+                                        // The rest of the file cannot be split into records
+                                        lazy.finish();
+                                        return Ok(());
+                                    }
                                     Ok(None) => {
                                         let error =
                                             xml_format::XmlError::new(0, "unexpected end of input inside a record");
@@ -849,7 +854,7 @@ impl TableClaimBatchCallbacks for XmlScan {
             }
             Ok(None) => Ok(false),
             Err(error) => {
-                if bind_data.options.ignore_errors {
+                if bind_data.options.skips_bad_records() {
                     // The rest of the file cannot be split into records
                     return Ok(false);
                 }

@@ -160,6 +160,14 @@ fn exercise_values(text: &[u8]) {
 }
 
 fn exercise(doc: &[u8], rng: &mut Rng) {
+    for (at, _) in doc.iter().enumerate().filter(|(_, &b)| b == b'<') {
+        assert_eq!(
+            xml_format::tokenizer::find_tag_end(doc, at + 1),
+            xml_format::tokenizer::find_tag_end_quoted(doc, at + 1),
+            "tag end at {at} of {:?}",
+            String::from_utf8_lossy(doc)
+        );
+    }
     for tag in [None, Some("row"), Some("t")] {
         let _ = xsd::schema_columns(doc, tag, &MappingOptions::default()).map(|c| xsd::SchemaType::Struct(c).to_sql());
     }

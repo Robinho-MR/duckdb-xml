@@ -170,6 +170,28 @@ pub fn find_tag_end(input: &[u8], from: usize) -> Option<usize> {
             _ => pos += 1,
         }
     }
+    // A tag with attributes: find a `>`, then count the quotes before it. With quotes of one kind only, an even
+    // count puts the `>` outside of the values, which saves stopping at every quote
+    let (mut double, mut single) = (0usize, 0usize);
+    let mut gt_from = pos;
+    loop {
+        let gt = gt_from + memchr(b'>', &input[gt_from..])?;
+        for &b in &input[gt_from..gt] {
+            double += usize::from(b == b'"');
+            single += usize::from(b == b'\'');
+        }
+        if double > 0 && single > 0 {
+            return find_tag_end_quoted(input, pos);
+        }
+        if (double | single) % 2 == 0 {
+            return Some(gt);
+        }
+        gt_from = gt + 1;
+    }
+}
+
+/// [`find_tag_end`] for tags with quotes of both kinds, stopping at each quote (and the reference it must agree with).
+pub fn find_tag_end_quoted(input: &[u8], mut pos: usize) -> Option<usize> {
     loop {
         let found = memchr3(b'>', b'"', b'\'', &input[pos..])?;
         let at = pos + found;

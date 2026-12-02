@@ -317,6 +317,9 @@ pub fn parse_f64(text: &[u8]) -> Option<f64> {
         _ => text,
     };
     let negative = text[0] == b'-';
+    if let Some(v) = parse_f64_exact(body) {
+        return Some(if negative { -v } else { v });
+    }
     if body == b"NaN" || body.eq_ignore_ascii_case(b"nan") {
         return Some(f64::NAN);
     }
@@ -330,6 +333,40 @@ pub fn parse_f64(text: &[u8]) -> Option<f64> {
         return None;
     }
     s.parse::<f64>().ok()
+}
+
+/// A plain decimal (`12.375`) whose digits fit a double exactly: then dividing by a power of ten that a double holds
+/// exactly rounds correctly (Clinger's fast path). `None` for anything else.
+#[inline]
+fn parse_f64_exact(body: &[u8]) -> Option<f64> {
+    const POWERS: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+        1e20, 1e21, 1e22,
+    ];
+    if body.is_empty() || body.len() > 20 {
+        return None;
+    }
+    let mut mantissa: u64 = 0;
+    let mut digits = 0;
+    let mut fraction: Option<usize> = None;
+    for &b in body {
+        match b {
+            b'0'..=b'9' => {
+                mantissa = mantissa * 10 + (b - b'0') as u64;
+                digits += 1;
+                if let Some(f) = fraction.as_mut() {
+                    *f += 1;
+                }
+            }
+            b'.' if fraction.is_none() => fraction = Some(0),
+            _ => return None,
+        }
+    }
+    let fraction = fraction.unwrap_or(0);
+    if digits == 0 || mantissa >= 1 << 53 || fraction >= POWERS.len() {
+        return None;
+    }
+    Some(mantissa as f64 / POWERS[fraction])
 }
 
 /// Parses a decimal into its unscaled value at `scale`, rounding half away from zero. Fails when the value needs
@@ -840,6 +877,30 @@ impl StrpFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_doubles() {
+        // The fast path must agree with the correctly rounding parser
+        let mut x: u64 = 0x2545F4914F6CDD1D;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let digits = (x % 17) as usize + 1;
+            let text = format!("{:0width$}", x % 10u64.pow(digits as u32), width = digits);
+            let dot = (x >> 40) as usize % (digits + 1);
+            let text = format!("{}.{}", &text[..dot], &text[dot..]);
+            for t in [text.clone(), format!("-{text}"), text.trim_end_matches('.').to_string()] {
+                if t.trim_start_matches('-').trim_matches('.').is_empty() {
+                    continue;
+                }
+                assert_eq!(parse_f64(t.as_bytes()).map(f64::to_bits), t.parse::<f64>().ok().map(f64::to_bits), "{t}");
+            }
+        }
+        assert_eq!(parse_f64(b"."), None);
+        assert_eq!(parse_f64(b"1.2.3"), None);
+        assert_eq!(parse_f64(b"0.1"), Some(0.1));
+    }
 
     #[test]
     fn classification() {

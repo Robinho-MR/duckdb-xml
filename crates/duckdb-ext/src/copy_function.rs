@@ -723,7 +723,11 @@ impl CopyFunction {
                 sys::duckdb_v2_data_source_set_init_local_callback,
                 copy_from_init_local_trampoline
             );
-            set_source_trampoline!(copy_from_exec, sys::duckdb_v2_data_source_set_exec_callback, copy_from_exec_trampoline);
+            set_source_trampoline!(
+                copy_from_exec,
+                sys::duckdb_v2_data_source_set_exec_callback,
+                copy_from_exec_trampoline
+            );
             set_source_trampoline!(
                 copy_from_progress,
                 sys::duckdb_v2_data_source_set_progress_callback,

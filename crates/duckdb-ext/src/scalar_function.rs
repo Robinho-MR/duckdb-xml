@@ -26,7 +26,8 @@ use crate::vector::Vector;
 
 owned_handle!(
     /// A scalar function handle being configured for registration.
-    ScalarFunctionHandle, sys::duckdb_v2_scalar_function_handle,
+    ScalarFunctionHandle,
+    sys::duckdb_v2_scalar_function_handle,
     sys::duckdb_v2_scalar_function_destroy
 );
 
@@ -75,7 +76,8 @@ impl<'a> ScalarInput<'a> {
 
     /// The vector of argument `index`. Borrowed for the duration of the call.
     pub fn arg(&self, index: usize) -> Result<Vector<'a>> {
-        let handle = out!(ptr::null_mut(), sys::duckdb_v2_scalar_function_exec_get_arg, self.handle, index as sys::idx_t)?;
+        let handle =
+            out!(ptr::null_mut(), sys::duckdb_v2_scalar_function_exec_get_arg, self.handle, index as sys::idx_t)?;
         Ok(Vector::from_raw(handle))
     }
 }
@@ -257,7 +259,11 @@ impl<T: ScalarFunctionCallbacks> ScalarFunctionBuilder<T> {
         let docs = out!(ptr::null_mut(), sys::duckdb_v2_scalar_function_get_docs, function)?;
         self.signature.build(signature, docs)?;
         if self.resolve_types {
-            call!(sys::duckdb_v2_scalar_function_set_resolve_types_callback, function, Some(resolve_types_callback::<T>))?;
+            call!(
+                sys::duckdb_v2_scalar_function_set_resolve_types_callback,
+                function,
+                Some(resolve_types_callback::<T>)
+            )?;
         }
         call!(sys::duckdb_v2_scalar_function_set_bind_callback, function, Some(bind_callback::<T>))?;
         call!(sys::duckdb_v2_scalar_function_set_init_callback, function, Some(init_callback::<T>))?;
@@ -268,7 +274,12 @@ impl<T: ScalarFunctionCallbacks> ScalarFunctionBuilder<T> {
                 Stability::Volatile => sys::DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_VOLATILE,
                 Stability::ConsistentWithinQuery => sys::DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY,
             };
-            call!(sys::duckdb_v2_scalar_function_set_property, function, sys::DUCKDB_V2_FUNCTION_PROPERTY_STABILITY, value)?;
+            call!(
+                sys::duckdb_v2_scalar_function_set_property,
+                function,
+                sys::DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+                value
+            )?;
         }
         if let Some(null_handling) = self.null_handling {
             let value = match null_handling {
@@ -288,7 +299,12 @@ impl<T: ScalarFunctionCallbacks> ScalarFunctionBuilder<T> {
             } else {
                 sys::DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE
             };
-            call!(sys::duckdb_v2_scalar_function_set_property, function, sys::DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY, value)?;
+            call!(
+                sys::duckdb_v2_scalar_function_set_property,
+                function,
+                sys::DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY,
+                value
+            )?;
         }
         install(self.implementation, |opaque| call!(sys::duckdb_v2_scalar_function_set_user_data, function, opaque))?;
         call!(sys::duckdb_v2_extension_register_scalar_function, extension.raw(), function)

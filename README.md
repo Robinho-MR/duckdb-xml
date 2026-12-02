@@ -57,6 +57,7 @@ element by name (for elements whose children vary); a VARCHAR column for an elem
 | `date_format`, `timestamp_format` | ISO 8601 | strptime formats for dates and timestamps |
 | `ignore_errors` | false | Skip records that are malformed or do not convert |
 | `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode) |
+| `wildcard_column` | | A VARCHAR (or VARCHAR[]) column, or STRUCT field, of this name collects the child elements no other column reads, as XML (Spark's `wildcardColName`); added as VARCHAR when not declared |
 | `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
 | `maximum_record_size` | 256 MiB | Bound of a record |

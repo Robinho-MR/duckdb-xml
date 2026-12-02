@@ -293,13 +293,15 @@ pub(crate) unsafe fn slot_mut<'a, T: 'static>(ptr: *mut c_void, what: &str) -> R
 
 owned_handle!(
     /// A data source handle being configured for registration.
-    DataSourceHandle, sys::duckdb_v2_data_source_handle,
+    DataSourceHandle,
+    sys::duckdb_v2_data_source_handle,
     sys::duckdb_v2_data_source_destroy
 );
 
 owned_handle!(
     /// A table function handle being configured for registration.
-    TableFunctionHandle, sys::duckdb_v2_table_function_handle,
+    TableFunctionHandle,
+    sys::duckdb_v2_table_function_handle,
     sys::duckdb_v2_table_function_destroy
 );
 
@@ -534,18 +536,12 @@ impl<'a> InitColumnData<'a> {
     /// [`Self::scan_column`].
     pub fn get_column_index(&self, projected_index: usize) -> Result<usize> {
         match self.handle {
-            InitColumnHandle::Local(handle) => out!(
-                0,
-                sys::duckdb_v2_data_source_init_local_get_column_index,
-                handle,
-                projected_index as sys::idx_t
-            ),
-            InitColumnHandle::Global(handle) => out!(
-                0,
-                sys::duckdb_v2_data_source_init_global_get_column_index,
-                handle,
-                projected_index as sys::idx_t
-            ),
+            InitColumnHandle::Local(handle) => {
+                out!(0, sys::duckdb_v2_data_source_init_local_get_column_index, handle, projected_index as sys::idx_t)
+            }
+            InitColumnHandle::Global(handle) => {
+                out!(0, sys::duckdb_v2_data_source_init_global_get_column_index, handle, projected_index as sys::idx_t)
+            }
         }
         .map(|index| index as usize)
     }
@@ -792,8 +788,7 @@ callback!(exec_callback, TableFunctionCallbacks, sys::duckdb_v2_data_source_exec
     let bind_data = get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_exec_get_bind_data, info);
     let global_state =
         get_opt_ref!(T::GlobalState, "global state", sys::duckdb_v2_data_source_exec_get_global_state, info);
-    let local_state =
-        get_opt_mut!(T::LocalState, "local state", sys::duckdb_v2_data_source_exec_get_local_state, info);
+    let local_state = get_opt_mut!(T::LocalState, "local state", sys::duckdb_v2_data_source_exec_get_local_state, info);
     let output = DataChunk::from_raw(out!(ptr::null_mut(), sys::duckdb_v2_data_source_exec_get_output_chunk, info)?);
     function.exec(
         bind_data,
@@ -811,8 +806,7 @@ callback!(
     sys::duckdb_v2_data_source_init_global_info_handle,
     |info, context| {
         let function = get_ref!(T, "function", sys::duckdb_v2_data_source_init_global_get_user_data, info);
-        let bind_data =
-            get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_init_global_get_bind_data, info);
+        let bind_data = get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_init_global_get_bind_data, info);
         let (global_state, max_threads) = function.init_global_state(
             bind_data,
             &context,
@@ -836,14 +830,9 @@ callback!(
     sys::duckdb_v2_data_source_init_local_info_handle,
     |info, context| {
         let function = get_ref!(T, "function", sys::duckdb_v2_data_source_init_local_get_user_data, info);
-        let bind_data =
-            get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_init_local_get_bind_data, info);
-        let global_state = get_opt_ref!(
-            T::GlobalState,
-            "global state",
-            sys::duckdb_v2_data_source_init_local_get_global_state,
-            info
-        );
+        let bind_data = get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_init_local_get_bind_data, info);
+        let global_state =
+            get_opt_ref!(T::GlobalState, "global state", sys::duckdb_v2_data_source_init_local_get_global_state, info);
         let local_state = function.init_local_state(
             bind_data,
             global_state,
@@ -851,9 +840,7 @@ callback!(
             InitColumnData { handle: InitColumnHandle::Local(info), _callback: PhantomData },
         )?;
         if let Some(local_state) = local_state {
-            install(local_state, |opaque| {
-                call!(sys::duckdb_v2_data_source_init_local_set_local_state, info, opaque)
-            })?;
+            install(local_state, |opaque| call!(sys::duckdb_v2_data_source_init_local_set_local_state, info, opaque))?;
         }
         Ok(())
     }
@@ -905,14 +892,9 @@ callback!(
     sys::duckdb_v2_data_source_claim_batch_info_handle,
     |info, context| {
         let function = get_ref!(T, "function", sys::duckdb_v2_data_source_claim_batch_get_user_data, info);
-        let bind_data =
-            get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_claim_batch_get_bind_data, info);
-        let global_state = get_opt_ref!(
-            T::GlobalState,
-            "global state",
-            sys::duckdb_v2_data_source_claim_batch_get_global_state,
-            info
-        );
+        let bind_data = get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_claim_batch_get_bind_data, info);
+        let global_state =
+            get_opt_ref!(T::GlobalState, "global state", sys::duckdb_v2_data_source_claim_batch_get_global_state, info);
         let local_state =
             get_opt_mut!(T::LocalState, "local state", sys::duckdb_v2_data_source_claim_batch_get_local_state, info);
         let claimed = function.claim_batch(bind_data, global_state, local_state, &context)?;
@@ -934,12 +916,8 @@ callback!(
             sys::duckdb_v2_data_source_partition_data_get_global_state,
             info
         );
-        let local_state = get_opt_mut!(
-            T::LocalState,
-            "local state",
-            sys::duckdb_v2_data_source_partition_data_get_local_state,
-            info
-        );
+        let local_state =
+            get_opt_mut!(T::LocalState, "local state", sys::duckdb_v2_data_source_partition_data_get_local_state, info);
         let batch_index = function.partition_data(
             bind_data,
             global_state,
@@ -981,18 +959,13 @@ callback!(
     }
 );
 
-callback!(
-    metrics_callback,
-    TableMetricsCallbacks,
-    sys::duckdb_v2_data_source_metrics_info_handle,
-    |info, context| {
-        let function = get_ref!(T, "function", sys::duckdb_v2_data_source_metrics_get_user_data, info);
-        let bind_data = get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_metrics_get_bind_data, info);
-        let global_state =
-            get_opt_ref!(T::GlobalState, "global state", sys::duckdb_v2_data_source_metrics_get_global_state, info);
-        function.metrics(bind_data, global_state, &context, MetricsApi { handle: info, _callback: PhantomData })
-    }
-);
+callback!(metrics_callback, TableMetricsCallbacks, sys::duckdb_v2_data_source_metrics_info_handle, |info, context| {
+    let function = get_ref!(T, "function", sys::duckdb_v2_data_source_metrics_get_user_data, info);
+    let bind_data = get_ref!(T::BindData, "bind data", sys::duckdb_v2_data_source_metrics_get_bind_data, info);
+    let global_state =
+        get_opt_ref!(T::GlobalState, "global state", sys::duckdb_v2_data_source_metrics_get_global_state, info);
+    function.metrics(bind_data, global_state, &context, MetricsApi { handle: info, _callback: PhantomData })
+});
 
 //----------------------------------------------------------------------------------------------------------------------
 // The function
@@ -1159,7 +1132,11 @@ impl<T: TableFunctionCallbacks> TableFunctionBuilder<T> {
             };
         }
         set_optional!(source, self.progress_callback, sys::duckdb_v2_data_source_set_progress_callback);
-        set_optional!(function, self.filter_pushdown_callback, sys::duckdb_v2_table_function_set_filter_pushdown_callback);
+        set_optional!(
+            function,
+            self.filter_pushdown_callback,
+            sys::duckdb_v2_table_function_set_filter_pushdown_callback
+        );
         // Partitioning requires partition data
         set_optional!(source, self.partition_data_callback, sys::duckdb_v2_data_source_set_partition_data_callback);
         set_optional!(function, self.partitioning_callback, sys::duckdb_v2_table_function_set_partitioning_callback);

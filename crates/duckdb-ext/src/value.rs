@@ -145,7 +145,9 @@ impl Value {
     pub fn decimal(factory: Factory, width: u8, scale: u8, unscaled: i128) -> Result<Value> {
         let raw = Hugeint::from(unscaled).to_sys();
         // SAFETY: `raw` outlives the call.
-        make(|out, err| unsafe { sys::duckdb_v2_value_create_decimal(factory.raw(), &raw, u32::from(width), u32::from(scale), out, err) })
+        make(|out, err| unsafe {
+            sys::duckdb_v2_value_create_decimal(factory.raw(), &raw, u32::from(width), u32::from(scale), out, err)
+        })
     }
 
     /// An INTERVAL.

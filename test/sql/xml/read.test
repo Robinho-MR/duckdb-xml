@@ -177,3 +177,42 @@ statement error
 FROM read_xml('__TEST_DIR__/map.xml', columns={'m': 'MAP(INT[], INT)'})
 ----
 cannot be nested
+
+# a wildcard column collects the child elements no other column reads, as XML (Spark's wildcardColName)
+statement ok
+COPY (SELECT '<rows><r id="1"><a>1</a><b>x</b><extra k="v">e1</extra><more/></r><r id="2"><a>2</a><b>y</b></r><r id="3"><a>3</a><s><other><n>5</n></other><y>1</y></s></r></rows>') TO '__TEST_DIR__/wildcard.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query III
+FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'_id': 'INT', 'a': 'INT', 'xs_any': 'VARCHAR'}, wildcard_column='xs_any')
+----
+1	1	<b>x</b><extra k="v">e1</extra><more/>
+2	2	<b>y</b>
+3	3	<s><other><n>5</n></other><y>1</y></s>
+
+# columns a query does not read are not collected either
+query I
+SELECT xs_any FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'a': 'INT', 'b': 'VARCHAR', 'xs_any': 'VARCHAR[]'}, wildcard_column='xs_any')
+----
+['<extra k="v">e1</extra>', <more/>]
+NULL
+[<s><other><n>5</n></other><y>1</y></s>]
+
+# also within STRUCTs; without a declared wildcard column, a VARCHAR one is added
+query II
+SELECT s, rest FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'a': 'INT', 's': 'STRUCT(y INT, rest VARCHAR)', 'b': 'VARCHAR', 'extra': 'VARCHAR', 'more': 'VARCHAR'}, wildcard_column='rest')
+----
+NULL	NULL
+NULL	NULL
+{'y': 1, 'rest': <other><n>5</n></other>}	NULL
+
+query I
+SELECT rest FROM read_xml('__TEST_DIR__/wildcard.xml', sample_size=1, wildcard_column='rest')
+----
+NULL
+NULL
+<s><other><n>5</n></other><y>1</y></s>
+
+statement error
+FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'a': 'INT', 'w': 'INT'}, wildcard_column='w')
+----
+must be a VARCHAR or VARCHAR[]

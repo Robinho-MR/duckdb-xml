@@ -133,7 +133,13 @@ impl<'a> BindArguments<'a> {
     /// Collects every argument with its folded value.
     pub(crate) fn collect(&self) -> Result<Vec<BindArgument>> {
         (0..self.len()?)
-            .map(|index| Ok(BindArgument { logical_type: self.logical_type(index)?, value: self.value(index)?, name: self.name(index)? }))
+            .map(|index| {
+                Ok(BindArgument {
+                    logical_type: self.logical_type(index)?,
+                    value: self.value(index)?,
+                    name: self.name(index)?,
+                })
+            })
             .collect()
     }
 }

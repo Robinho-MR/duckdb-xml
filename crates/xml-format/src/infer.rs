@@ -86,6 +86,8 @@ pub struct MappingOptions {
     pub trim_whitespace: bool,
     /// Text values that are read as NULL (compared after trimming).
     pub null_values: Vec<Vec<u8>>,
+    /// Name of the field that collects, as XML, the child elements no other field of its STRUCT reads.
+    pub wildcard_column: Option<String>,
     pub types: InferTypes,
 }
 
@@ -98,6 +100,7 @@ impl Default for MappingOptions {
             ignore_namespaces: false,
             trim_whitespace: true,
             null_values: Vec::new(),
+            wildcard_column: None,
             types: InferTypes::default(),
         }
     }

@@ -229,6 +229,11 @@ impl TableFunctionCallbacks for XmlScan {
             // No records, or only empty ones: one column for their text
             bind_data.columns.push((bind_data.options.mapping.value_tag.clone(), factory.varchar()?));
         }
+        if let Some(wildcard) = &bind_data.options.mapping.wildcard_column {
+            if !bind_data.columns.iter().any(|(n, _)| n == wildcard) {
+                bind_data.columns.push((wildcard.clone(), factory.varchar()?));
+            }
+        }
         if let Some(corrupt) = &bind_data.options.corrupt_record_column {
             match bind_data.columns.iter().find(|(n, _)| n.eq_ignore_ascii_case(corrupt)) {
                 Some((_, ty)) if ty.id() != LogicalTypeId::Varchar => {

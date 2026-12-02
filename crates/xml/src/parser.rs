@@ -37,6 +37,8 @@ pub struct RecordParser<'a> {
     pub convert: ConvertContext<'a>,
     /// Text being gathered, shared by the nested elements (each uses the part past where it started).
     text: Vec<u8>,
+    /// The elements a VARCHAR wildcard field collects, shared like `text`.
+    wildcard: Vec<u8>,
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -45,7 +47,7 @@ fn lossy(bytes: &[u8]) -> String {
 
 impl<'a> RecordParser<'a> {
     pub fn new(options: &'a MappingOptions, entities: &'a EntityMap, convert: ConvertContext<'a>) -> Self {
-        RecordParser { options, entities, convert, text: Vec::new() }
+        RecordParser { options, entities, convert, text: Vec::new(), wildcard: Vec::new() }
     }
 
     /// Parses the record at the start of `record` as one row of `builder`, returning the bytes it took (`record` may
@@ -59,6 +61,7 @@ impl<'a> RecordParser<'a> {
     ) -> ParseResult<usize> {
         let mut tokenizer = Tokenizer::with_offset(record, base_offset);
         self.text.clear();
+        self.wildcard.clear();
         loop {
             match tokenizer.next_token()? {
                 Some(Token::StartTag { name, attributes, self_closing }) => {
@@ -323,6 +326,7 @@ impl<'a> RecordParser<'a> {
             }
         }
         let text_start = self.text.len();
+        let wildcard_start = self.wildcard.len();
         if !self_closing {
             let mut hint = usize::MAX;
             loop {
@@ -332,6 +336,23 @@ impl<'a> RecordParser<'a> {
                         let Some(index) = spec.element(options.element_name(child), hint) else {
                             if !self_closing {
                                 tokenizer.skip_element()?;
+                            }
+                            if let Some(wildcard) = spec.wildcard_field {
+                                if !spec.is_known(options.element_name(child)) {
+                                    let xml = &tokenizer.input()[position..tokenizer.position()];
+                                    let field = &spec.fields[wildcard];
+                                    if matches!(field.spec.kind, Kind::List(_)) {
+                                        self.convert_text(
+                                            &field.name,
+                                            &field.spec,
+                                            &mut builder.fields[wildcard],
+                                            xml,
+                                        )?;
+                                        builder.filled[wildcard] = true;
+                                    } else {
+                                        self.wildcard.extend_from_slice(xml);
+                                    }
+                                }
                             }
                             continue;
                         };
@@ -437,6 +458,18 @@ impl<'a> RecordParser<'a> {
             }
         }
         self.text.truncate(text_start);
+        if let Some(wildcard) = spec.wildcard_field {
+            if self.wildcard.len() > wildcard_start && !builder.filled[wildcard] {
+                let xml = std::mem::take(&mut self.wildcard);
+                let field = &spec.fields[wildcard];
+                let result =
+                    self.convert_text(&field.name, &field.spec, &mut builder.fields[wildcard], &xml[wildcard_start..]);
+                self.wildcard = xml;
+                result?;
+                builder.filled[wildcard] = true;
+            }
+            self.wildcard.truncate(wildcard_start);
+        }
         for (index, field) in builder.fields.iter_mut().enumerate() {
             match field {
                 // A LIST field collects its items in place; a MAP field is read as a whole

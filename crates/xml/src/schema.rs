@@ -62,6 +62,8 @@ pub enum Source {
     Attribute,
     /// The text of the element.
     Value,
+    /// The child elements no other field reads, as XML.
+    Wildcard,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +80,9 @@ pub struct StructSpec {
     elements: NameLookup,
     attributes: NameLookup,
     pub value_field: Option<usize>,
+    pub wildcard_field: Option<usize>,
+    /// Elements of columns that are not read, which the wildcard field must not collect either.
+    known: NameLookup,
 }
 
 /// Name to field index. Most elements have few children, for which a linear scan beats hashing.
@@ -142,6 +147,9 @@ impl StructSpec {
                 Source::Value => {
                     spec.value_field.get_or_insert(index);
                 }
+                Source::Wildcard => {
+                    spec.wildcard_field.get_or_insert(index);
+                }
                 Source::Attribute => {
                     let name = &field.name.as_bytes()[options.attribute_prefix.len()..];
                     spec.attributes.insert(name, index);
@@ -177,6 +185,11 @@ impl StructSpec {
         self.attributes.get(name, usize::MAX)
     }
 
+    /// Whether a child element that no field reads belongs to a column that is not read.
+    pub fn is_known(&self, name: &[u8]) -> bool {
+        !self.known.names.is_empty() && self.known.get(name, usize::MAX).is_some()
+    }
+
     pub fn has_attributes(&self) -> bool {
         !self.attributes.names.is_empty()
     }
@@ -184,7 +197,9 @@ impl StructSpec {
 
 /// Where a field named `name` comes from.
 pub fn field_source(name: &str, options: &MappingOptions) -> Source {
-    if name == options.value_tag {
+    if options.wildcard_column.as_deref() == Some(name) {
+        Source::Wildcard
+    } else if name == options.value_tag {
         Source::Value
     } else if !options.attribute_prefix.is_empty()
         && name.starts_with(&options.attribute_prefix)
@@ -234,7 +249,9 @@ pub fn spec_for_type(logical_type: &LogicalType, options: &MappingOptions) -> Re
             let mut fields = Vec::new();
             for (name, child) in logical_type.struct_children()? {
                 let source = field_source(&name, options);
-                fields.push(FieldSpec { spec: spec_for_type(&child, options)?, name, source });
+                let spec = spec_for_type(&child, options)?;
+                check_wildcard(&name, source, &spec)?;
+                fields.push(FieldSpec { spec, name, source });
             }
             Kind::Struct(Box::new(StructSpec::new(fields, options)))
         }
@@ -300,11 +317,32 @@ pub fn record_spec(
     let mut fields = Vec::with_capacity(projection.len());
     for &index in projection {
         let (name, logical_type) = &columns[index];
-        fields.push(FieldSpec {
-            name: name.clone(),
-            source: field_source(name, options),
-            spec: spec_for_type(logical_type, options)?,
-        });
+        let (source, spec) = (field_source(name, options), spec_for_type(logical_type, options)?);
+        check_wildcard(name, source, &spec)?;
+        fields.push(FieldSpec { name: name.clone(), source, spec });
     }
-    Ok(StructSpec::new(fields, options))
+    let mut spec = StructSpec::new(fields, options);
+    if spec.wildcard_field.is_some() {
+        for (index, (name, _)) in columns.iter().enumerate() {
+            if !projection.contains(&index) && field_source(name, options) == Source::Element {
+                spec.known.insert(name.as_bytes(), index);
+            }
+        }
+        spec.known.finish();
+    }
+    Ok(spec)
+}
+
+fn check_wildcard(name: &str, source: Source, spec: &Spec) -> Result<()> {
+    let fits = match &spec.kind {
+        Kind::Varchar => true,
+        Kind::List(item) => matches!(item.kind, Kind::Varchar),
+        _ => false,
+    };
+    if source == Source::Wildcard && !fits {
+        return Err(Error::invalid_input(format!(
+            "XML: the wildcard column \"{name}\" must be a VARCHAR or VARCHAR[]"
+        )));
+    }
+    Ok(())
 }

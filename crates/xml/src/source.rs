@@ -218,6 +218,9 @@ pub enum SourceError {
     Malformed { offset: u64, message: String },
 }
 
+/// The first read of a file, which is all of a small one.
+const FIRST_READ: usize = 64 << 10;
+
 /// The sequential side of a scan: reads the file and cuts it into batches.
 pub struct RecordSource {
     stream: Stream,
@@ -233,6 +236,8 @@ pub struct RecordSource {
     entities: Arc<EntityMap>,
     pool: Arc<BufferPool>,
     read_size: usize,
+    /// The size of the next read: small at first, growing to `read_size`, so that small files take little memory.
+    chunk: usize,
     /// Largest record allowed, to bound memory on documents whose selector matches nothing small.
     max_record_size: usize,
     /// An error found after the records of the last batch.
@@ -251,7 +256,7 @@ impl RecordSource {
         RecordSource {
             stream,
             splitter: RecordSplitter::new(selector, ignore_namespaces),
-            buffer: pool.get(read_size * 2),
+            buffer: pool.get(read_size.min(FIRST_READ) * 2),
             position: 0,
             eof: false,
             finished: false,
@@ -261,6 +266,7 @@ impl RecordSource {
             entities: Arc::new(EntityMap::default()),
             pool,
             read_size,
+            chunk: read_size.min(FIRST_READ),
             max_record_size,
             pending_error: None,
         }
@@ -291,7 +297,8 @@ impl RecordSource {
                 ),
             });
         }
-        let target = pending + self.read_size;
+        let target = pending + self.chunk;
+        self.chunk = (self.chunk * 2).min(self.read_size);
         self.buffer.resize(target, 0);
         let mut filled = pending;
         while filled < target {
@@ -358,7 +365,7 @@ impl RecordSource {
                 self.entities = Arc::new(self.splitter.entities().clone());
             }
             if !records.is_empty() {
-                let mut next = self.pool.get(self.read_size * 2);
+                let mut next = self.pool.get(self.chunk * 2);
                 next.extend_from_slice(&self.buffer[self.position..]);
                 let data = std::mem::replace(&mut self.buffer, next);
                 let batch = Batch {

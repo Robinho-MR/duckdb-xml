@@ -105,18 +105,7 @@ impl ParallelBz2Reader {
     pub fn new<R: Read + Send + 'static>(raw: R, threads: usize) -> Self {
         let threads = threads.max(1);
         let (result_sender, results) = sync_channel::<Receiver<Decoded>>(threads + 2);
-        let (job_sender, jobs) = sync_channel::<(Arc<Vec<u8>>, SyncSender<Decoded>)>(threads * 2);
-        let jobs = Arc::new(Mutex::new(jobs));
-        for _ in 0..threads {
-            let jobs = jobs.clone();
-            thread::spawn(move || loop {
-                let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok((raw, sender)) = job else { return };
-                let output = decode_stream(&raw);
-                let _ = sender.send(Decoded { raw, output, tail: None });
-            });
-        }
-        thread::spawn(move || cut_streams(raw, job_sender, result_sender));
+        thread::spawn(move || cut_streams(raw, threads, result_sender));
         ParallelBz2Reader { results, pending: None, output: Vec::new(), position: 0, done: false, tail: None }
     }
 
@@ -187,13 +176,27 @@ impl Read for ParallelBz2Reader {
     }
 }
 
+fn spawn_decoders(threads: usize) -> SyncSender<(Arc<Vec<u8>>, SyncSender<Decoded>)> {
+    let (job_sender, jobs) = sync_channel::<(Arc<Vec<u8>>, SyncSender<Decoded>)>(threads * 2);
+    let jobs = Arc::new(Mutex::new(jobs));
+    for _ in 0..threads {
+        let jobs = jobs.clone();
+        thread::spawn(move || loop {
+            let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok((raw, sender)) = job else { return };
+            let output = decode_stream(&raw);
+            let _ = sender.send(Decoded { raw, output, tail: None });
+        });
+    }
+    job_sender
+}
+
 /// Reads the raw file and hands its streams to the decoders, in order.
-fn cut_streams<R: Read>(
-    mut raw: R,
-    jobs: SyncSender<(Arc<Vec<u8>>, SyncSender<Decoded>)>,
-    results: SyncSender<Receiver<Decoded>>,
-) {
-    let send = |piece: Vec<u8>| -> bool {
+fn cut_streams<R: Read>(mut raw: R, threads: usize, results: SyncSender<Receiver<Decoded>>) {
+    // The decoders start with the first piece: a file of one stream never needs them
+    let mut jobs: Option<SyncSender<(Arc<Vec<u8>>, SyncSender<Decoded>)>> = None;
+    let mut send = |piece: Vec<u8>| -> bool {
+        let jobs = jobs.get_or_insert_with(|| spawn_decoders(threads));
         let (sender, receiver) = sync_channel(1);
         results.send(receiver).is_ok() && jobs.send((Arc::new(piece), sender)).is_ok()
     };
@@ -209,10 +212,12 @@ fn cut_streams<R: Read>(
     let mut eof = false;
     // Whether a stream was handed out as a piece; until then, the file may be a single stream
     let mut sent_any = false;
+    let mut read_size = 64 << 10;
     loop {
         if !eof {
             let old = buffer.len();
-            buffer.resize(old + READ_SIZE, 0);
+            buffer.resize(old + read_size, 0);
+            read_size = (read_size * 2).min(READ_SIZE);
             let mut filled = old;
             while filled < buffer.len() {
                 match raw.read(&mut buffer[filled..]) {

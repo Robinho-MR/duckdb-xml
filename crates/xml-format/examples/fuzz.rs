@@ -165,6 +165,10 @@ fn exercise_values(text: &[u8]) {
         }
         let _ = XPath::compile(text);
         let _ = RecordSelector::parse(text);
+        if let Ok(regex) = xml_format::xsd_regex::Regex::new(text) {
+            let _ = regex.is_match(text);
+            let _ = regex.is_match("abc 123");
+        }
     }
     let _ = StrpFormat::parse_format("%Y-%m-%d %H:%M:%S%z").map(|f| f.parse(text));
 }

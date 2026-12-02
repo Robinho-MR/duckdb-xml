@@ -11,5 +11,6 @@ pub mod validate;
 pub mod values;
 pub mod xpath;
 pub mod xsd;
+pub mod xsd_regex;
 
 pub use error::{XmlError, XmlResult};

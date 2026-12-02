@@ -4,12 +4,13 @@
 //! `sequence`, `choice`, `all`, `group` and `any`, `attributeGroup`, `anyAttribute`, required and fixed attributes,
 //! `nillable`, mixed, empty and simple content, extensions and restrictions, the built-in simple types and the facets
 //! `enumeration`, `length`, `minLength`, `maxLength`, `minInclusive`, `maxInclusive`, `minExclusive`, `maxExclusive`,
-//! `totalDigits` and `fractionDigits`, lists and unions. Names are matched by their local part; `pattern` facets,
-//! identity constraints and `processContents` of wildcards (whose content is not checked) are not.
+//! `totalDigits`, `fractionDigits` and `pattern`, lists and unions. Names are matched by their local part; identity
+//! constraints and `processContents` of wildcards (whose content is not checked) are not.
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::dom::{Document, NodeId, NodeKind, ParseOptions};
+use crate::xsd_regex::Regex;
 
 /// Bounds the nesting of declarations, which are compiled recursively, and of validated elements.
 const MAX_NESTING: usize = 128;
@@ -263,6 +264,8 @@ struct Facets {
     max_exclusive: Option<String>,
     total_digits: Option<usize>,
     fraction_digits: Option<usize>,
+    /// The `pattern`s of the step, one of which the value must match.
+    patterns: Vec<Regex>,
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +342,9 @@ impl SimpleType {
     }
 
     fn check_facets(&self, facets: &Facets, value: &str) -> Result<(), String> {
+        if !facets.patterns.is_empty() && !facets.patterns.iter().any(|p| p.is_match(value)) {
+            return Err("does not match the pattern of its type".into());
+        }
         if !facets.enumeration.is_empty() && !facets.enumeration.iter().any(|e| self.equal(e, value)) {
             return Err("is not one of the values its type enumerates".into());
         }
@@ -669,6 +675,8 @@ impl<'d> Compiler<'d> {
         };
         let mut facets = Facets::default();
         let mut any = false;
+        // The patterns of a step are alternatives: one this engine does not support leaves them all unchecked
+        let mut unsupported_pattern = false;
         for facet in self.elements_of(id) {
             let Some(value) = doc.attribute(facet, "value") else { continue };
             let number = || value.trim().parse::<usize>().ok();
@@ -685,8 +693,15 @@ impl<'d> Compiler<'d> {
                 "maxExclusive" => facets.max_exclusive = text(),
                 "totalDigits" => facets.total_digits = number(),
                 "fractionDigits" => facets.fraction_digits = number(),
-                _ => any = !facets.enumeration.is_empty(),
+                "pattern" => match Regex::new(value) {
+                    Ok(regex) => facets.patterns.push(regex),
+                    Err(_) => unsupported_pattern = true,
+                },
+                _ => {}
             }
+        }
+        if unsupported_pattern {
+            facets.patterns.clear();
         }
         if any {
             base.facets.push(facets);
@@ -1339,7 +1354,8 @@ mod tests {
             <xs:element name="tags" minOccurs="0"><xs:simpleType><xs:list itemType="xs:int"/></xs:simpleType></xs:element>
             <xs:any minOccurs="0" maxOccurs="unbounded" processContents="skip"/>
           </xs:sequence>
-          <xs:attribute name="id" type="xs:ID" use="required"/>
+          <xs:attribute name="id" use="required"><xs:simpleType><xs:restriction base="xs:ID">
+            <xs:pattern value="b\d+"/><xs:pattern value="isbn-[0-9X]{10}"/></xs:restriction></xs:simpleType></xs:attribute>
           <xs:attribute name="pages" type="xs:positiveInteger"/>
         </xs:complexType>
       </xs:element>
@@ -1362,23 +1378,25 @@ mod tests {
               <free>true</free><published xsi:nil="true" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>
               <tags>1 2  3</tags><extra><x/></extra><more/></book>"#);
         bad(r#"<book><author>A</author><title>T</title><price>1</price></book>"#, "required attribute id");
-        bad(r#"<book id="b"><title>T</title><price>1</price></book>"#, "unexpected child element <title>");
-        bad(r#"<book id="b"><author>A</author><title>T</title></book>"#, "lacks a required child");
-        bad(r#"<book id="b"><author>A</author><title>T</title><price>-1</price></book>"#, "below the minimum");
-        bad(r#"<book id="b"><author>A</author><title>T</title><price>1.005</price></book>"#, "fraction digits");
+        bad(r#"<book id="b2"><title>T</title><price>1</price></book>"#, "unexpected child element <title>");
+        bad(r#"<book id="b2"><author>A</author><title>T</title></book>"#, "lacks a required child");
+        bad(r#"<book id="b2"><author>A</author><title>T</title><price>-1</price></book>"#, "below the minimum");
+        bad(r#"<book id="b2"><author>A</author><title>T</title><price>1.005</price></book>"#, "fraction digits");
         bad(
-            r#"<book id="b"><author>A</author><title>T</title><genre>Poetry</genre><free>1</free></book>"#,
+            r#"<book id="b2"><author>A</author><title>T</title><genre>Poetry</genre><free>1</free></book>"#,
             "enumerates",
         );
-        bad(r#"<book id="b" pages="0"><author>A</author><title>T</title><free>1</free></book>"#, "attribute pages");
-        bad(r#"<book id="b" x="1"><author>A</author><title>T</title><free>1</free></book>"#, "undeclared attribute x");
-        bad(r#"<book id="b"><author>A</author><title>T<b/></title><free>1</free></book>"#, "simple content");
+        bad(r#"<book id="b2" pages="0"><author>A</author><title>T</title><free>1</free></book>"#, "attribute pages");
+        bad(r#"<book id="b2" x="1"><author>A</author><title>T</title><free>1</free></book>"#, "undeclared attribute x");
+        bad(r#"<book id="b2"><author>A</author><title>T<b/></title><free>1</free></book>"#, "simple content");
         bad(
-            r#"<book id="b"><author>A</author><title>T</title><free>1</free><published>2024-13-01</published></book>"#,
+            r#"<book id="b2"><author>A</author><title>T</title><free>1</free><published>2024-13-01</published></book>"#,
             "<published>",
         );
-        bad(r#"<book id="b"><author>A</author><title>T</title><free>1</free><tags>1 x</tags></book>"#, "<tags>");
-        bad(r#"<book id="b">text<author>A</author><title>T</title><free>1</free></book>"#, "element-only");
+        bad(r#"<book id="b2"><author>A</author><title>T</title><free>1</free><tags>1 x</tags></book>"#, "<tags>");
+        bad(r#"<book id="b2">text<author>A</author><title>T</title><free>1</free></book>"#, "element-only");
+        ok(r#"<book id="isbn-012345678X"><author>A</author><title>T</title><free>1</free></book>"#);
+        bad(r#"<book id="x1"><author>A</author><title>T</title><free>1</free></book>"#, "pattern");
         bad(r#"<magazine/>"#, "no element <magazine>");
     }
 

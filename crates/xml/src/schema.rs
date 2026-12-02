@@ -216,6 +216,11 @@ impl StructSpec {
         !self.known.names.is_empty() && self.known.get(name, usize::MAX).is_some()
     }
 
+    /// The number of names attributes map to.
+    pub fn attribute_count(&self) -> usize {
+        self.attributes.names.len()
+    }
+
     pub fn has_attributes(&self) -> bool {
         !self.attributes.names.is_empty()
     }

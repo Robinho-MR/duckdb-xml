@@ -554,7 +554,12 @@ impl<'a> RecordParser<'a> {
         let options = self.options;
         builder.filled.iter_mut().for_each(|f| *f = false);
         if spec.has_attributes() && !options.exclude_attributes && !attributes.is_empty() {
+            // Once every attribute field has its value, the other attributes need not be read
+            let mut remaining = spec.attribute_count();
             for attribute in attributes.iter() {
+                if remaining == 0 {
+                    break;
+                }
                 let attribute = attribute?;
                 if options.is_dropped_attribute(attribute.name) {
                     continue;
@@ -567,6 +572,7 @@ impl<'a> RecordParser<'a> {
                 let field = &spec.fields[index];
                 self.convert_text(&field.name, &field.spec, &mut builder.fields[index], &value)?;
                 builder.filled[index] = true;
+                remaining -= 1;
             }
         }
         let text_start = self.text.len();

@@ -49,7 +49,7 @@ SELECT typeof(price) FROM read_xml('data/xml/books.xml', all_varchar=true) LIMIT
 VARCHAR
 
 query I
-SELECT tag FROM read_xml('data/xml/books.xml', row_tag='tag')
+SELECT _VALUE FROM read_xml('data/xml/books.xml', row_tag='tag')
 ----
 xml
 programming

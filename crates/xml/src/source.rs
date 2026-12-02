@@ -10,7 +10,8 @@ use duckdb_ext::file_system::File;
 use duckdb_ext::{Error, Result};
 use xml_format::encoding::{detect, encoding_for_label, Detected, TranscodingReader};
 use xml_format::escape::EntityMap;
-use xml_format::records::{RecordSelector, RecordSplitter, Split};
+use xml_format::tokenizer::is_whitespace;
+use xml_format::records::{count_start_tags, find_start_tag_outside_markup, RecordSelector, RecordSplitter, Split};
 
 /// How a file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +40,7 @@ impl Compression {
     }
 
     /// Resolves `Auto` from the path and the first bytes of the file.
-    fn resolve(self, path: &str, magic: &[u8]) -> Compression {
+    pub fn resolve(self, path: &str, magic: &[u8]) -> Compression {
         if self != Compression::Auto {
             return self;
         }
@@ -191,8 +192,8 @@ pub struct Batch {
     pub records: Vec<(u32, u32)>,
     /// Offset of `data` in the decoded document, for error messages.
     pub base_offset: u64,
-    /// Index of the first record in the file, counting from 0.
-    pub first_record: u64,
+    /// Index of the first record in the file, counting from 0; unknown for a range split in parallel.
+    pub first_record: Option<u64>,
     /// The entities the document declares.
     pub entities: Arc<EntityMap>,
     /// Position of this batch in the file, for ordering.
@@ -339,7 +340,7 @@ impl RecordSource {
                 let data = std::mem::replace(&mut self.buffer, next);
                 let batch = Batch {
                     data,
-                    first_record: self.records,
+                    first_record: Some(self.records),
                     base_offset: self.base_offset,
                     entities: self.entities.clone(),
                     index: self.batches,
@@ -365,4 +366,271 @@ impl RecordSource {
             }
         }
     }
+}
+
+//===--------------------------------------------------------------------===//
+// Parallel splitting
+//===--------------------------------------------------------------------===//
+
+/// How a file is split into byte ranges that threads cut into records on their own: every record is an element
+/// named `tag`, which is found from the bytes alone. That is only right where `<tag` cannot also appear inside a
+/// comment, CDATA section or another record, which the neighbouring ranges check (see [`RangeOutcome`]).
+#[derive(Debug, Clone)]
+pub struct ParallelPlan {
+    pub tag: Vec<u8>,
+    pub ignore_namespaces: bool,
+    /// Whether the records are all elements of their level (the default selector).
+    pub strict_siblings: bool,
+    /// Where the first record starts.
+    pub first_offset: u64,
+    pub entities: Arc<EntityMap>,
+}
+
+/// Decides whether a file can be split in parallel, from its first buffer of records: an uncompressed UTF-8 file
+/// whose records all have one name, which only appears as the start of a record.
+pub fn plan_parallel(
+    file: &File,
+    size: u64,
+    path: &str,
+    compression: Compression,
+    encoding: Option<&str>,
+    selector: &RecordSelector,
+    ignore_namespaces: bool,
+    mut source: RecordSource,
+) -> Option<ParallelPlan> {
+    let strict_siblings = *selector == RecordSelector::root_children();
+    if !strict_siblings && !matches!(selector, RecordSelector::Tag(_)) {
+        return None;
+    }
+    let mut head = vec![0u8; size.min(512) as usize];
+    file.read_at(&mut head, 0).ok()?;
+    if compression.resolve(path, &head) != Compression::None {
+        return None;
+    }
+    if let Some(label) = encoding {
+        if !matches!(label.to_ascii_lowercase().as_str(), "auto" | "utf-8" | "utf8" | "ascii" | "us-ascii") {
+            return None;
+        }
+    }
+    if !matches!(detect(&head), Detected::Utf8 { .. }) {
+        return None;
+    }
+    let batch = source.next_batch(usize::MAX).ok()??;
+    let (first_start, _) = *batch.records.first()?;
+    let (_, last_end) = *batch.records.last()?;
+    let name_of = |start: u32| {
+        let rest = &batch.data[start as usize + 1..];
+        let len = rest.iter().position(|b| is_whitespace(*b) || *b == b'>' || *b == b'/').unwrap_or(rest.len());
+        &rest[..len]
+    };
+    let tag = name_of(first_start).to_vec();
+    if batch.records.iter().any(|&(start, _)| name_of(start) != tag.as_slice()) {
+        return None;
+    }
+    if count_start_tags(&batch.data[first_start as usize..last_end as usize], &tag) != batch.records.len() {
+        return None;
+    }
+    Some(ParallelPlan {
+        tag,
+        ignore_namespaces,
+        strict_siblings,
+        first_offset: batch.base_offset + first_start as u64,
+        entities: source.entities(),
+    })
+}
+
+/// Where the records of a range start, as the range sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeOutcome {
+    /// The first record starting in the range.
+    pub first: Option<u64>,
+    /// The first record starting after the range, as splitting the range found it; `None` when there is none.
+    /// Only known when the range has a record.
+    pub next: Option<u64>,
+}
+
+/// The records starting in `[start, end)` of a file. `exact` says that `start` is known to be the start of a
+/// record; otherwise the range starts at the first `<tag` in it.
+pub fn split_range(
+    file: &File,
+    size: u64,
+    plan: &ParallelPlan,
+    start: u64,
+    end: u64,
+    exact: bool,
+    max_record_size: usize,
+    pool: &Arc<BufferPool>,
+    index: u64,
+) -> std::result::Result<(Option<Batch>, RangeOutcome), SourceError> {
+    let io = |e: Error| SourceError::Io(e.raw_message);
+    // A range that does not start at a known record reads a little before it too, to see whether its first
+    // candidate is inside markup that opens before the range
+    let lookback = if exact { 0 } else { (start - plan.first_offset).min(1 << 16) };
+    let base = start - lookback;
+    let read_end = |len: u64| (base + len).min(size);
+    // A little past the range, for the last record of it
+    let mut data = pool.get((end - base) as usize + (1 << 16));
+    let mut loaded = read_end(end - base + (1 << 16));
+    data.resize((loaded - base) as usize, 0);
+    file.read_at(&mut data, base).map_err(io)?;
+    let skip = lookback as usize;
+    let range_end = (end - base) as usize;
+    let first = if exact {
+        Some(0)
+    } else {
+        let mut from = 0;
+        loop {
+            match find_start_tag_outside_markup(&data[from..], &plan.tag).map(|at| from + at) {
+                Some(at) if at < skip => from = at + 1,
+                other => break other.filter(|&at| at < range_end),
+            }
+        }
+    };
+    let Some(first) = first else {
+        pool.put(data);
+        return Ok((None, RangeOutcome { first: None, next: None }));
+    };
+    let mut splitter = RecordSplitter::fragment(plan.tag.clone(), plan.ignore_namespaces, plan.strict_siblings);
+    let mut records = Vec::new();
+    let mut pos = first;
+    let next = loop {
+        let eof = loaded == size;
+        match splitter.next_record(&data, &mut pos, eof) {
+            Ok(Split::Record { start: record_start, end: record_end }) => {
+                if record_start >= range_end {
+                    break Some(base + record_start as u64);
+                }
+                records.push((record_start as u32, record_end as u32));
+            }
+            Ok(Split::End) => break None,
+            Ok(Split::NeedMore) => {
+                if eof {
+                    break None;
+                }
+                if data.len() - pos.min(data.len()) > max_record_size {
+                    return Err(SourceError::Malformed {
+                        offset: base + pos as u64,
+                        message: format!("a record is larger than maximum_record_size ({max_record_size} bytes)"),
+                    });
+                }
+                let grow = (data.len() as u64).max(1 << 20);
+                let new_loaded = read_end(loaded - base + grow);
+                let old_len = data.len();
+                data.resize((new_loaded - base) as usize, 0);
+                file.read_at(&mut data[old_len..], loaded).map_err(io)?;
+                loaded = new_loaded;
+            }
+            Err(e) => return Err(SourceError::Malformed { offset: base + e.offset as u64, message: e.message }),
+        }
+    };
+    let outcome = RangeOutcome { first: Some(base + first as u64), next };
+    if records.is_empty() {
+        pool.put(data);
+        return Ok((None, outcome));
+    }
+    let batch = Batch {
+        data,
+        records,
+        base_offset: base,
+        first_record: None,
+        entities: plan.entities.clone(),
+        index,
+        pool: pool.clone(),
+    };
+    Ok((Some(batch), outcome))
+}
+
+/// A range whose first record is not where the range before it says the next record starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mismatch {
+    pub range: u64,
+    /// Where the record starts, as the ranges before found it.
+    pub expected: u64,
+    pub outcome: RangeOutcome,
+}
+
+/// Checks that the ranges of a parallel split agree on where records start, as their outcomes come in.
+#[derive(Debug, Default)]
+pub struct RangeValidator {
+    outcomes: std::collections::BTreeMap<u64, RangeOutcome>,
+    /// The next range to check.
+    frontier: u64,
+    /// Where the next record starts, as the ranges before the frontier found it.
+    expected: Option<u64>,
+}
+
+impl RangeValidator {
+    /// Records the outcome of range `index`, and checks the ranges that can be checked now; `ends` gives the end of
+    /// a range. Stops at the first range that disagrees, which [`RangeValidator::resolve`] continues from.
+    pub fn add(&mut self, index: u64, outcome: RangeOutcome, ends: impl Fn(u64) -> u64) -> std::result::Result<(), Mismatch> {
+        self.outcomes.insert(index, outcome);
+        self.advance(ends)
+    }
+
+    /// Continues after a mismatch, with where the next record after the mismatched range really starts.
+    pub fn resolve(&mut self, next: Option<u64>, ends: impl Fn(u64) -> u64) -> std::result::Result<(), Mismatch> {
+        self.outcomes.remove(&self.frontier);
+        self.expected = next;
+        self.frontier += 1;
+        self.advance(ends)
+    }
+
+    fn advance(&mut self, ends: impl Fn(u64) -> u64) -> std::result::Result<(), Mismatch> {
+        while let Some(&outcome) = self.outcomes.get(&self.frontier) {
+            if self.frontier == 0 {
+                self.expected = outcome.next;
+            } else {
+                match self.expected {
+                    Some(expected) if expected < ends(self.frontier) => {
+                        if outcome.first != Some(expected) {
+                            return Err(Mismatch { range: self.frontier, expected, outcome });
+                        }
+                        self.expected = outcome.next;
+                    }
+                    _ => {
+                        if outcome.first.is_some() {
+                            // A start the ranges before skipped over: within a record, or in markup
+                            let expected = self.expected.unwrap_or(u64::MAX);
+                            return Err(Mismatch { range: self.frontier, expected, outcome });
+                        }
+                    }
+                }
+            }
+            self.outcomes.remove(&self.frontier);
+            self.frontier += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Repairs a range that started at the wrong place, given where its first record really starts. The rows of the
+/// range were already produced from its own start, so this only works when that start was a real record start too:
+/// then the records between the two starts are what the range missed, which this returns. `None` when the range
+/// produced records it should not have.
+pub fn repair_range(
+    file: &File,
+    size: u64,
+    plan: &ParallelPlan,
+    mismatch: &Mismatch,
+    end: u64,
+    max_record_size: usize,
+    pool: &Arc<BufferPool>,
+    index: u64,
+) -> std::result::Result<Option<(Option<Batch>, Option<u64>)>, SourceError> {
+    if mismatch.expected >= end {
+        return Ok(None);
+    }
+    let (batch, outcome) = split_range(file, size, plan, mismatch.expected, end, true, max_record_size, pool, index)?;
+    let Some(first) = mismatch.outcome.first else {
+        // The range produced nothing: everything it should have is missing
+        return Ok(Some((batch, outcome.next)));
+    };
+    let Some(mut batch) = batch else { return Ok(None) };
+    if outcome.next != mismatch.outcome.next {
+        return Ok(None);
+    }
+    let relative = first - mismatch.expected;
+    let Some(split) = batch.records.iter().position(|&(start, _)| start as u64 == relative) else { return Ok(None) };
+    batch.records.truncate(split);
+    Ok(Some((if batch.records.is_empty() { None } else { Some(batch) }, outcome.next)))
 }

@@ -1,0 +1,63 @@
+# name: test/sql/xml/parallel.test_slow
+# description: threads splitting an uncompressed file themselves agree with a sequential split
+# group: [xml]
+
+require xml
+
+statement ok
+SET threads=8
+
+# records with comments and CDATA sections holding the row tag, other elements among the records, and a footer
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE
+		WHEN i % 997 = 0 THEN '<!-- <row><a>bogus</a></row> --><row><a>' || i || '</a></row>'
+		WHEN i % 1499 = 0 THEN '<row><a>' || i || '</a><c><![CDATA[ <row><a>no</a></row> ]]></c></row>'
+		WHEN i % 3001 = 0 THEN repeat('<note><a>-1</a></note>', 200) || '<row><a>' || i || '</a></row>'
+		ELSE '<row><a>' || i || '</a></row>'
+	END FROM range(300000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '<footer><a>-2</a></footer></root>'
+) TO '__TEST_DIR__/tricky.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+foreach buffer_size 4096 65536 1000000
+
+query III
+SELECT count(*), count(a), sum(a) FROM read_xml('__TEST_DIR__/tricky.xml', columns={'a': 'BIGINT', 'c': 'VARCHAR'}, buffer_size=${buffer_size})
+----
+319801	319801	44999830198
+
+endloop
+
+query III
+SELECT count(*), count(a), sum(a) FROM read_xml('__TEST_DIR__/tricky.xml', columns={'a': 'BIGINT', 'c': 'VARCHAR'}, buffer_size=4096, parallel=false)
+----
+319801	319801	44999830198
+
+# insertion order is kept
+query I
+SELECT count(*) FROM (SELECT a, lag(a) OVER () AS prev FROM read_xml('__TEST_DIR__/tricky.xml', columns={'a': 'BIGINT'}, row_tag='row', buffer_size=4096)) WHERE a < prev
+----
+0
+
+# nested elements of the row tag cannot be told apart from the bytes: an error, never wrong rows
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i > 50000 AND i % 500 = 0 THEN '<row><a>' || i || '</a><row><a>0</a></row></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/nested_rows.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement error
+SELECT count(*) FROM read_xml('__TEST_DIR__/nested_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096)
+----
+could not be split in parallel
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/nested_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, parallel=false)
+----
+200000

@@ -48,6 +48,7 @@ const PARAMETERS: &[(&str, ParamType)] = &[
     ("compression", ParamType::Varchar),
     ("maximum_record_size", ParamType::BigInt),
     ("buffer_size", ParamType::BigInt),
+    ("parallel", ParamType::Boolean),
 ];
 
 /// The named parameters of `read_xml_objects`, which reads records as text.
@@ -59,6 +60,7 @@ const OBJECT_PARAMETERS: &[&str] = &[
     "compression",
     "maximum_record_size",
     "buffer_size",
+    "parallel",
 ];
 
 fn param_type(factory: Factory, ty: ParamType) -> Result<LogicalType> {
@@ -106,6 +108,8 @@ pub struct ReadOptions {
     pub compression: Compression,
     pub max_record_size: usize,
     pub buffer_size: usize,
+    /// Whether threads may split an uncompressed file themselves.
+    pub parallel: bool,
     pub date_format: Option<StrpFormat>,
     pub timestamp_format: Option<StrpFormat>,
 }
@@ -182,6 +186,7 @@ impl ReadOptions {
             compression: Compression::Auto,
             max_record_size: DEFAULT_MAX_RECORD_SIZE as usize,
             buffer_size: DEFAULT_BUFFER_SIZE as usize,
+            parallel: true,
             date_format: None,
             timestamp_format: None,
         };
@@ -246,6 +251,7 @@ impl ReadOptions {
                 "encoding" => options.encoding = Some(varchar(value)?),
                 "compression" => options.compression = Compression::parse(&varchar(value)?)?,
                 "maximum_record_size" => options.max_record_size = non_negative(name, value.as_i64()?)?.max(1024),
+                "parallel" => options.parallel = value.as_bool()?,
                 "buffer_size" => options.buffer_size = non_negative(name, value.as_i64()?)?.clamp(4096, 1 << 30),
                 _ => unreachable!("unknown parameter {name}"),
             }

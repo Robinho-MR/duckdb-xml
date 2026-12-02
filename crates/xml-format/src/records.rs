@@ -141,11 +141,30 @@ pub struct RecordSplitter {
     /// Whether the root element has been closed: anything after it but comments and PIs is an error.
     seen_root: bool,
     entities: EntityMap,
+    /// Splits a fragment of a document, from a position between records: the end of the input is not an error.
+    fragment: bool,
+    /// In a fragment: the records are all the elements at their level, so any element between records is one.
+    strict_siblings: bool,
 }
 
 impl RecordSplitter {
     pub fn new(selector: RecordSelector, ignore_namespaces: bool) -> Self {
-        RecordSplitter { selector, ignore_namespaces, stack: Vec::new(), depth: 0, seen_root: false, entities: EntityMap::default() }
+        RecordSplitter {
+            selector,
+            ignore_namespaces,
+            stack: Vec::new(),
+            depth: 0,
+            seen_root: false,
+            entities: EntityMap::default(),
+            fragment: false,
+            strict_siblings: false,
+        }
+    }
+
+    /// A splitter for the records named `tag` of a fragment of a document that starts between records.
+    /// With `strict_siblings`, any element between records is a record too.
+    pub fn fragment(tag: Vec<u8>, ignore_namespaces: bool, strict_siblings: bool) -> Self {
+        RecordSplitter { fragment: true, strict_siblings, ..RecordSplitter::new(RecordSelector::Tag(tag), ignore_namespaces) }
     }
 
     /// The entities declared by the DOCTYPE, once the splitter has passed it.
@@ -238,6 +257,9 @@ impl RecordSplitter {
     }
 
     fn finish(&self, at: usize) -> XmlResult<Split> {
+        if self.fragment {
+            return Ok(Split::End);
+        }
         if self.depth > 0 || !self.stack.is_empty() {
             return Err(XmlError::new(at, "unexpected end of input: the document element is not closed"));
         }
@@ -245,6 +267,10 @@ impl RecordSplitter {
     }
 
     fn is_record(&self, name: &[u8]) -> bool {
+        if self.strict_siblings {
+            // Every element between records is a sibling of them
+            return true;
+        }
         match &self.selector {
             RecordSelector::Tag(tag) => names_match(tag, name, self.ignore_namespaces),
             RecordSelector::Path(steps) => path_matches(steps, &self.stack, name, self.ignore_namespaces),
@@ -323,6 +349,62 @@ impl RecordSplitter {
     }
 }
 
+/// The first position at or after `from` where a start tag named `tag` begins, judged by the bytes alone.
+pub fn find_start_tag(buf: &[u8], from: usize, tag: &[u8]) -> Option<usize> {
+    let mut needle = Vec::with_capacity(tag.len() + 1);
+    needle.push(b'<');
+    needle.extend_from_slice(tag);
+    let finder = memmem::Finder::new(&needle);
+    let mut pos = from;
+    while let Some(found) = finder.find(&buf[pos.min(buf.len())..]) {
+        let at = pos + found;
+        match buf.get(at + needle.len()) {
+            Some(b) if is_whitespace(*b) || *b == b'>' || *b == b'/' => return Some(at),
+            // Past the end: a candidate the caller has to read more for
+            None => return Some(at),
+            _ => pos = at + 1,
+        }
+    }
+    None
+}
+
+/// Like [`find_start_tag`], but skips candidates inside a comment, CDATA section or processing instruction that
+/// opens in `buf` before them.
+pub fn find_start_tag_outside_markup(buf: &[u8], tag: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    loop {
+        let at = find_start_tag(buf, pos, tag)?;
+        // The last opening of markup before the candidate, and whether it was closed before the candidate
+        let prefix = &buf[..at];
+        let mut skip_to = None;
+        for (open, close) in [(&b"<!--"[..], &b"-->"[..]), (b"<![CDATA[", b"]]>"), (b"<?", b"?>")] {
+            if let Some(opened) = memmem::rfind(prefix, open) {
+                let closed = memmem::find(&buf[opened + open.len()..], close).map(|n| opened + open.len() + n + close.len());
+                match closed {
+                    Some(end) if end <= at => {}
+                    Some(end) => skip_to = Some(skip_to.map_or(end, |s: usize| s.max(end))),
+                    None => return None,
+                }
+            }
+        }
+        match skip_to {
+            Some(end) => pos = end,
+            None => return Some(at),
+        }
+    }
+}
+
+/// The number of start tags named `tag` in `buf`, judged by the bytes alone.
+pub fn count_start_tags(buf: &[u8], tag: &[u8]) -> usize {
+    let mut count = 0;
+    let mut pos = 0;
+    while let Some(at) = find_start_tag(buf, pos, tag) {
+        count += 1;
+        pos = at + 1;
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +473,28 @@ mod tests {
                 PathStep { name: Some(b"b".to_vec()), descendant: false }
             ])
         );
+    }
+
+    #[test]
+    fn fragments() {
+        let doc = b"<r><!-- <row> --><row a='1'><row/></row><x/><row>2</row></r>";
+        assert_eq!(count_start_tags(doc, b"row"), 4);
+        assert_eq!(find_start_tag(doc, 5, b"row"), Some(8));
+        let start = find_start_tag(doc, 9, b"row").unwrap();
+        assert_eq!(start, 17);
+        let mut splitter = RecordSplitter::fragment(b"row".to_vec(), false, false);
+        let mut pos = start;
+        let mut records = Vec::new();
+        while let Split::Record { start, end } = splitter.next_record(doc, &mut pos, true).unwrap() {
+            records.push(String::from_utf8_lossy(&doc[start..end]).to_string());
+        }
+        assert_eq!(records, ["<row a='1'><row/></row>", "<row>2</row>"]);
+        assert_eq!(find_start_tag_outside_markup(&doc[3..], b"row"), Some(14));
+        assert_eq!(find_start_tag_outside_markup(b"<x><![CDATA[<row>]]></x><row/>", b"row"), Some(24));
+        let mut strict = RecordSplitter::fragment(b"row".to_vec(), false, true);
+        let mut pos = start;
+        assert!(matches!(strict.next_record(doc, &mut pos, true), Ok(Split::Record { .. })));
+        assert!(matches!(strict.next_record(doc, &mut pos, true), Ok(Split::Record { start: 40, end: 44 })));
     }
 
     #[test]

@@ -30,7 +30,10 @@ use crate::builder::{Builder, ConvertContext, StructBuilder};
 use crate::options::{parameters, ReadOptions};
 use crate::parser::{RecordError, RecordParser};
 use crate::schema::{logical_type_for, record_spec, StructSpec};
-use crate::source::{open_stream, Batch, FileReader, RecordSource, SourceError};
+use crate::source::{
+    open_stream, plan_parallel, repair_range, split_range, Batch, BufferPool, FileReader, ParallelPlan, RangeValidator, RecordSource,
+    SourceError,
+};
 
 /// The table function that reads one file into columns.
 const SINGLE_FILE_FUNCTION: &str = "read_xml_file";
@@ -147,8 +150,28 @@ enum Output {
     FileRowNumber,
 }
 
+/// A file split into byte ranges, which the threads cut into records themselves.
+struct ParallelScan {
+    plan: ParallelPlan,
+    ranges: u64,
+    range_size: u64,
+    next_range: Mutex<u64>,
+    validator: Mutex<RangeValidator>,
+    /// Records ranges missed, for any thread to produce.
+    repairs: Mutex<Vec<Batch>>,
+    pool: Arc<BufferPool>,
+}
+
+impl ParallelScan {
+    fn bounds(&self, size: u64, range: u64) -> (u64, u64) {
+        let start = self.plan.first_offset + range * self.range_size;
+        (start, (start + self.range_size).min(size))
+    }
+}
+
 pub struct GlobalState {
     source: Mutex<RecordSource>,
+    parallel: Option<ParallelScan>,
     spec: StructSpec,
     outputs: Vec<Output>,
     /// Bytes of the file read so far, for progress.
@@ -158,6 +181,8 @@ pub struct GlobalState {
 }
 
 pub struct LocalState {
+    /// A range claimed in a parallel scan, not split yet.
+    range: Option<u64>,
     batch: Option<Batch>,
     next_record: usize,
     builder: StructBuilder,
@@ -226,8 +251,34 @@ impl TableFunctionCallbacks for XmlScan {
         let source = open_source(bind_data, consumed.clone())?;
         // A thread per batch of the file, as far as its size tells
         let batches = (bind_data.size as usize / bind_data.options.buffer_size.max(1)) + 1;
+        let options = &bind_data.options;
+        let wants_row_numbers = outputs.iter().any(|o| matches!(o, Output::FileRowNumber));
+        let range_size = options.buffer_size as u64;
+        let parallel = if options.parallel && !wants_row_numbers && bind_data.size >= 2 * range_size {
+            plan_parallel(
+                &bind_data.file,
+                bind_data.size,
+                &bind_data.path,
+                options.compression,
+                options.encoding.as_deref(),
+                &options.selector,
+                options.mapping.ignore_namespaces,
+                open_source(bind_data, Arc::new(AtomicU64::new(0)))?,
+            )
+        } else {
+            None
+        };
+        let parallel = parallel.map(|plan| ParallelScan {
+            ranges: (bind_data.size - plan.first_offset).div_ceil(range_size),
+            plan,
+            range_size,
+            next_range: Mutex::new(0),
+            validator: Mutex::new(RangeValidator::default()),
+            repairs: Mutex::new(Vec::new()),
+            pool: Arc::new(BufferPool::default()),
+        });
         let global_state =
-            GlobalState { source: Mutex::new(source), spec, outputs, consumed, failed: Mutex::new(None) };
+            GlobalState { source: Mutex::new(source), parallel, spec, outputs, consumed, failed: Mutex::new(None) };
         Ok((Some(global_state), Some(batches.min(256))))
     }
 
@@ -240,6 +291,7 @@ impl TableFunctionCallbacks for XmlScan {
     ) -> Result<Option<LocalState>> {
         let global_state = required(global_state, "global state")?;
         Ok(Some(LocalState {
+            range: None,
             batch: None,
             next_record: 0,
             builder: StructBuilder::new(&global_state.spec),
@@ -258,6 +310,11 @@ impl TableFunctionCallbacks for XmlScan {
     ) -> Result<()> {
         let global_state = required(global_state, "global state")?;
         let local = required(local_state, "local state")?;
+        if let Some(range) = local.range.take() {
+            let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
+            local.batch = split_parallel_range(bind_data, global_state, parallel, range)?;
+            local.next_record = 0;
+        }
         let Some(batch) = local.batch.as_ref() else { return Ok(()) };
         let capacity = output.capacity()?;
         let options = &bind_data.options;
@@ -291,13 +348,13 @@ impl TableFunctionCallbacks for XmlScan {
                 parser.parse_record(record, 0, &global_state.spec, &mut local.builder)
             };
             match result {
-                Ok(()) => local.row_numbers.push((batch.first_record + index as u64) as i64),
+                Ok(()) => local.row_numbers.push(batch.first_record.map_or(-1, |first| (first + index as u64) as i64)),
                 Err(error) => {
                     local.builder.truncate(rows_before);
                     if options.ignore_errors {
                         continue;
                     }
-                    return Err(record_error(&bind_data.path, offset, batch.first_record + index as u64 + 1, error));
+                    return Err(record_error(&bind_data.path, offset, batch.first_record.map(|first| first + index as u64 + 1), error));
                 }
             }
         }
@@ -336,10 +393,75 @@ impl TableFunctionCallbacks for XmlScan {
     }
 }
 
-fn record_error(path: &str, offset: u64, record: u64, error: RecordError) -> Error {
+/// Splits a range of a parallel scan, and checks it against its neighbours.
+fn split_parallel_range(
+    bind_data: &BindData,
+    global_state: &GlobalState,
+    parallel: &ParallelScan,
+    range: u64,
+) -> Result<Option<Batch>> {
+    let fail = |message: String| {
+        *lock(&global_state.failed) = Some(message.clone());
+        Error::invalid_input(message)
+    };
+    let (start, end) = parallel.bounds(bind_data.size, range);
+    let result = split_range(
+        &bind_data.file,
+        bind_data.size,
+        &parallel.plan,
+        start,
+        end,
+        range == 0,
+        bind_data.options.max_record_size,
+        &parallel.pool,
+        range,
+    );
+    global_state.consumed.fetch_add(end - start, Ordering::Relaxed);
+    let (batch, outcome) = match result {
+        Ok(result) => result,
+        Err(error) => return Err(fail(source_error(&bind_data.path, error).raw_message)),
+    };
+    let ends = |r| parallel.bounds(bind_data.size, r).1;
+    let mut validator = lock(&parallel.validator);
+    let mut checked = validator.add(range, outcome, ends);
+    while let Err(mismatch) = checked {
+        let end = ends(mismatch.range);
+        let repaired = repair_range(
+            &bind_data.file,
+            bind_data.size,
+            &parallel.plan,
+            &mismatch,
+            end,
+            bind_data.options.max_record_size,
+            &parallel.pool,
+            mismatch.range,
+        )
+        .map_err(|error| fail(source_error(&bind_data.path, error).raw_message))?;
+        let Some((missed, next)) = repaired else {
+            let tag = String::from_utf8_lossy(&parallel.plan.tag);
+            return Err(fail(format!(
+                "XML: \"{}\" could not be split in parallel near byte {}: <{tag} also appears inside comments, CDATA \
+                 sections or other <{tag}> elements. Set parallel = false",
+                bind_data.path,
+                mismatch.outcome.first.unwrap_or(mismatch.expected)
+            )));
+        };
+        if let Some(missed) = missed {
+            lock(&parallel.repairs).push(missed);
+        }
+        checked = validator.resolve(next, ends);
+    }
+    Ok(batch)
+}
+
+fn record_error(path: &str, offset: u64, record: Option<u64>, error: RecordError) -> Error {
+    let record = match record {
+        Some(number) => format!("record {number} of \"{path}\""),
+        None => format!("a record of \"{path}\""),
+    };
     match error {
         RecordError::Malformed(e) => Error::invalid_input(format!(
-            "XML: record {record} of \"{path}\" is not well-formed: {} (at byte {}); ignore_errors = true skips such records",
+            "XML: {record} is not well-formed: {} (at byte {}); ignore_errors = true skips such records",
             e.message,
             offset + e.offset as u64
         )),
@@ -354,7 +476,7 @@ fn record_error(path: &str, offset: u64, record: u64, error: RecordError) -> Err
                 value.push_str("...");
             }
             Error::conversion(format!(
-                "XML: record {record} of \"{path}\" (at byte {offset}): could not convert \"{value}\" in field \"{field}\" to {type_name}{}. \
+                "XML: {record} (at byte {offset}): could not convert \"{value}\" in field \"{field}\" to {type_name}{}. \
                  Declare the column with column_types, raise sample_size so inference sees the value, or set ignore_errors = true",
                 message.map(|m| format!(" ({m})")).unwrap_or_default()
             ))
@@ -375,6 +497,20 @@ impl TableClaimBatchCallbacks for XmlScan {
         local.batch = None;
         if let Some(message) = lock(&global_state.failed).as_ref() {
             return Err(Error::invalid_input(message.clone()));
+        }
+        if let Some(parallel) = &global_state.parallel {
+            if let Some(batch) = lock(&parallel.repairs).pop() {
+                local.batch = Some(batch);
+                local.next_record = 0;
+                return Ok(true);
+            }
+            let mut next = lock(&parallel.next_range);
+            if *next >= parallel.ranges {
+                return Ok(false);
+            }
+            local.range = Some(*next);
+            *next += 1;
+            return Ok(true);
         }
         let mut source = lock(&global_state.source);
         match source.next_batch(usize::MAX) {

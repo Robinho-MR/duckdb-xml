@@ -142,3 +142,18 @@ query I
 SELECT to_xml({'m': MAP {'k1': {'a': 1}, 'k2': NULL}})
 ----
 <ROW><m><k1><a>1</a></k1></m></ROW>
+
+# Partitioned writes name their files .xml, and read back with the partitions as columns
+statement ok
+COPY (SELECT i, i % 3 AS p, 'x' || i AS s FROM range(10) t(i)) TO '__TEST_DIR__/xml_parts' (FORMAT xml, PARTITION_BY p)
+
+query III
+SELECT p, count(*), min(s) FROM read_xml('__TEST_DIR__/xml_parts/*/*.xml') WHERE p >= 1 GROUP BY p ORDER BY p
+----
+1	3	x1
+2	3	x2
+
+query I
+SELECT count(*) FROM glob('__TEST_DIR__/xml_parts/p=0/*.xml')
+----
+1

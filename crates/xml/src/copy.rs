@@ -805,5 +805,5 @@ impl CopyToStatisticsCallbacks for Xml {
 }
 
 pub fn register(ext: &Extension) -> Result<()> {
-    CopyFunctionBuilder::new("xml", Xml).with_statistics().register(ext)
+    CopyFunctionBuilder::new("xml", Xml).with_fallback_extension("xml").with_statistics().register(ext)
 }

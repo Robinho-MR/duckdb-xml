@@ -572,7 +572,7 @@ pub(crate) fn value_xml(
                     out.push(b'<');
                     out.extend_from_slice(name.as_bytes());
                     out.push(b'>');
-                    value_xml(factory, "item", &item, options, out)?;
+                    value_xml(factory, &options.array_element_name, &item, options, out)?;
                     out.extend_from_slice(b"</");
                     out.extend_from_slice(name.as_bytes());
                     out.push(b'>');

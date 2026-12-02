@@ -44,6 +44,7 @@ const PARAMETERS: &[(&str, ParamType)] = &[
     ("date_format", ParamType::Varchar),
     ("timestamp_format", ParamType::Varchar),
     ("ignore_errors", ParamType::Boolean),
+    ("mode", ParamType::Varchar),
     ("corrupt_record_column", ParamType::Varchar),
     ("wildcard_column", ParamType::Varchar),
     ("encoding", ParamType::Varchar),
@@ -205,6 +206,7 @@ impl ReadOptions {
         let names: Vec<&str> =
             PARAMETERS.iter().map(|(n, _)| *n).filter(|n| !objects || OBJECT_PARAMETERS.contains(n)).collect();
         let mut types = InferTypes::default();
+        let mut mode = None;
         for name in names.iter() {
             let Some(argument) = arguments.iter().skip(1).find(|a| a.name.eq_ignore_ascii_case(name)) else { continue };
             let Some(value) = argument.value.as_ref() else {
@@ -270,6 +272,7 @@ impl ReadOptions {
                     options.timestamp_format = Some(format);
                 }
                 "ignore_errors" => options.ignore_errors = value.as_bool()?,
+                "mode" => mode = Some(varchar(value)?.to_ascii_uppercase()),
                 "corrupt_record_column" => {
                     let column = varchar(value)?;
                     if column.is_empty() {
@@ -293,6 +296,19 @@ impl ReadOptions {
             }
         }
         options.mapping.types = types;
+        // Spark's modes of handling records that cannot be read
+        match mode.as_deref() {
+            None | Some("FAILFAST") => {}
+            Some("DROPMALFORMED") => options.ignore_errors = true,
+            Some("PERMISSIVE") => {
+                options.corrupt_record_column.get_or_insert_with(|| "_corrupt_record".to_string());
+            }
+            Some(other) => {
+                return Err(Error::invalid_input(format!(
+                    "XML: unknown mode '{other}', expected PERMISSIVE, DROPMALFORMED or FAILFAST"
+                )))
+            }
+        }
         if options.corrupt_record_column.is_some()
             && options.corrupt_record_column.as_deref() == options.mapping.wildcard_column.as_deref()
         {

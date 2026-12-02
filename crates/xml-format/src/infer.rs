@@ -88,6 +88,8 @@ pub struct MappingOptions {
     pub null_values: Vec<Vec<u8>>,
     /// Name of the field that collects, as XML, the child elements no other field of its STRUCT reads.
     pub wildcard_column: Option<String>,
+    /// When writing, the element of each inner list of a list of lists.
+    pub array_element_name: String,
     pub types: InferTypes,
 }
 
@@ -101,6 +103,7 @@ impl Default for MappingOptions {
             trim_whitespace: true,
             null_values: Vec::new(),
             wildcard_column: None,
+            array_element_name: "item".to_string(),
             types: InferTypes::default(),
         }
     }

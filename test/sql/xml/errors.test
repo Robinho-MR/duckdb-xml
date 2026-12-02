@@ -77,3 +77,27 @@ statement error
 FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'bad': 'INT'}, corrupt_record_column='bad')
 ----
 must be a VARCHAR
+
+# Spark's mode option
+query III
+FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, mode='permissive')
+----
+1	x	NULL
+NULL	NULL	<row><a>oops</a><b>y</b></row>
+3	z	NULL
+
+query II
+FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, mode='DROPMALFORMED')
+----
+1	x
+3	z
+
+statement error
+FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, mode='FAILFAST')
+----
+could not convert
+
+statement error
+FROM read_xml('data/xml/malformed.xml', mode='lenient')
+----
+unknown mode

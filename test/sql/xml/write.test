@@ -71,3 +71,22 @@ statement error
 COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, encoding 'latin1')
 ----
 only UTF-8
+
+# the inner lists of a list of lists are written as elements named array_element_name
+statement ok
+COPY (SELECT [[1, 2], [3]] m, 1 id) TO '__TEST_DIR__/nested_lists.xml' (FORMAT xml, array_element_name 'v', pretty false)
+
+query I
+SELECT content LIKE '%<m><v>1</v><v>2</v></m><m><v>3</v></m>%' FROM read_text('__TEST_DIR__/nested_lists.xml')
+----
+true
+
+query II
+FROM read_xml('__TEST_DIR__/nested_lists.xml', columns={'m': 'INT[][]', 'id': 'INT'})
+----
+[[1, 2], [3]]	1
+
+statement error
+COPY (SELECT [[1]] m) TO '__TEST_DIR__/bad.xml' (FORMAT xml, array_element_name '1x')
+----
+array_element_name

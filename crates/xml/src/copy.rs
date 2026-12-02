@@ -100,6 +100,7 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
             "row_tag" | "rowtag" => result.row_tag = as_text(factory, &value)?,
             "attribute_prefix" | "attributeprefix" => result.mapping.attribute_prefix = as_text(factory, &value)?,
             "value_tag" | "valuetag" => result.mapping.value_tag = as_text(factory, &value)?,
+            "array_element_name" | "arrayelementname" => result.mapping.array_element_name = as_text(factory, &value)?,
             "declaration" => result.declaration = as_bool(factory, &value)?,
             "pretty" | "indent" => result.pretty = as_bool(factory, &value)?,
             "null_value" | "nullvalue" => {
@@ -140,6 +141,7 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
     result.compression = compression;
     check_name("root_tag", &result.root_tag)?;
     check_name("row_tag", &result.row_tag)?;
+    check_name("array_element_name", &result.mapping.array_element_name)?;
     if result.mapping.value_tag.is_empty() {
         return Err(Error::binder("XML: value_tag must not be empty"));
     }

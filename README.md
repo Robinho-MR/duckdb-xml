@@ -57,6 +57,7 @@ element by name (for elements whose children vary); a VARCHAR column for an elem
 | `date_format`, `timestamp_format` | ISO 8601 | strptime formats for dates and timestamps |
 | `ignore_errors` | false | Skip records that are malformed or do not convert |
 | `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode) |
+| `mode` | `FAILFAST` | Spark's: `PERMISSIVE` is `corrupt_record_column = '_corrupt_record'`, `DROPMALFORMED` is `ignore_errors` |
 | `wildcard_column` | | A VARCHAR (or VARCHAR[]) column, or STRUCT field, of this name collects the child elements no other column reads, as XML (Spark's `wildcardColName`); added as VARCHAR when not declared |
 | `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
@@ -108,6 +109,7 @@ are left out. What `read_xml` reads, it writes back.
 | `root_tag` | `ROWS` | |
 | `row_tag` | `ROW` | |
 | `attribute_prefix`, `value_tag` | `_`, `_VALUE` | |
+| `array_element_name` | `item` | Element of each inner list of a list of lists |
 | `declaration` | true | Write `<?xml version="1.0" encoding="UTF-8"?>` |
 | `pretty` | true | One element per line, indented |
 | `null_value` | | Write NULLs as elements holding this text |

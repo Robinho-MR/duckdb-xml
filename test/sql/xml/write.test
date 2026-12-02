@@ -114,3 +114,31 @@ statement error
 COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data a="<"')
 ----
 <REGEX>:.*not well-formed.*
+
+# Every type is written as to_xml writes it: dates, timestamps and decimals from their vectors, nested types recursively
+statement ok
+CREATE TABLE typed AS SELECT
+	i AS _id,
+	CASE WHEN i % 7 = 0 THEN NULL ELSE DATE '2000-01-01' + (i * 37)::INT END AS _d,
+	CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN DATE '0044-03-15' - INTERVAL 100 YEAR WHEN 2 THEN 'infinity'::TIMESTAMP ELSE TIMESTAMP '1960-01-01 00:00:00.5' - to_seconds(i) END AS ts,
+	((i % 70) * 1.25 - 40)::DECIMAL(4,2) AS d4, (i * -123.678)::DECIMAL(9,3) AS d9, (i * 98765432.1)::DECIMAL(18,1) AS d18, (i * 0.000001)::DECIMAL(30,8) AS d30,
+	CASE WHEN i % 3 = 0 THEN NULL ELSE {'_k': DATE '2020-02-29' + i::INT, 'v': (i / 3)::DECIMAL(10,2), 'n': {'x': CASE WHEN i % 2 = 0 THEN NULL ELSE 'a<&>' || i END, '_y': i}, 'e': [1, NULL, i]} END AS s,
+	[{'a': i, '_b': 'q"' || i}, NULL, {'a': NULL, '_b': NULL}] AS ls,
+	CASE WHEN i % 6 = 0 THEN NULL ELSE [[i, i + 1], [], NULL, [NULL]] END AS ll,
+	MAP {'m1': i, 'm2': NULL} AS mp,
+	(['a','b','c'])[i % 3 + 1]::ENUM('a','b','c') AS en,
+	{'_VALUE': i, '_attr': 'z'} AS sv
+FROM range(3000) t(i)
+
+statement ok
+COPY typed TO '__TEST_DIR__/typed.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT (SELECT content FROM read_text('__TEST_DIR__/typed.xml')) = '<ROWS>' || (SELECT string_agg(to_xml(typed), '' ORDER BY _id) FROM typed) || '</ROWS>' || chr(10)
+----
+true
+
+query I
+SELECT to_xml({'m': MAP {'k1': {'a': 1}, 'k2': NULL}})
+----
+<ROW><m><k1><a>1</a></k1></m></ROW>

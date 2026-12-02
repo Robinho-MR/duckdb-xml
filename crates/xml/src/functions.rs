@@ -789,9 +789,24 @@ pub(crate) fn value_xml(
             out.push(b'<');
             out.extend_from_slice(name.as_bytes());
             out.push(b'>');
-            for entry in value.children()? {
-                let kv = entry.children()?;
-                value_xml(factory, &kv[0].to_text()?, &kv[1], options, out)?;
+            // The children of a MAP value are its keys and values, alternating (or, from older hosts, entries)
+            let children = value.children()?;
+            let mut pairs = Vec::new();
+            if children.iter().all(|c| c.type_().is_ok_and(|t| t.id() == LogicalTypeId::Struct)) {
+                for entry in &children {
+                    let mut kv = entry.children()?.into_iter();
+                    if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
+                        pairs.push((k, v));
+                    }
+                }
+            } else {
+                let mut children = children.into_iter();
+                while let (Some(k), Some(v)) = (children.next(), children.next()) {
+                    pairs.push((k, v));
+                }
+            }
+            for (key, item) in pairs {
+                value_xml(factory, &key.to_text()?, &item, options, out)?;
             }
             out.extend_from_slice(b"</");
             out.extend_from_slice(name.as_bytes());

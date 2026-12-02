@@ -162,25 +162,6 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
     Ok(result)
 }
 
-/// How the cells of a column are written.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Render {
-    Varchar,
-    Bool,
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-    F32,
-    F64,
-    /// Through a DuckDB value: dates, decimals, nested types, ...
-    Generic,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Attribute,
@@ -192,7 +173,6 @@ struct Column {
     /// The name of an attribute or element.
     tag: String,
     role: Role,
-    render: Render,
 }
 
 struct WriteBindData {
@@ -213,24 +193,6 @@ struct WriteInitData {
 
 struct WriteBatchData {
     bytes: Vec<u8>,
-}
-
-fn render_for(ty: &LogicalType) -> Render {
-    match ty.id() {
-        LogicalTypeId::Varchar => Render::Varchar,
-        LogicalTypeId::Boolean => Render::Bool,
-        LogicalTypeId::TinyInt => Render::I8,
-        LogicalTypeId::SmallInt => Render::I16,
-        LogicalTypeId::Integer => Render::I32,
-        LogicalTypeId::BigInt => Render::I64,
-        LogicalTypeId::UTinyInt => Render::U8,
-        LogicalTypeId::USmallInt => Render::U16,
-        LogicalTypeId::UInteger => Render::U32,
-        LogicalTypeId::UBigInt => Render::U64,
-        LogicalTypeId::Float => Render::F32,
-        LogicalTypeId::Double => Render::F64,
-        _ => Render::Generic,
-    }
 }
 
 fn compress(data: &[u8], compression: WriteCompression) -> Result<Vec<u8>> {
@@ -272,17 +234,24 @@ fn write_float(out: &mut Vec<u8>, value: f64) {
     }
 }
 
-/// Typed reads of one column of a chunk.
+/// Typed reads of a column of scalars.
 enum Cells<'a> {
     Varchar(duckdb_ext::vector::Values<'a, StringT>),
     Bool(duckdb_ext::vector::Values<'a, bool>),
     I64(Box<dyn Fn(usize) -> Option<i64> + 'a>),
     U64(Box<dyn Fn(usize) -> Option<u64> + 'a>),
     F64(Box<dyn Fn(usize) -> Option<f64> + 'a>),
+    /// Days since 1970-01-01.
+    Date(duckdb_ext::vector::Values<'a, i32>, Vector<'a>),
+    /// Microseconds since 1970-01-01.
+    Timestamp(duckdb_ext::vector::Values<'a, i64>, Vector<'a>),
+    /// The unscaled value and the scale.
+    Decimal(Box<dyn Fn(usize) -> Option<i128> + 'a>, u8),
+    /// Through a DuckDB value, as DuckDB writes it as text.
     Generic(Vector<'a>),
 }
 
-fn cells<'a>(vector: Vector<'a>, render: Render) -> Result<Cells<'a>> {
+fn cells<'a>(vector: Vector<'a>, ty: &LogicalType) -> Result<Cells<'a>> {
     macro_rules! signed {
         ($t:ty) => {{
             let values = vector.values::<$t>()?;
@@ -295,28 +264,108 @@ fn cells<'a>(vector: Vector<'a>, render: Render) -> Result<Cells<'a>> {
             Cells::U64(Box::new(move |row| values.get(row).map(|v| v as u64)))
         }};
     }
-    Ok(match render {
-        Render::Varchar => Cells::Varchar(vector.values::<StringT>()?),
-        Render::Bool => Cells::Bool(vector.values::<bool>()?),
-        Render::I8 => signed!(i8),
-        Render::I16 => signed!(i16),
-        Render::I32 => signed!(i32),
-        Render::I64 => signed!(i64),
-        Render::U8 => unsigned!(u8),
-        Render::U16 => unsigned!(u16),
-        Render::U32 => unsigned!(u32),
-        Render::U64 => unsigned!(u64),
-        Render::F32 => {
+    macro_rules! decimal {
+        ($t:ty, $scale:expr) => {{
+            let values = vector.values::<$t>()?;
+            Cells::Decimal(Box::new(move |row| values.get(row).map(i128::from)), $scale)
+        }};
+    }
+    Ok(match ty.id() {
+        LogicalTypeId::Varchar => Cells::Varchar(vector.values::<StringT>()?),
+        LogicalTypeId::Boolean => Cells::Bool(vector.values::<bool>()?),
+        LogicalTypeId::TinyInt => signed!(i8),
+        LogicalTypeId::SmallInt => signed!(i16),
+        LogicalTypeId::Integer => signed!(i32),
+        LogicalTypeId::BigInt => signed!(i64),
+        LogicalTypeId::UTinyInt => unsigned!(u8),
+        LogicalTypeId::USmallInt => unsigned!(u16),
+        LogicalTypeId::UInteger => unsigned!(u32),
+        LogicalTypeId::UBigInt => unsigned!(u64),
+        LogicalTypeId::Float => {
             let values = vector.values::<f32>()?;
             // Through the shortest text of the f32, so 0.1f32 is written as 0.1
             Cells::F64(Box::new(move |row| values.get(row).map(|v| v.to_string().parse::<f64>().unwrap_or(v as f64))))
         }
-        Render::F64 => {
+        LogicalTypeId::Double => {
             let values = vector.values::<f64>()?;
             Cells::F64(Box::new(move |row| values.get(row)))
         }
-        Render::Generic => Cells::Generic(vector),
+        LogicalTypeId::Date => Cells::Date(vector.values::<i32>()?, vector),
+        LogicalTypeId::Timestamp => Cells::Timestamp(vector.values::<i64>()?, vector),
+        LogicalTypeId::Decimal => {
+            let scale = ty.decimal_scale()?;
+            match ty.decimal_width()? {
+                0..=4 => decimal!(i16, scale),
+                5..=9 => decimal!(i32, scale),
+                10..=18 => decimal!(i64, scale),
+                _ => {
+                    let values = vector.values::<duckdb_ext::vector::Hugeint>()?;
+                    Cells::Decimal(Box::new(move |row| values.get(row).map(i128::from)), scale)
+                }
+            }
+        }
+        _ => Cells::Generic(vector),
     })
+}
+
+/// The civil date of a day count since 1970-01-01.
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// Writes a date as DuckDB does, for years 1 to 9999; false for others (and infinities).
+fn write_date(days: i64, out: &mut Vec<u8>) -> bool {
+    let (year, month, day) = civil(days);
+    if !(1..=9999).contains(&year) {
+        return false;
+    }
+    let _ = write!(out, "{year:04}-{month:02}-{day:02}");
+    true
+}
+
+/// Writes a timestamp as DuckDB does (`2024-01-02 03:04:05.5`), for years 1 to 9999.
+fn write_timestamp(micros: i64, out: &mut Vec<u8>) -> bool {
+    let (days, time) = (micros.div_euclid(86_400_000_000), micros.rem_euclid(86_400_000_000));
+    if !write_date(days, out) {
+        return false;
+    }
+    let seconds = time / 1_000_000;
+    let _ = write!(out, " {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let fraction = time % 1_000_000;
+    if fraction != 0 {
+        let digits = format!("{fraction:06}");
+        out.push(b'.');
+        out.extend_from_slice(digits.trim_end_matches('0').as_bytes());
+    }
+    true
+}
+
+fn write_decimal(value: i128, scale: u8, out: &mut Vec<u8>) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    let digits = value.unsigned_abs().to_string();
+    let scale = scale as usize;
+    if scale == 0 {
+        out.extend_from_slice(digits.as_bytes());
+    } else if digits.len() > scale {
+        let (integer, fraction) = digits.split_at(digits.len() - scale);
+        out.extend_from_slice(integer.as_bytes());
+        out.push(b'.');
+        out.extend_from_slice(fraction.as_bytes());
+    } else {
+        out.extend_from_slice(b"0.");
+        out.extend(std::iter::repeat_n(b'0', scale - digits.len()));
+        out.extend_from_slice(digits.as_bytes());
+    }
 }
 
 /// Writes the text of a cell (escaped for an attribute or for character data); false for NULL.
@@ -327,6 +376,14 @@ fn cell_text(cells: &Cells<'_>, row: usize, attribute: bool, out: &mut Vec<u8>) 
         } else {
             escape_text(text, out)
         }
+    };
+    let generic = |vector: &Vector<'_>, out: &mut Vec<u8>| -> Result<bool> {
+        let value = vector.value_at(row)?;
+        if value.is_null() {
+            return Ok(false);
+        }
+        escape(value.to_text()?.as_bytes(), out);
+        Ok(true)
     };
     match cells {
         Cells::Varchar(values) => match values.get(row) {
@@ -353,15 +410,170 @@ fn cell_text(cells: &Cells<'_>, row: usize, attribute: bool, out: &mut Vec<u8>) 
             Some(v) => write_float(out, v),
             None => return Ok(false),
         },
-        Cells::Generic(vector) => {
-            let value = vector.value_at(row)?;
-            if value.is_null() {
-                return Ok(false);
+        Cells::Date(values, vector) => match values.get(row) {
+            Some(days) => {
+                let start = out.len();
+                if !write_date(days.into(), out) {
+                    out.truncate(start);
+                    return generic(vector, out);
+                }
             }
-            escape(value.to_text()?.as_bytes(), out);
-        }
+            None => return Ok(false),
+        },
+        Cells::Timestamp(values, vector) => match values.get(row) {
+            Some(micros) => {
+                let start = out.len();
+                if !write_timestamp(micros, out) {
+                    out.truncate(start);
+                    return generic(vector, out);
+                }
+            }
+            None => return Ok(false),
+        },
+        Cells::Decimal(get, scale) => match get(row) {
+            Some(v) => write_decimal(v, *scale, out),
+            None => return Ok(false),
+        },
+        Cells::Generic(vector) => return generic(vector, out),
     }
     Ok(true)
+}
+
+/// How a column (or field, or list element) is written as elements, read straight from its vectors.
+enum Node<'a> {
+    Leaf(Cells<'a>),
+    Struct {
+        rows: duckdb_ext::vector::Rows<'a>,
+        attributes: Vec<(String, Cells<'a>)>,
+        value: Option<Cells<'a>>,
+        elements: Vec<(String, Node<'a>)>,
+    },
+    List {
+        entries: duckdb_ext::vector::Values<'a, duckdb_ext::vector::ListEntry>,
+        child: Box<Node<'a>>,
+        /// A list of lists: each inner list goes in an element of its own.
+        nested: bool,
+    },
+    /// Through DuckDB values: MAP, VARIANT, ARRAY, UNION, ...
+    Generic(Vector<'a>),
+}
+
+/// The renderer of a vector, which must be flat (recursively).
+fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> Result<Node<'a>> {
+    Ok(match ty.id() {
+        LogicalTypeId::Struct => {
+            let prefix = options.attribute_prefix.as_str();
+            let rows = vector.rows(0, None)?;
+            let (mut attributes, mut value, mut elements) = (Vec::new(), None, Vec::new());
+            for (index, (field, field_type)) in ty.struct_children()?.into_iter().enumerate() {
+                let child = vector.child(index)?;
+                let attribute = field.strip_prefix(prefix).filter(|a| !prefix.is_empty() && !a.is_empty());
+                if let Some(attribute) = attribute.filter(|_| field != options.value_tag) {
+                    attributes.push((attribute.to_string(), cells(child, &field_type)?));
+                } else if field == options.value_tag {
+                    value = Some(cells(child, &field_type)?);
+                } else if prefix.is_empty() || !field.starts_with(prefix) {
+                    elements.push((field, node(child, &field_type, options)?));
+                }
+            }
+            Node::Struct { rows, attributes, value, elements }
+        }
+        LogicalTypeId::List => {
+            let child_type = ty.list_child()?;
+            Node::List {
+                entries: vector.values()?,
+                nested: child_type.id() == LogicalTypeId::List,
+                child: Box::new(node(vector.child(0)?, &child_type, options)?),
+            }
+        }
+        LogicalTypeId::Map | LogicalTypeId::Variant | LogicalTypeId::Array | LogicalTypeId::Union => {
+            Node::Generic(vector)
+        }
+        _ => Node::Leaf(cells(vector, ty)?),
+    })
+}
+
+impl Node<'_> {
+    fn is_valid(&self, row: usize) -> Result<bool> {
+        Ok(match self {
+            Node::Leaf(Cells::Generic(vector)) | Node::Generic(vector) => !vector.value_at(row)?.is_null(),
+            Node::Leaf(cells) => cell_text(cells, row, false, &mut Vec::new())?,
+            Node::Struct { rows, .. } => rows.is_valid(row),
+            Node::List { entries, .. } => entries.get(row).is_some(),
+        })
+    }
+
+    /// Writes row `row` as the content of an element named `name` (or as repeated elements for a list), as
+    /// [`value_xml`] writes a value; nothing for NULL.
+    fn write(
+        &self,
+        factory: Factory,
+        name: &str,
+        row: usize,
+        options: &MappingOptions,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        match self {
+            Node::Leaf(cells) => {
+                let start = out.len();
+                push_tag(out, false, name);
+                if cell_text(cells, row, false, out)? {
+                    push_tag(out, true, name);
+                } else {
+                    out.truncate(start);
+                }
+            }
+            Node::Struct { rows, attributes, value, elements } => {
+                if !rows.is_valid(row) {
+                    return Ok(());
+                }
+                out.push(b'<');
+                out.extend_from_slice(name.as_bytes());
+                for (attribute, cells) in attributes {
+                    let start = out.len();
+                    out.push(b' ');
+                    out.extend_from_slice(attribute.as_bytes());
+                    out.extend_from_slice(b"=\"");
+                    if cell_text(cells, row, true, out)? {
+                        out.push(b'"');
+                    } else {
+                        out.truncate(start);
+                    }
+                }
+                out.push(b'>');
+                let content = out.len();
+                if let Some(cells) = value {
+                    cell_text(cells, row, false, out)?;
+                }
+                for (field, element) in elements {
+                    element.write(factory, field, row, options, out)?;
+                }
+                if out.len() == content {
+                    out.pop();
+                    out.extend_from_slice(b"/>");
+                } else {
+                    push_tag(out, true, name);
+                }
+            }
+            Node::List { entries, child, nested } => {
+                let Some(entry) = entries.get(row) else { return Ok(()) };
+                for item in entry.offset as usize..(entry.offset + entry.length) as usize {
+                    if *nested {
+                        push_tag(out, false, name);
+                        child.write(factory, &options.array_element_name, item, options, out)?;
+                        push_tag(out, true, name);
+                    } else {
+                        child.write(factory, name, item, options, out)?;
+                    }
+                }
+            }
+            Node::Generic(vector) => {
+                let value = vector.value_at(row)?;
+                value_xml(factory, name, &value, options, out)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Xml;
@@ -377,8 +589,10 @@ impl Xml {
         let count = chunk.size()?;
         let options = &bind.options;
         let mut columns = Vec::with_capacity(bind.columns.len());
-        for (index, column) in bind.columns.iter().enumerate() {
-            columns.push(cells(chunk.vector(index)?, column.render)?);
+        for (index, ty) in bind.types.iter().enumerate() {
+            let mut vector = chunk.vector(index)?;
+            vector.flatten_recursive()?;
+            columns.push(node(vector, ty, &options.mapping)?);
         }
         let mut content = Vec::new();
         for row in 0..count {
@@ -387,10 +601,8 @@ impl Xml {
             }
             out.push(b'<');
             out.extend_from_slice(options.row_tag.as_bytes());
-            for (column, cells) in bind.columns.iter().zip(&columns) {
-                if column.role != Role::Attribute {
-                    continue;
-                }
+            for (column, node) in bind.columns.iter().zip(&columns) {
+                let (Role::Attribute, Node::Leaf(cells)) = (column.role, node) else { continue };
                 let start = out.len();
                 out.push(b' ');
                 out.extend_from_slice(column.tag.as_bytes());
@@ -403,44 +615,29 @@ impl Xml {
             }
             content.clear();
             let mut has_children = false;
-            for (column, cells) in bind.columns.iter().zip(&columns) {
-                match column.role {
-                    Role::Attribute => {}
-                    Role::Value => {
+            for (column, node) in bind.columns.iter().zip(&columns) {
+                match (column.role, node) {
+                    (Role::Attribute, _) => {}
+                    (Role::Value, Node::Leaf(cells)) => {
                         cell_text(cells, row, false, &mut content)?;
                     }
-                    Role::Element => {
+                    (Role::Value, _) => {}
+                    (Role::Element, node) => {
                         let start = content.len();
                         if options.pretty {
                             content.extend_from_slice(b"\n    ");
                         }
-                        if column.render == Render::Generic {
-                            let Cells::Generic(vector) = cells else { unreachable!() };
-                            let value = vector.value_at(row)?;
-                            if value.is_null() {
-                                match &options.null_value {
-                                    Some(null) => {
-                                        push_tag(&mut content, false, &column.tag);
-                                        escape_text(null.as_bytes(), &mut content);
-                                        push_tag(&mut content, true, &column.tag);
-                                    }
-                                    None => content.truncate(start),
+                        let written = content.len();
+                        node.write(factory, &column.tag, row, &options.mapping, &mut content)?;
+                        if content.len() == written {
+                            match &options.null_value {
+                                Some(null) if !node.is_valid(row)? => {
+                                    push_tag(&mut content, false, &column.tag);
+                                    escape_text(null.as_bytes(), &mut content);
+                                    push_tag(&mut content, true, &column.tag);
                                 }
-                            } else {
-                                value_xml(factory, &column.tag, &value, &options.mapping, &mut content)?;
+                                _ => content.truncate(start),
                             }
-                        } else {
-                            push_tag(&mut content, false, &column.tag);
-                            if !cell_text(cells, row, false, &mut content)? {
-                                match &options.null_value {
-                                    Some(null) => escape_text(null.as_bytes(), &mut content),
-                                    None => {
-                                        content.truncate(start);
-                                        continue;
-                                    }
-                                }
-                            }
-                            push_tag(&mut content, true, &column.tag);
                         }
                         has_children |= content.len() > start;
                     }
@@ -508,7 +705,7 @@ impl CopyToFunctionCallbacks for Xml {
             }
             check_name("column", &tag)
                 .map_err(|_| Error::binder(format!("XML: column \"{name}\" is not a valid XML name")))?;
-            columns.push(Column { tag, role, render: render_for(ty) });
+            columns.push(Column { tag, role });
         }
         if has_value && columns.iter().any(|c| c.role == Role::Element) {
             // Mixed content would not read back as the same columns

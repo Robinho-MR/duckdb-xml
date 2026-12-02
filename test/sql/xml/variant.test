@@ -1,0 +1,96 @@
+# name: test/sql/xml/variant.test
+# description: Reading XML as VARIANT: single_variant_column, VARIANT columns and from_xml
+# group: [xml]
+
+require xml
+
+require json
+
+# Each record as one VARIANT, typed as the inference would type its values
+query IIIII
+SELECT book.title, variant_typeof(book.price), book.price::DOUBLE, variant_typeof(book.tags.tag), book._id
+FROM read_xml('data/xml/books.xml', single_variant_column='book')
+----
+XML Developer's Guide	DOUBLE	44.95	ARRAY(2)	bk101
+Midnight Rain	DOUBLE	5.95	VARCHAR	bk102
+Maeve <Ascendant>	UINT64	5.0	VARIANT_NULL	bk103
+
+# Records keep only the fields they have
+query I
+SELECT variant_typeof(book) FROM read_xml('data/xml/variant.xml', single_variant_column='book')
+----
+OBJECT(_id, _lang, author, empty, note, price, tag, title)
+OBJECT(_id, flag, price, tag, title)
+
+query II
+SELECT count(*), count(v) FROM read_xml('data/xml/variant.xml', single_variant_column='v')
+----
+2	2
+
+query I
+SELECT book FROM read_xml('data/xml/variant.xml', single_variant_column='book', exclude_attributes=true) LIMIT 1
+----
+{'author': {'first': Ann, 'last': Lee}, 'empty': NULL, 'note': hello, 'price': 5.95, 'tag': [a, b], 'title': Rain & Sun}
+
+statement error
+SELECT * FROM read_xml('data/xml/variant.xml', single_variant_column='book', columns={a: 'INT'})
+----
+single_variant_column cannot be combined
+
+statement error
+SELECT * FROM read_xml('data/xml/variant.xml', single_variant_column='')
+----
+must not be empty
+
+# VARIANT columns and fields: an element with attributes or children is an object, repeated ones an array
+query IIIIII
+SELECT author, price, variant_typeof(price), tag, note, empty
+FROM read_xml('data/xml/variant.xml',
+    column_types={author: 'VARIANT', price: 'VARIANT', tag: 'VARIANT[]', note: 'VARIANT', empty: 'VARIANT'})
+----
+{'first': Ann, 'last': Lee}	5.95	DOUBLE	[a, b]	{'_VALUE': hello, '_type': x}	NULL
+NULL	7	UINT64	[c]	NULL	NULL
+
+query I
+SELECT book FROM read_xml('data/xml/variant.xml', row_tag='catalog', columns={book: 'STRUCT(author VARIANT, flag VARIANT)[]'})
+----
+[{'author': {'first': Ann, 'last': Lee}, 'flag': NULL}, {'author': NULL, 'flag': true}]
+
+query I
+SELECT whole FROM read_xml('data/xml/variant.xml', row_tag='catalog', columns={whole: 'VARIANT'})
+----
+NULL
+
+# from_xml with a VARIANT schema; to_xml writes it back
+query I
+SELECT from_xml(x, 'VARIANT')::VARCHAR
+FROM (VALUES ('<a x="1"><b>2</b><c>hi</c><b>3.5</b>t<b/></a>'), ('<a>7</a>'), ('<a/>'), ('not xml'), (NULL)) t(x)
+----
+{'_VALUE': t, '_x': 1, 'b': [2, 3.5, NULL], 'c': hi}
+7
+NULL
+NULL
+NULL
+
+query II
+SELECT variant_typeof(v.n), variant_typeof(v.f)
+FROM (SELECT from_xml('<a><n>-12</n><f>1e3</f></a>', 'VARIANT') v)
+----
+INT64	DOUBLE
+
+query III
+SELECT variant_typeof(v.t), variant_typeof(v.s), variant_typeof(v.h)
+FROM (SELECT from_xml('<a><t>TRUE</t><s>007x</s><h>99999999999999999999999</h></a>', 'VARIANT') v)
+----
+BOOL_TRUE	VARCHAR	VARCHAR
+
+query I
+SELECT to_xml(from_xml('<a x="1"><b>2</b><b>3.5</b><c>hi</c><d><e>q</e></d></a>', 'VARIANT'), 'a')
+----
+<a x="1"><b>2</b><b>3.5</b><c>hi</c><d><e>q</e></d></a>
+
+# Escaping in keys and values
+query I
+SELECT from_xml('<a q="&quot;\"><b>x\y&#10;</b></a>', 'VARIANT')::JSON
+----
+{"_q":"\"\\","b":"x\\y"}

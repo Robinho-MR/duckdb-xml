@@ -38,6 +38,8 @@ pub enum Kind {
     TimestampNs,
     TimestampTz,
     Uuid,
+    /// Any value, as an element converted to JSON and cast by DuckDB.
+    Variant,
     /// Any other type: the text is cast by DuckDB, value by value.
     Other(LogicalType),
     Struct(Box<StructSpec>),
@@ -64,6 +66,8 @@ pub enum Source {
     Value,
     /// The child elements no other field reads, as XML.
     Wildcard,
+    /// The record element as a whole.
+    Record,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +85,8 @@ pub struct StructSpec {
     attributes: NameLookup,
     pub value_field: Option<usize>,
     pub wildcard_field: Option<usize>,
+    /// The field that reads the record element as a whole.
+    pub record_field: Option<usize>,
     /// Elements of columns that are not read, which the wildcard field must not collect either.
     known: NameLookup,
     /// Whether the rest of an element can be skipped once every field has a value: no field collects more of it.
@@ -163,6 +169,9 @@ impl StructSpec {
                 }
                 Source::Wildcard => {
                     spec.wildcard_field.get_or_insert(index);
+                }
+                Source::Record => {
+                    spec.record_field.get_or_insert(index);
                 }
                 Source::Attribute => {
                     let name = &field.name.as_bytes()[options.attribute_prefix.len()..];
@@ -262,6 +271,7 @@ pub fn spec_for_type(logical_type: &LogicalType, options: &MappingOptions) -> Re
         LogicalTypeId::TimestampNs => Kind::TimestampNs,
         LogicalTypeId::TimestampTz => Kind::TimestampTz,
         LogicalTypeId::Uuid => Kind::Uuid,
+        LogicalTypeId::Variant => Kind::Variant,
         LogicalTypeId::Struct => {
             let mut fields = Vec::new();
             for (name, child) in logical_type.struct_children()? {
@@ -335,7 +345,12 @@ pub fn record_spec(
     let mut fields = Vec::with_capacity(projection.len());
     for &index in projection {
         let (name, logical_type) = &columns[index];
-        let (source, spec) = (field_source(name, options), spec_for_type(logical_type, options)?);
+        let source = if options.single_variant_column.as_deref() == Some(name) {
+            Source::Record
+        } else {
+            field_source(name, options)
+        };
+        let spec = spec_for_type(logical_type, options)?;
         check_wildcard(name, source, &spec)?;
         fields.push(FieldSpec { name: name.clone(), source, spec });
     }

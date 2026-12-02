@@ -237,6 +237,13 @@ impl TableFunctionCallbacks for XmlScan {
         let mut bind_data = BindData { path, file, size, options: Arc::new(options), columns: Vec::new() };
         bind_data.columns = if self.objects {
             vec![("xml".to_string(), factory.varchar()?)]
+        } else if let Some(column) = &bind_data.options.mapping.single_variant_column {
+            if factory.parse_type("JSON").is_err() {
+                return Err(Error::invalid_input(
+                    "XML: single_variant_column needs the json extension; LOAD json first",
+                ));
+            }
+            vec![(column.clone(), factory.parse_type("VARIANT")?)]
         } else if let Some(columns) = &bind_data.options.columns {
             columns.iter().map(|(n, t)| Ok((n.clone(), t.try_clone()?))).collect::<Result<_>>()?
         } else if !bind_data.options.auto_detect {
@@ -521,7 +528,7 @@ impl TableFunctionCallbacks for XmlScan {
         for (column, out) in global_state.outputs.iter().enumerate() {
             let mut vector = output.vector(column)?;
             match out {
-                Output::Field(field) => local.builder.fields[*field].flush(&mut vector)?,
+                Output::Field(field) => local.builder.fields[*field].flush(context.factory(), &mut vector)?,
                 Output::CorruptRecord => {
                     let mut writer = vector.string_writer(rows)?;
                     for entry in &local.corrupt {

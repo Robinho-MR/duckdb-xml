@@ -1,10 +1,11 @@
 //! Column builders: the values of a batch of records, gathered column by column and written to DuckDB vectors in one
 //! go. Every builder can be truncated back to a row count, which is how a record that fails half way through is
 //! taken back out again.
+use duckdb_ext::chunk::OwnedDataChunk;
 use duckdb_ext::context::Factory;
 use duckdb_ext::value::Value;
 use duckdb_ext::vector::{Hugeint, ListEntry, UHugeint, Vector, VectorElement};
-use duckdb_ext::Result;
+use duckdb_ext::{Error, Result};
 use xml_format::values::{
     parse_bool_lenient, parse_date, parse_decimal, parse_f64, parse_i128, parse_i64, parse_time, parse_timestamp,
     parse_timestamp_or_date, parse_u128, parse_u64, StrpFormat,
@@ -81,8 +82,25 @@ impl Strings {
         }
     }
 
+    /// Appends a string that `write` appends to the buffer.
     #[inline]
-    fn push_null(&mut self) {
+    pub fn push_with(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        let start = self.data.len();
+        write(&mut self.data);
+        self.push_written(start);
+    }
+
+    /// Ends a string written to `data` from `start` on.
+    #[inline]
+    pub fn push_written(&mut self, start: usize) {
+        self.ends.push(self.data.len());
+        if self.data.len() - start > 12 {
+            self.long_bytes += self.data.len() - start;
+        }
+    }
+
+    #[inline]
+    pub fn push_null(&mut self) {
         self.nulls.push(self.ends.len() as u32);
         self.ends.push(self.data.len());
     }
@@ -207,6 +225,8 @@ pub enum Builder {
     F32(Fixed<f32>),
     F64(Fixed<f64>),
     Str(Strings),
+    /// VARIANT values as typed JSON text, cast to VARIANT when written.
+    Json(Strings),
     Values(Values),
     Struct(StructBuilder),
     List(ListBuilder),
@@ -270,6 +290,7 @@ impl Builder {
                 _ => Builder::I128(Fixed::default()),
             },
             Kind::Other(_) => Builder::Values(Values::default()),
+            Kind::Variant => Builder::Json(Strings::default()),
             Kind::Struct(fields) => Builder::Struct(StructBuilder::new(fields)),
             Kind::List(child) => {
                 Builder::List(ListBuilder { child: Box::new(Builder::new(child)), ..Default::default() })
@@ -283,7 +304,7 @@ impl Builder {
 
     pub fn len(&self) -> usize {
         each_fixed!(self, b => b.values.len(), other => match other {
-            Builder::Str(s) => s.len(),
+            Builder::Str(s) | Builder::Json(s) => s.len(),
             Builder::Values(v) => v.values.len(),
             Builder::Struct(s) => s.len,
             Builder::List(l) => l.entries.len(),
@@ -298,7 +319,7 @@ impl Builder {
     #[inline]
     pub fn push_null(&mut self) {
         each_fixed!(self, b => b.push_null(), other => match other {
-            Builder::Str(s) => s.push_null(),
+            Builder::Str(s) | Builder::Json(s) => s.push_null(),
             Builder::Values(v) => v.values.push(None),
             Builder::Struct(s) => s.push_null(),
             Builder::List(l) => l.push_null(),
@@ -308,7 +329,7 @@ impl Builder {
 
     pub fn truncate(&mut self, len: usize) {
         each_fixed!(self, b => b.truncate(len), other => match other {
-            Builder::Str(s) => s.truncate(len),
+            Builder::Str(s) | Builder::Json(s) => s.truncate(len),
             Builder::Values(v) => v.values.truncate(len),
             Builder::Struct(s) => s.truncate(len),
             Builder::List(l) => {
@@ -332,7 +353,7 @@ impl Builder {
 
     pub fn clear(&mut self) {
         each_fixed!(self, b => b.clear(), other => match other {
-            Builder::Str(s) => s.clear(),
+            Builder::Str(s) | Builder::Json(s) => s.clear(),
             Builder::Values(v) => v.values.clear(),
             Builder::Struct(s) => {
                 s.fields.iter_mut().for_each(Builder::clear);
@@ -350,9 +371,19 @@ impl Builder {
     }
 
     /// Writes the values to `vector`, which gets their count as its size.
-    pub fn flush(&self, vector: &mut Vector<'_>) -> Result<()> {
+    pub fn flush(&self, factory: Factory, vector: &mut Vector<'_>) -> Result<()> {
         each_fixed!(self, b => b.flush(vector), other => match other {
             Builder::Str(s) => s.flush(vector),
+            Builder::Json(s) => {
+                let json = factory.parse_type("JSON").map_err(|_| {
+                    Error::invalid_input("XML: reading VARIANT values needs the json extension; LOAD json first")
+                })?;
+                let chunk = OwnedDataChunk::create(factory, &[json])?;
+                let mut text = chunk.vector(0)?;
+                text.set_size(s.len())?;
+                s.flush(&mut text)?;
+                text.cast(factory, vector)
+            }
             Builder::Values(v) => {
                 vector.set_size(v.values.len())?;
                 for (row, value) in v.values.iter().enumerate() {
@@ -363,7 +394,7 @@ impl Builder {
                 }
                 Ok(())
             }
-            Builder::Struct(s) => s.flush(vector),
+            Builder::Struct(s) => s.flush(factory, vector),
             Builder::List(l) => {
                 {
                     let mut writer = vector.flat_writer::<ListEntry>(l.entries.len())?;
@@ -379,7 +410,7 @@ impl Builder {
                 }
                 let mut child = vector.child(0)?;
                 child.set_size(l.child.len())?;
-                l.child.flush(&mut child)
+                l.child.flush(factory, &mut child)
             }
             _ => unreachable!(),
         })
@@ -412,11 +443,11 @@ impl StructBuilder {
     }
 
     /// Writes the fields to the children of a STRUCT vector.
-    pub fn flush(&self, vector: &mut Vector<'_>) -> Result<()> {
+    pub fn flush(&self, factory: Factory, vector: &mut Vector<'_>) -> Result<()> {
         vector.set_size(self.len)?;
         for (index, field) in self.fields.iter().enumerate() {
             let mut child = vector.child(index)?;
-            field.flush(&mut child)?;
+            field.flush(factory, &mut child)?;
         }
         for &row in &self.nulls {
             vector.set_null(row as usize)?;
@@ -620,6 +651,10 @@ pub fn append_text(
                 Some(v) => b.push(Hugeint::from((v ^ (1u128 << 127)) as i128)),
                 None => return fail(),
             }
+        }
+        Kind::Variant => {
+            let Builder::Json(b) = builder else { unreachable!() };
+            b.push_with(|out| crate::variant::json_scalar(text, out));
         }
         Kind::Other(_) => {
             let Builder::Values(b) = builder else { unreachable!() };

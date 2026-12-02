@@ -273,6 +273,12 @@ impl Value {
         make(|out, err| unsafe { sys::duckdb_v2_value_cast(factory.raw(), self.handle, target.raw(), out, err) })
     }
 
+    /// The value a VARIANT holds, with the type it was stored with (a LIST of VARIANT for mixed elements).
+    pub fn variant_to_value(&self) -> Result<Value> {
+        // SAFETY: the value handle is owned by `self`.
+        make(|out, err| unsafe { sys::duckdb_v2_value_variant_to_value(self.handle, out, err) })
+    }
+
     //===------------------------------------------------------------------===//
     // Inspection
     //===------------------------------------------------------------------===//

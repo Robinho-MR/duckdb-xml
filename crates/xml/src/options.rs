@@ -48,6 +48,7 @@ const PARAMETERS: &[(&str, ParamType)] = &[
     ("mode", ParamType::Varchar),
     ("corrupt_record_column", ParamType::Varchar),
     ("wildcard_column", ParamType::Varchar),
+    ("single_variant_column", ParamType::Varchar),
     ("encoding", ParamType::Varchar),
     ("compression", ParamType::Varchar),
     ("maximum_record_size", ParamType::BigInt),
@@ -289,6 +290,13 @@ impl ReadOptions {
                     }
                     options.mapping.wildcard_column = Some(column);
                 }
+                "single_variant_column" => {
+                    let column = varchar(value)?;
+                    if column.is_empty() {
+                        return Err(Error::invalid_input("XML: single_variant_column must not be empty"));
+                    }
+                    options.mapping.single_variant_column = Some(column);
+                }
                 "encoding" => options.encoding = Some(varchar(value)?),
                 "compression" => options.compression = Compression::parse(&varchar(value)?)?,
                 "maximum_record_size" => options.max_record_size = non_negative(name, value.as_i64()?)?.max(1024),
@@ -315,6 +323,15 @@ impl ReadOptions {
             && options.corrupt_record_column.as_deref() == options.mapping.wildcard_column.as_deref()
         {
             return Err(Error::invalid_input("XML: corrupt_record_column and wildcard_column must differ"));
+        }
+        if options.mapping.single_variant_column.is_some()
+            && (options.columns.is_some()
+                || !options.column_types.is_empty()
+                || options.mapping.wildcard_column.is_some())
+        {
+            return Err(Error::invalid_input(
+                "XML: single_variant_column cannot be combined with columns, column_types or wildcard_column",
+            ));
         }
         if options.columns.is_some() && !options.column_types.is_empty() {
             return Err(Error::invalid_input("XML: columns and column_types cannot be combined"));

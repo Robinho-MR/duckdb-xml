@@ -39,6 +39,20 @@ pub struct RecordParser<'a> {
     text: Vec<u8>,
     /// The elements a VARCHAR wildcard field collects, shared like `text`.
     wildcard: Vec<u8>,
+    /// JSON of the VARIANT being written: each element appends its keys and values, then its own JSON over them.
+    json: Vec<u8>,
+    json_fields: Vec<JsonField>,
+}
+
+/// A key and value an element of a VARIANT has written to `RecordParser::json`.
+#[derive(Clone, Copy)]
+struct JsonField {
+    key: usize,
+    key_end: usize,
+    end: usize,
+    /// A child element, rather than an attribute.
+    element: bool,
+    done: bool,
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -47,7 +61,15 @@ fn lossy(bytes: &[u8]) -> String {
 
 impl<'a> RecordParser<'a> {
     pub fn new(options: &'a MappingOptions, entities: &'a EntityMap, convert: ConvertContext<'a>) -> Self {
-        RecordParser { options, entities, convert, text: Vec::new(), wildcard: Vec::new() }
+        RecordParser {
+            options,
+            entities,
+            convert,
+            text: Vec::new(),
+            wildcard: Vec::new(),
+            json: Vec::new(),
+            json_fields: Vec::new(),
+        }
     }
 
     /// Parses the record at the start of `record` as one row of `builder`, returning the bytes it took (`record` may
@@ -65,6 +87,29 @@ impl<'a> RecordParser<'a> {
         loop {
             match tokenizer.next_token()? {
                 Some(Token::StartTag { name, attributes, self_closing }) => {
+                    if let Some(index) = spec.record_field {
+                        let field = &spec.fields[index];
+                        let mut b = std::mem::take(&mut builder.fields[index]);
+                        let result = self.element(
+                            &mut tokenizer,
+                            &field.name,
+                            name,
+                            attributes,
+                            self_closing,
+                            &field.spec,
+                            &mut b,
+                            0,
+                        );
+                        builder.fields[index] = b;
+                        result?;
+                        for (i, other) in builder.fields.iter_mut().enumerate() {
+                            if i != index {
+                                other.push_null();
+                            }
+                        }
+                        builder.len += 1;
+                        return Ok(tokenizer.position());
+                    }
                     self.struct_element(&mut tokenizer, name, attributes, self_closing, spec, builder, 0)?;
                     // The bytes the record took, up to the end of its end tag
                     return Ok(tokenizer.position());
@@ -189,8 +234,203 @@ impl<'a> RecordParser<'a> {
                 list.close();
                 Ok(())
             }
+            Kind::Variant => {
+                let Builder::Json(strings) = builder else { unreachable!() };
+                // The JSON goes straight into the column's buffer
+                std::mem::swap(&mut self.json, &mut strings.data);
+                let (start, fields, text) = (self.json.len(), self.json_fields.len(), self.text.len());
+                let result = self.variant_element(tokenizer, name, attributes, self_closing, depth);
+                std::mem::swap(&mut self.json, &mut strings.data);
+                if result.is_err() || &strings.data[start..] == b"null" {
+                    strings.data.truncate(start);
+                    self.json_fields.truncate(fields);
+                    self.text.truncate(text);
+                    result?;
+                    strings.push_null();
+                } else {
+                    strings.push_written(start);
+                }
+                Ok(())
+            }
             _ => self.primitive_element(tokenizer, field_name, name, self_closing, spec, builder, depth),
         }
+    }
+
+    /// Appends an element as JSON for a VARIANT (see [`crate::variant`]) to `self.json`.
+    fn variant_element(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        name: &[u8],
+        attributes: Attributes<'_>,
+        self_closing: bool,
+        depth: usize,
+    ) -> ParseResult<()> {
+        if depth > MAX_DEPTH {
+            return Err(self.error_at(tokenizer, tokenizer.position(), "elements are nested too deeply"));
+        }
+        let options = self.options;
+        if attributes.is_empty() || options.exclude_attributes {
+            // A leaf: its text, then its end tag
+            if self_closing {
+                self.json.extend_from_slice(b"null");
+                return Ok(());
+            }
+            let content_start = tokenizer.position();
+            let input = tokenizer.input();
+            if let Some(text_end) = xml_format::tokenizer::find_byte(input, content_start, b'<') {
+                let close = text_end + 2 + name.len();
+                if input.get(text_end + 1) == Some(&b'/')
+                    && input.get(text_end + 2..close) == Some(name)
+                    && input.get(close) == Some(&b'>')
+                {
+                    let text = xml_format::escape::unescape(&input[content_start..text_end], Some(self.entities))
+                        .map_err(|e| self.error_at(tokenizer, content_start + e.offset, e.message))?;
+                    let text = if options.trim_whitespace { trim_whitespace(&text) } else { &text };
+                    if text.is_empty() || options.is_null(text) {
+                        self.json.extend_from_slice(b"null");
+                    } else {
+                        crate::variant::json_scalar(text, &mut self.json);
+                    }
+                    tokenizer.set_position(close + 1);
+                    return Ok(());
+                }
+            }
+        }
+        let base = self.json.len();
+        let fields_base = self.json_fields.len();
+        let text_start = self.text.len();
+        if !options.exclude_attributes {
+            for attribute in attributes.iter() {
+                let attribute = attribute?;
+                if options.is_dropped_attribute(attribute.name) {
+                    continue;
+                }
+                let value = unescape_attribute(attribute.value, Some(self.entities))?;
+                let value = if options.trim_whitespace { trim_whitespace(&value) } else { &value };
+                let key = self.json.len();
+                self.json.extend_from_slice(options.attribute_prefix.as_bytes());
+                self.json.extend_from_slice(options.element_name(attribute.name));
+                let key_end = self.json.len();
+                if options.is_null(value) {
+                    self.json.extend_from_slice(b"null");
+                } else {
+                    crate::variant::json_scalar(value, &mut self.json);
+                }
+                self.json_fields.push(JsonField { key, key_end, end: self.json.len(), element: false, done: false });
+            }
+        }
+        if !self_closing {
+            loop {
+                let position = tokenizer.position();
+                match tokenizer.next_token()? {
+                    Some(Token::StartTag { name: child, attributes, self_closing }) => {
+                        let key = self.json.len();
+                        self.json.extend_from_slice(options.element_name(child));
+                        let key_end = self.json.len();
+                        self.variant_element(tokenizer, child, attributes, self_closing, depth + 1)?;
+                        self.json_fields.push(JsonField {
+                            key,
+                            key_end,
+                            end: self.json.len(),
+                            element: true,
+                            done: false,
+                        });
+                    }
+                    Some(Token::EndTag { name: end }) => {
+                        if end != name {
+                            return Err(self.error_at(
+                                tokenizer,
+                                position,
+                                format!("end tag </{}> does not match <{}>", lossy(end), lossy(name)),
+                            ));
+                        }
+                        break;
+                    }
+                    Some(Token::Text(raw)) => unescape_into(raw, Some(self.entities), &mut self.text)
+                        .map_err(|e| self.error_at(tokenizer, position + e.offset, e.message))?,
+                    Some(Token::CData(raw)) => self.text.extend_from_slice(raw),
+                    Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                    Some(Token::Doctype(_)) => {
+                        return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element"))
+                    }
+                    None => {
+                        return Err(self.error_at(
+                            tokenizer,
+                            position,
+                            format!("unexpected end of input inside <{}>", lossy(name)),
+                        ))
+                    }
+                }
+            }
+        }
+        let text = &self.text[text_start..];
+        let text = if options.trim_whitespace { trim_whitespace(text) } else { text };
+        let has_text = !text.is_empty() && !is_all_whitespace(text) && !options.is_null(text);
+        let json = &mut self.json;
+        let fields = &mut self.json_fields[fields_base..];
+        if fields.is_empty() {
+            if has_text {
+                crate::variant::json_scalar(text, json);
+            } else {
+                json.extend_from_slice(b"null");
+            }
+        } else {
+            // The object is written after the pieces, then moved down over them
+            let object = json.len();
+            json.push(b'{');
+            for i in 0..fields.len() {
+                if fields[i].done {
+                    continue;
+                }
+                if json.len() > object + 1 {
+                    json.push(b',');
+                }
+                let field = fields[i];
+                json.push(b'"');
+                crate::variant::escape_json_within(json, field.key, field.key_end);
+                json.extend_from_slice(b"\":");
+                let key = &json[field.key..field.key_end];
+                // Repeated child elements are an array
+                let mut repeated = false;
+                if field.element {
+                    for other in &fields[i + 1..] {
+                        if other.element && json[other.key..other.key_end] == *key {
+                            repeated = true;
+                            break;
+                        }
+                    }
+                }
+                if !repeated {
+                    json.extend_from_within(field.key_end..field.end);
+                    continue;
+                }
+                json.push(b'[');
+                json.extend_from_within(field.key_end..field.end);
+                for j in i + 1..fields.len() {
+                    let other = fields[j];
+                    if other.element && !other.done && json[other.key..other.key_end] == json[field.key..field.key_end]
+                    {
+                        json.push(b',');
+                        json.extend_from_within(other.key_end..other.end);
+                        fields[j].done = true;
+                    }
+                }
+                json.push(b']');
+            }
+            if has_text {
+                json.push(b',');
+                crate::variant::json_string(options.value_tag.as_bytes(), json);
+                json.push(b':');
+                crate::variant::json_scalar(text, json);
+            }
+            json.push(b'}');
+            let length = json.len() - object;
+            json.copy_within(object.., base);
+            json.truncate(base + length);
+        }
+        self.json_fields.truncate(fields_base);
+        self.text.truncate(text_start);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -369,7 +609,7 @@ impl<'a> RecordParser<'a> {
                             Kind::List(item) => {
                                 let Builder::List(list) = &mut builder.fields[index] else { unreachable!() };
                                 list.open();
-                                if matches!(item.kind, Kind::Struct(_) | Kind::List(_) | Kind::Map(_)) {
+                                if matches!(item.kind, Kind::Struct(_) | Kind::List(_) | Kind::Map(_) | Kind::Variant) {
                                     self.element(
                                         tokenizer,
                                         &field.name,

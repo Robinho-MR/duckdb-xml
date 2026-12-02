@@ -154,7 +154,7 @@ pub fn parse_bool_lenient(text: &[u8]) -> Option<bool> {
 
 /// An optionally signed run of digits without superfluous leading zeros. `007` is not an integer here, because a
 /// value written with leading zeros is an identifier (a zip code, an account number) more often than a number.
-fn is_integer(text: &[u8]) -> bool {
+pub fn is_integer(text: &[u8]) -> bool {
     let digits = match text[0] {
         b'-' | b'+' => &text[1..],
         _ => text,
@@ -179,7 +179,7 @@ fn decimal_shape(text: &[u8]) -> Option<Primitive> {
     Some(Primitive::Decimal { width: (integer + fraction.len()).max(18) as u8, scale: fraction.len() as u8 })
 }
 
-fn is_float(text: &[u8]) -> bool {
+pub fn is_float(text: &[u8]) -> bool {
     let body = match text[0] {
         b'-' | b'+' => &text[1..],
         _ => text,

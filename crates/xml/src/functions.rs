@@ -28,7 +28,7 @@ use xml_format::xpath::{string_of, to_boolean, to_number, to_string, write_xml, 
 
 use crate::builder::{Builder, ConvertContext, Strings, StructBuilder};
 use crate::parser::RecordParser;
-use crate::schema::{logical_type_for, spec_for_type, Kind, StructSpec};
+use crate::schema::{logical_type_for, spec_for_type, FieldSpec, Kind, Source, StructSpec};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_input(message.into())
@@ -99,7 +99,7 @@ impl ScalarFunctionCallbacks for XPathFunction {
         &self,
         bind: &Option<XPath>,
         local: &mut XPathLocal,
-        _context: &Context,
+        context: &Context,
         input: ScalarInput<'_>,
         mut result: Vector<'_>,
     ) -> Result<()> {
@@ -191,8 +191,10 @@ impl ScalarFunctionCallbacks for XPathFunction {
             }
         }
         match self.result {
-            XPathResult::Strings | XPathResult::Nodes => Builder::List(list.unwrap()).flush(&mut result),
-            XPathResult::String => Builder::Str(strings).flush(&mut result),
+            XPathResult::Strings | XPathResult::Nodes => {
+                Builder::List(list.unwrap()).flush(context.factory(), &mut result)
+            }
+            XPathResult::String => Builder::Str(strings).flush(context.factory(), &mut result),
             XPathResult::Boolean | XPathResult::Exists => {
                 let mut writer = result.flat_writer::<bool>(count)?;
                 for value in booleans {
@@ -450,7 +452,7 @@ impl ScalarFunctionCallbacks for UnaryFunction {
             }
             strings.push(local.out.as_bytes());
         }
-        Builder::Str(strings).flush(&mut result)
+        Builder::Str(strings).flush(context.factory(), &mut result)
     }
 }
 
@@ -468,20 +470,24 @@ fn schema_type(factory: Factory, arguments: &[BindArgument]) -> Result<LogicalTy
     };
     let text = schema.as_string()?;
     let trimmed = text.trim();
-    let ty = if trimmed.to_ascii_uppercase().starts_with("STRUCT") {
+    let ty = if trimmed.eq_ignore_ascii_case("VARIANT") {
+        return factory.parse_type("VARIANT");
+    } else if trimmed.to_ascii_uppercase().starts_with("STRUCT") {
         factory.parse_type(trimmed)
     } else {
         factory.parse_type(&format!("STRUCT({trimmed})"))
     }
     .map_err(|e| invalid(format!("from_xml: invalid schema '{text}': {}", e.raw_message)))?;
     if ty.id() != LogicalTypeId::Struct {
-        return Err(invalid(format!("from_xml: the schema must be a STRUCT, not {}", ty.to_text())));
+        return Err(invalid(format!("from_xml: the schema must be a STRUCT or VARIANT, not {}", ty.to_text())));
     }
     Ok(ty)
 }
 
 pub struct FromXmlBind {
     spec: StructSpec,
+    /// The document as one VARIANT, the only field of `spec`.
+    variant: bool,
     options: MappingOptions,
 }
 
@@ -501,8 +507,12 @@ impl ScalarFunctionCallbacks for FromXml {
         let ty = schema_type(context.factory(), &arguments)?;
         let options = MappingOptions::default();
         let spec = spec_for_type(&ty, &options)?;
+        if matches!(spec.kind, Kind::Variant) {
+            let field = FieldSpec { name: "variant".into(), source: Source::Record, spec };
+            return Ok(FromXmlBind { spec: StructSpec::new(vec![field], &options), variant: true, options });
+        }
         let Kind::Struct(spec) = spec.kind else { unreachable!() };
-        Ok(FromXmlBind { spec: *spec, options })
+        Ok(FromXmlBind { spec: *spec, variant: false, options })
     }
 
     fn init(&self, bind: &FromXmlBind, _context: &Context) -> Result<FromXmlLocal> {
@@ -536,7 +546,10 @@ impl ScalarFunctionCallbacks for FromXml {
                 local.builder.push_null();
             }
         }
-        local.builder.flush(&mut result)
+        if bind.variant {
+            return local.builder.fields[0].flush(context.factory(), &mut result);
+        }
+        local.builder.flush(context.factory(), &mut result)
     }
 }
 
@@ -564,6 +577,12 @@ pub(crate) fn value_xml(
     }
     let ty = value.type_()?;
     match ty.id() {
+        LogicalTypeId::Variant => {
+            let inner = value.variant_to_value()?;
+            if !inner.is_null() {
+                value_xml(factory, name, &inner, options, out)?;
+            }
+        }
         LogicalTypeId::List | LogicalTypeId::Array => {
             for item in value.children()? {
                 if item.type_()?.id() == LogicalTypeId::List {
@@ -700,7 +719,7 @@ impl ScalarFunctionCallbacks for ToXml {
             }
             strings.push(&out);
         }
-        Builder::Str(strings).flush(&mut result)
+        Builder::Str(strings).flush(context.factory(), &mut result)
     }
 }
 

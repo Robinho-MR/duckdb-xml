@@ -40,6 +40,17 @@ VARCHAR. Numbers with leading zeros (`00100`) stay VARCHAR. Declared types can b
 UUID, the TIME types, BLOB, nested STRUCTs and LISTs, and MAPs, which read the attributes and child elements of an
 element by name (for elements whose children vary); a VARCHAR column for an element with children holds its inner XML.
 
+For data without a fixed shape, a VARIANT column (or STRUCT field, or list item) holds an element as a whole, and
+`single_variant_column` reads every record as one VARIANT, as Spark's `singleVariantColumn` does. Attributes and child
+elements become the fields of an object, repeated elements an array, the text of an element with either the
+`value_tag` field, and a text-only element a scalar, typed like the inference types text (dates stay VARCHAR). This
+needs the json extension, which DuckDB autoloads.
+
+```sql
+SELECT book.title, book.price::DOUBLE, variant_typeof(book.tags.tag)
+FROM read_xml('books.xml', single_variant_column = 'book');
+```
+
 | Option | Default | |
 |---|---|---|
 | `row_tag` | children of the root | The records: a tag name (`'book'`), or a path (`'/catalog/book'`, `'//book'`) |
@@ -60,6 +71,7 @@ element by name (for elements whose children vary); a VARCHAR column for an elem
 | `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode) |
 | `mode` | `FAILFAST` | Spark's: `PERMISSIVE` is `corrupt_record_column = '_corrupt_record'`, `DROPMALFORMED` is `ignore_errors` |
 | `wildcard_column` | | A VARCHAR (or VARCHAR[]) column, or STRUCT field, of this name collects the child elements no other column reads, as XML (Spark's `wildcardColName`); added as VARCHAR when not declared |
+| `single_variant_column` | | Read each record as one VARIANT column of this name, instead of inferring columns |
 | `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
 | `maximum_record_size` | 256 MiB | Bound of a record |
@@ -93,7 +105,7 @@ them.
 | `xpath_exists(xml, path)`, `xpath_count(xml, path)` | Whether an expression selects anything, and how many nodes |
 | `xml_extract(xml, path)` | The selected nodes as XML, `VARCHAR[]` |
 | `xml_valid(xml)` | Whether text is a well-formed document |
-| `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`; NULL if it does not fit |
+| `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`, or as a VARIANT with `'VARIANT'`; NULL if it does not fit |
 | `schema_of_xml(xml)` | The type `read_xml` would infer for a document |
 | `to_xml(value [, row_tag])` | A value as XML, the inverse of `from_xml` |
 | `xml_to_json(xml)` | A document as JSON (`@` attributes, `#text`) |

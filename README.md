@@ -160,7 +160,7 @@ are left out. What `read_xml` reads, it writes back.
 
 | Option | Default | |
 |---|---|---|
-| `root_tag` | `ROWS` | |
+| `root_tag` | `ROWS` | The root element; may carry attributes, `'ROWS xmlns="urn:x"'` |
 | `row_tag` | `ROW` | |
 | `attribute_prefix`, `value_tag` | `_`, `_VALUE` | |
 | `array_element_name` | `item` | Element of each inner list of a list of lists |

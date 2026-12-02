@@ -41,6 +41,8 @@ enum WriteCompression {
 #[derive(Clone)]
 struct WriteOptions {
     root_tag: String,
+    /// Attributes of the root element, as Spark takes them from `rootTag` (`ROWS xmlns="..."`).
+    root_attributes: String,
     row_tag: String,
     mapping: MappingOptions,
     declaration: bool,
@@ -71,6 +73,7 @@ fn as_bool(factory: Factory, value: &Value) -> Result<bool> {
 fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) -> Result<WriteOptions> {
     let mut result = WriteOptions {
         root_tag: "ROWS".into(),
+        root_attributes: String::new(),
         row_tag: "ROW".into(),
         mapping: MappingOptions::default(),
         declaration: true,
@@ -139,6 +142,17 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
         }
     }
     result.compression = compression;
+    if let Some((name, attributes)) = result.root_tag.trim().split_once(char::is_whitespace) {
+        let attributes = attributes.trim();
+        let parsed = xml_format::tokenizer::Attributes::new(attributes.as_bytes(), 0);
+        if parsed.iter().any(|a| a.is_err() || a.is_ok_and(|a| a.value.contains(&b'<'))) {
+            return Err(Error::binder(format!(
+                "XML: the attributes of root_tag '{}' are not well-formed",
+                result.root_tag
+            )));
+        }
+        (result.root_tag, result.root_attributes) = (name.to_string(), attributes.to_string());
+    }
     check_name("root_tag", &result.root_tag)?;
     check_name("row_tag", &result.row_tag)?;
     check_name("array_element_name", &result.mapping.array_element_name)?;
@@ -514,7 +528,11 @@ impl CopyToFunctionCallbacks for Xml {
         if options.declaration {
             header.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         }
-        push_tag(&mut header, false, &options.root_tag);
+        if options.root_attributes.is_empty() {
+            push_tag(&mut header, false, &options.root_tag);
+        } else {
+            header.extend_from_slice(format!("<{} {}>", options.root_tag, options.root_attributes).as_bytes());
+        }
         if options.pretty {
             header.push(b'\n');
         }

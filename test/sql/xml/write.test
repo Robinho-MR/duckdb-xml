@@ -90,3 +90,27 @@ statement error
 COPY (SELECT [[1]] m) TO '__TEST_DIR__/bad.xml' (FORMAT xml, array_element_name '1x')
 ----
 array_element_name
+
+# The root tag can carry attributes, as Spark's rootTag does
+statement ok
+COPY t TO '__TEST_DIR__/ns.xml' (FORMAT xml, root_tag 'data xmlns:p="urn:p" version=''2''')
+
+query II
+SELECT xpath_string(content, '/data/@version'), xpath_count(content, '/data/ROW') FROM read_text('__TEST_DIR__/ns.xml')
+----
+2	3
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/ns.xml')
+----
+3
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data version=2')
+----
+<REGEX>:.*the attributes of root_tag 'data version=2' are not well-formed.*
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data a="<"')
+----
+<REGEX>:.*not well-formed.*

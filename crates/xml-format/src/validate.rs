@@ -929,7 +929,9 @@ fn any_content() -> Particle {
 }
 
 /// A child element being matched against a content model.
+#[derive(Clone, Copy)]
 struct Child<'a> {
+    node: NodeId,
     name: &'a str,
     /// The declaration it matched, once it did; `None` after matching for a wildcard.
     decl: Option<&'a ElementDecl>,
@@ -1184,10 +1186,18 @@ impl Validator {
             (Some(decl), _) | (None, Some(decl)) => decl,
             (None, None) => return Err(format!("the XSD declares no element <{name}>")),
         };
-        self.element(doc, element, decl, 0)
+        self.element(doc, element, decl, 0, &mut Vec::new())
     }
 
-    fn element(&self, doc: &Document, id: NodeId, decl: &ElementDecl, depth: usize) -> Result<(), String> {
+    /// Validates an element; `stack` holds the children of its ancestors (and is where its own go).
+    fn element<'a>(
+        &'a self,
+        doc: &'a Document,
+        id: NodeId,
+        decl: &'a ElementDecl,
+        depth: usize,
+        stack: &mut Vec<Child<'a>>,
+    ) -> Result<(), String> {
         let name = doc.name(id);
         if depth > MAX_NESTING {
             return Err(format!("<{name}> nests elements more than {MAX_NESTING} deep"));
@@ -1278,37 +1288,44 @@ impl Validator {
                                 return Err(format!("<{name}> has element-only content, but text"));
                             }
                         }
-                        let nodes: Vec<NodeId> = children().collect();
                         if nil {
                             return Ok(());
                         }
-                        let mut matched: Vec<Child> =
-                            nodes.iter().map(|&c| Child { name: doc.local_name(c), decl: None }).collect();
-                        let n = matched.len() + 1;
-                        let mut matcher = Matcher { children: &mut matched, furthest: 0 };
-                        let ends = if matcher.greedy(particle, 0) == Some(n - 1) {
-                            vec_at(n, n - 1)
-                        } else if n > MAX_EXACT_MATCH {
-                            // Matching position sets is quadratic in the children: the greedy match decides
-                            vec![false; n]
-                        } else {
-                            matcher.children.iter_mut().for_each(|c| c.decl = None);
-                            matcher.particle(particle, &vec_at(n, 0))
-                        };
-                        let furthest = matcher.furthest;
-                        if !ends[n - 1] {
-                            return Err(match nodes.get(furthest) {
-                                Some(&child) if !ends[furthest] || furthest < n - 1 => {
-                                    format!("<{name}> has an unexpected child element <{}>", doc.name(child))
-                                }
-                                _ => format!("<{name}> lacks a required child element"),
-                            });
-                        }
-                        for (child, &node) in matched.iter().zip(&nodes) {
-                            if let Some(decl) = child.decl {
-                                self.element(doc, node, decl, depth + 1)?;
+                        let base = stack.len();
+                        stack.extend(children().map(|c| Child { node: c, name: doc.local_name(c), decl: None }));
+                        let n = stack.len() - base + 1;
+                        let mut matcher = Matcher { children: &mut stack[base..], furthest: 0 };
+                        if matcher.greedy(particle, 0) != Some(n - 1) {
+                            let ends = if n > MAX_EXACT_MATCH {
+                                // Matching position sets is quadratic in the children: the greedy match decides
+                                vec![false; n]
+                            } else {
+                                matcher.children.iter_mut().for_each(|c| c.decl = None);
+                                matcher.particle(particle, &vec_at(n, 0))
+                            };
+                            let furthest = matcher.furthest;
+                            if !ends[n - 1] {
+                                let unexpected = stack.get(base + furthest).map(|c| c.node);
+                                stack.truncate(base);
+                                return Err(match unexpected {
+                                    Some(child) if !ends[furthest] || furthest < n - 1 => {
+                                        format!("<{name}> has an unexpected child element <{}>", doc.name(child))
+                                    }
+                                    _ => format!("<{name}> lacks a required child element"),
+                                });
                             }
                         }
+                        let end = stack.len();
+                        for index in base..end {
+                            let child = stack[index];
+                            if let Some(decl) = child.decl {
+                                if let Err(e) = self.element(doc, child.node, decl, depth + 1, stack) {
+                                    stack.truncate(base);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        stack.truncate(base);
                         Ok(())
                     }
                 }

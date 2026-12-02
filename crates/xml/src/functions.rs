@@ -1,0 +1,727 @@
+//! The XML scalar functions.
+//!
+//! * `xpath(xml, path)`, `xpath_string`, `xpath_boolean`, `xpath_number`/`xpath_double`, `xpath_float`,
+//!   `xpath_long`/`xpath_bigint`, `xpath_int`, `xpath_short`, `xpath_exists`, `xpath_count`, as Spark and Hive have
+//!   them: an XPath 1.0 expression evaluated against a document;
+//! * `xml_extract(xml, path)`: the nodes an expression selects, as XML (what PostgreSQL's `xpath` returns);
+//! * `xml_valid(xml)`: whether text is a well-formed document;
+//! * `from_xml(xml, schema)`: parses a document into a STRUCT of the given type, as `read_xml` reads a record;
+//! * `schema_of_xml(xml)`: the type `read_xml` would infer for a document;
+//! * `xml_to_json(xml)`: a document as JSON;
+//! * `to_xml(value [, row_tag])`: a value as XML;
+//! * `xml_escape(text)`, `xml_unescape(text)`.
+use std::fmt::Write as _;
+
+use duckdb_ext::bind_arguments::BindArgument;
+use duckdb_ext::context::{Context, Factory};
+use duckdb_ext::extension::Extension;
+use duckdb_ext::logical_type::{LogicalType, LogicalTypeId};
+use duckdb_ext::scalar_function::{NullHandling, ScalarFunctionBuilder, ScalarFunctionCallbacks, ScalarInput};
+use duckdb_ext::signature::{FunctionParameter, SignatureBuilder};
+use duckdb_ext::value::Value;
+use duckdb_ext::vector::{StringT, Vector};
+use duckdb_ext::{Error, Result};
+use xml_format::dom::{Document, NodeId, NodeKind, ParseOptions};
+use xml_format::escape::{escape_attribute, escape_text, unescape, EntityMap};
+use xml_format::infer::{finalize, Inferrer, MappingOptions, XmlType};
+use xml_format::xpath::{to_boolean, to_number, to_string, write_xml, string_of, XPath, XValue};
+
+use crate::builder::{Builder, ConvertContext, Strings, StructBuilder};
+use crate::parser::RecordParser;
+use crate::schema::{logical_type_for, spec_for_type, Kind, StructSpec};
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::invalid_input(message.into())
+}
+
+/// The constant value of argument `index`, if it is one.
+fn constant(arguments: &[BindArgument], index: usize) -> Option<&Value> {
+    arguments.get(index).and_then(|a| a.value.as_ref()).filter(|v| !v.is_null())
+}
+
+fn parse_document<'d>(doc: &'d mut Document, text: &[u8], function: &str) -> Result<&'d Document> {
+    doc.reparse(text, &ParseOptions::default())
+        .map_err(|e| invalid(format!("{function}: the XML is not well-formed: {e}")))?;
+    Ok(doc)
+}
+
+//===--------------------------------------------------------------------===//
+// XPath
+//===--------------------------------------------------------------------===//
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XPathResult {
+    Strings,
+    Nodes,
+    String,
+    Boolean,
+    Exists,
+    Count,
+    Double,
+    Float,
+    BigInt,
+    Integer,
+    SmallInt,
+}
+
+struct XPathFunction {
+    name: &'static str,
+    result: XPathResult,
+}
+
+struct XPathLocal {
+    doc: Document,
+    /// The last expression compiled for a non-constant path.
+    cached: Option<(Vec<u8>, XPath)>,
+    out: String,
+}
+
+fn compile(path: &str, function: &str) -> Result<XPath> {
+    XPath::compile(path).map_err(|e| invalid(format!("{function}: invalid XPath expression '{path}': {e}")))
+}
+
+impl ScalarFunctionCallbacks for XPathFunction {
+    type BindData = Option<XPath>;
+    type LocalState = XPathLocal;
+
+    fn bind(&self, _context: &Context, arguments: Vec<BindArgument>) -> Result<Option<XPath>> {
+        match constant(&arguments, 1) {
+            Some(path) => Ok(Some(compile(&path.as_string()?, self.name)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn init(&self, _bind: &Option<XPath>, _context: &Context) -> Result<XPathLocal> {
+        Ok(XPathLocal { doc: Document::default(), cached: None, out: String::new() })
+    }
+
+    fn exec(
+        &self,
+        bind: &Option<XPath>,
+        local: &mut XPathLocal,
+        _context: &Context,
+        input: ScalarInput<'_>,
+        mut result: Vector<'_>,
+    ) -> Result<()> {
+        let count = input.row_count()?;
+        let xml_vector = input.arg(0)?;
+        let path_vector = input.arg(1)?;
+        let xml = xml_vector.values::<StringT>()?;
+        let paths = path_vector.values::<StringT>()?;
+        let mut values: Vec<Option<XValue>> = Vec::with_capacity(count);
+        let mut docs_ok = Vec::with_capacity(count);
+        // Evaluate row by row, writing each result before the document is reused
+        let mut strings = Strings::default();
+        let mut list = match self.result {
+            XPathResult::Strings | XPathResult::Nodes => {
+                Some(crate::builder::ListBuilder { child: Box::new(Builder::Str(Strings::default())), ..Default::default() })
+            }
+            _ => None,
+        };
+        let mut numbers: Vec<Option<f64>> = Vec::new();
+        let mut booleans: Vec<Option<bool>> = Vec::new();
+        for row in 0..count {
+            let (Some(text), Some(path)) = (xml.get(row), paths.get(row)) else {
+                values.push(None);
+                docs_ok.push(false);
+                match self.result {
+                    XPathResult::Strings | XPathResult::Nodes => list.as_mut().unwrap().push_null(),
+                    XPathResult::String => strings.push_null_value(),
+                    XPathResult::Boolean | XPathResult::Exists => booleans.push(None),
+                    _ => numbers.push(None),
+                }
+                continue;
+            };
+            let expression = match bind {
+                Some(expression) => expression,
+                None => {
+                    if local.cached.as_ref().map(|(p, _)| p.as_slice()) != Some(path) {
+                        let text = std::str::from_utf8(path).map_err(|_| invalid(format!("{}: the path is not UTF-8", self.name)))?;
+                        local.cached = Some((path.to_vec(), compile(text, self.name)?));
+                    }
+                    &local.cached.as_ref().unwrap().1
+                }
+            };
+            let doc = parse_document(&mut local.doc, text, self.name)?;
+            let value = expression
+                .evaluate(doc, doc.root())
+                .map_err(|e| invalid(format!("{}: evaluating the XPath expression failed: {e}", self.name)))?;
+            match self.result {
+                XPathResult::Strings | XPathResult::Nodes => {
+                    let list = list.as_mut().unwrap();
+                    list.open();
+                    let Builder::Str(child) = list.child.as_mut() else { unreachable!() };
+                    match &value {
+                        XValue::NodeSet(nodes) => {
+                            for node in nodes {
+                                if self.result == XPathResult::Nodes {
+                                    local.out.clear();
+                                    write_xml(doc, node, &mut local.out);
+                                    child.push(local.out.as_bytes());
+                                } else {
+                                    child.push(string_of(doc, node).as_bytes());
+                                }
+                            }
+                        }
+                        other => child.push(to_string(other, doc).as_bytes()),
+                    }
+                    list.close();
+                }
+                XPathResult::String => {
+                    strings.push(to_string(&value, doc).as_bytes());
+                }
+                XPathResult::Boolean => booleans.push(Some(to_boolean(&value))),
+                XPathResult::Exists => booleans.push(Some(match &value {
+                    XValue::NodeSet(nodes) => !nodes.is_empty(),
+                    other => to_boolean(other),
+                })),
+                XPathResult::Count => numbers.push(Some(match &value {
+                    XValue::NodeSet(nodes) => nodes.len() as f64,
+                    _ => 1.0,
+                })),
+                _ => {
+                    let empty = matches!(&value, XValue::NodeSet(nodes) if nodes.is_empty());
+                    let number = to_number(&value, doc);
+                    // No match is zero, as in Spark; a match that is not a number is NULL
+                    numbers.push(if empty {
+                        Some(0.0)
+                    } else if number.is_nan() {
+                        None
+                    } else {
+                        Some(number)
+                    });
+                }
+            }
+        }
+        match self.result {
+            XPathResult::Strings | XPathResult::Nodes => Builder::List(list.unwrap()).flush(&mut result),
+            XPathResult::String => Builder::Str(strings).flush(&mut result),
+            XPathResult::Boolean | XPathResult::Exists => {
+                let mut writer = result.flat_writer::<bool>(count)?;
+                for value in booleans {
+                    writer.write_option(value)?;
+                }
+                Ok(())
+            }
+            XPathResult::Count => {
+                let mut writer = result.flat_writer::<i64>(count)?;
+                for value in numbers {
+                    writer.write_option(value.map(|v| v as i64))?;
+                }
+                Ok(())
+            }
+            XPathResult::Double => {
+                let mut writer = result.flat_writer::<f64>(count)?;
+                for value in numbers {
+                    writer.write_option(value)?;
+                }
+                Ok(())
+            }
+            XPathResult::Float => {
+                let mut writer = result.flat_writer::<f32>(count)?;
+                for value in numbers {
+                    writer.write_option(value.map(|v| v as f32))?;
+                }
+                Ok(())
+            }
+            XPathResult::BigInt => {
+                let mut writer = result.flat_writer::<i64>(count)?;
+                for value in numbers {
+                    writer.write_option(value.and_then(|v| (v.trunc() >= i64::MIN as f64 && v.trunc() <= i64::MAX as f64).then_some(v as i64)))?;
+                }
+                Ok(())
+            }
+            XPathResult::Integer => {
+                let mut writer = result.flat_writer::<i32>(count)?;
+                for value in numbers {
+                    writer.write_option(value.and_then(|v| i32::try_from(v.trunc() as i64).ok()))?;
+                }
+                Ok(())
+            }
+            XPathResult::SmallInt => {
+                let mut writer = result.flat_writer::<i16>(count)?;
+                for value in numbers {
+                    writer.write_option(value.and_then(|v| i16::try_from(v.trunc() as i64).ok()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+trait PushNull {
+    fn push_null_value(&mut self);
+}
+
+impl PushNull for Strings {
+    fn push_null_value(&mut self) {
+        let mut builder = Builder::Str(std::mem::take(self));
+        builder.push_null();
+        let Builder::Str(s) = builder else { unreachable!() };
+        *self = s;
+    }
+}
+
+//===--------------------------------------------------------------------===//
+// Unary text functions
+//===--------------------------------------------------------------------===//
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextFunction {
+    Valid,
+    ToJson,
+    SchemaOf,
+    Escape,
+    Unescape,
+}
+
+struct UnaryFunction {
+    name: &'static str,
+    kind: TextFunction,
+}
+
+struct UnaryLocal {
+    doc: Document,
+    out: String,
+}
+
+/// Writes a JSON string literal.
+fn json_string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// An element as JSON: text for a text-only element, else an object of `@attributes`, children (arrays when
+/// repeated) and `#text`. This is the convention of xmltodict and most XML-to-JSON tools.
+fn element_json(doc: &Document, id: NodeId, out: &mut String) {
+    let attributes: Vec<(&str, &str)> = doc.attributes(id).collect();
+    let mut groups: Vec<(&str, Vec<NodeId>)> = Vec::new();
+    let mut text = String::new();
+    for child in doc.children(id) {
+        match doc.kind(child) {
+            NodeKind::Element => {
+                let name = doc.name(child);
+                match groups.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, nodes)) => nodes.push(child),
+                    None => groups.push((name, vec![child])),
+                }
+            }
+            NodeKind::Text => text.push_str(doc.text(child)),
+            _ => {}
+        }
+    }
+    let text = text.trim();
+    if attributes.is_empty() && groups.is_empty() {
+        if text.is_empty() {
+            out.push_str("null");
+        } else {
+            json_string(text, out);
+        }
+        return;
+    }
+    out.push('{');
+    let mut first = true;
+    let mut separator = |out: &mut String| {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+    };
+    for (name, value) in attributes {
+        separator(out);
+        json_string(&format!("@{name}"), out);
+        out.push(':');
+        json_string(value, out);
+    }
+    for (name, nodes) in groups {
+        separator(out);
+        json_string(name, out);
+        out.push(':');
+        if nodes.len() == 1 {
+            element_json(doc, nodes[0], out);
+        } else {
+            out.push('[');
+            for (i, node) in nodes.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                element_json(doc, *node, out);
+            }
+            out.push(']');
+        }
+    }
+    if !text.is_empty() {
+        separator(out);
+        out.push_str("\"#text\":");
+        json_string(text, out);
+    }
+    out.push('}');
+}
+
+fn type_name(factory: Factory, ty: &XmlType) -> Result<String> {
+    Ok(logical_type_for(factory, &finalize(ty.clone()))?.to_text())
+}
+
+impl ScalarFunctionCallbacks for UnaryFunction {
+    type BindData = ();
+    type LocalState = UnaryLocal;
+
+    fn bind(&self, _context: &Context, _arguments: Vec<BindArgument>) -> Result<()> {
+        Ok(())
+    }
+
+    fn init(&self, _bind: &(), _context: &Context) -> Result<UnaryLocal> {
+        Ok(UnaryLocal { doc: Document::default(), out: String::new() })
+    }
+
+    fn exec(&self, _bind: &(), local: &mut UnaryLocal, context: &Context, input: ScalarInput<'_>, mut result: Vector<'_>) -> Result<()> {
+        let count = input.row_count()?;
+        let argument = input.arg(0)?;
+        let texts = argument.values::<StringT>()?;
+        if self.kind == TextFunction::Valid {
+            let mut writer = result.flat_writer::<bool>(count)?;
+            for row in 0..count {
+                match texts.get(row) {
+                    Some(text) => writer.write_value(local.doc.reparse(text, &ParseOptions::default()).is_ok()),
+                    None => writer.write_null()?,
+                }
+            }
+            return Ok(());
+        }
+        let mut strings = Strings::default();
+        for row in 0..count {
+            let Some(text) = texts.get(row) else {
+                strings.push_null_value();
+                continue;
+            };
+            local.out.clear();
+            match self.kind {
+                TextFunction::ToJson => {
+                    let doc = parse_document(&mut local.doc, text, self.name)?;
+                    let root = doc.document_element();
+                    local.out.push('{');
+                    json_string(doc.name(root), &mut local.out);
+                    local.out.push(':');
+                    element_json(doc, root, &mut local.out);
+                    local.out.push('}');
+                }
+                TextFunction::SchemaOf => {
+                    let mut inferrer = Inferrer::new(MappingOptions::default());
+                    inferrer
+                        .add_record(text, &EntityMap::default(), 0)
+                        .map_err(|e| invalid(format!("{}: the XML is not well-formed: {e}", self.name)))?;
+                    local.out.push_str(&type_name(context.factory(), &inferrer.record_type)?);
+                }
+                TextFunction::Escape => {
+                    let mut out = Vec::with_capacity(text.len());
+                    escape_attribute(text, &mut out);
+                    strings.push(&out);
+                    continue;
+                }
+                TextFunction::Unescape => {
+                    let value = unescape(text, None).map_err(|e| invalid(format!("{}: {e}", self.name)))?;
+                    strings.push(&value);
+                    continue;
+                }
+                TextFunction::Valid => unreachable!(),
+            }
+            strings.push(local.out.as_bytes());
+        }
+        Builder::Str(strings).flush(&mut result)
+    }
+}
+
+//===--------------------------------------------------------------------===//
+// from_xml
+//===--------------------------------------------------------------------===//
+
+/// `from_xml(xml, schema)`: the schema is a type, `'STRUCT(a INTEGER, b VARCHAR[])'`, or just its fields,
+/// `'a INTEGER, b VARCHAR[]'`.
+struct FromXml;
+
+fn schema_type(factory: Factory, arguments: &[BindArgument]) -> Result<LogicalType> {
+    let Some(schema) = constant(arguments, 1) else {
+        return Err(invalid("from_xml: the schema must be a constant VARCHAR, e.g. 'a INTEGER, b VARCHAR'"));
+    };
+    let text = schema.as_string()?;
+    let trimmed = text.trim();
+    let ty = if trimmed.to_ascii_uppercase().starts_with("STRUCT") {
+        factory.parse_type(trimmed)
+    } else {
+        factory.parse_type(&format!("STRUCT({trimmed})"))
+    }
+    .map_err(|e| invalid(format!("from_xml: invalid schema '{text}': {}", e.raw_message)))?;
+    if ty.id() != LogicalTypeId::Struct {
+        return Err(invalid(format!("from_xml: the schema must be a STRUCT, not {}", ty.to_text())));
+    }
+    Ok(ty)
+}
+
+pub struct FromXmlBind {
+    spec: StructSpec,
+    options: MappingOptions,
+}
+
+pub struct FromXmlLocal {
+    builder: StructBuilder,
+}
+
+impl ScalarFunctionCallbacks for FromXml {
+    type BindData = FromXmlBind;
+    type LocalState = FromXmlLocal;
+
+    fn return_type(&self, context: &Context, arguments: Vec<BindArgument>) -> Result<Option<LogicalType>> {
+        Ok(Some(schema_type(context.factory(), &arguments)?))
+    }
+
+    fn bind(&self, context: &Context, arguments: Vec<BindArgument>) -> Result<FromXmlBind> {
+        let ty = schema_type(context.factory(), &arguments)?;
+        let options = MappingOptions::default();
+        let spec = spec_for_type(&ty, &options)?;
+        let Kind::Struct(spec) = spec.kind else { unreachable!() };
+        Ok(FromXmlBind { spec: *spec, options })
+    }
+
+    fn init(&self, bind: &FromXmlBind, _context: &Context) -> Result<FromXmlLocal> {
+        Ok(FromXmlLocal { builder: StructBuilder::new(&bind.spec) })
+    }
+
+    fn exec(&self, bind: &FromXmlBind, local: &mut FromXmlLocal, context: &Context, input: ScalarInput<'_>, mut result: Vector<'_>) -> Result<()> {
+        let count = input.row_count()?;
+        let argument = input.arg(0)?;
+        let texts = argument.values::<StringT>()?;
+        local.builder.truncate(0);
+        let entities = EntityMap::default();
+        let convert = ConvertContext { factory: context.factory(), date_format: None, timestamp_format: None };
+        let mut parser = RecordParser::new(&bind.options, &entities, convert);
+        for row in 0..count {
+            let Some(text) = texts.get(row) else {
+                local.builder.push_null();
+                continue;
+            };
+            let before = local.builder.len;
+            if parser.parse_record(text, 0, &bind.spec, &mut local.builder).is_err() {
+                // As Spark's permissive mode: a document that does not fit is NULL
+                local.builder.truncate(before);
+                local.builder.push_null();
+            }
+        }
+        local.builder.flush(&mut result)
+    }
+}
+
+//===--------------------------------------------------------------------===//
+// to_xml
+//===--------------------------------------------------------------------===//
+
+struct ToXml;
+
+pub struct ToXmlBind {
+    row_tag: String,
+    options: MappingOptions,
+}
+
+/// Writes `value` as the content of an element named `name` (or as repeated elements for a list).
+fn value_xml(factory: Factory, name: &str, value: &Value, options: &MappingOptions, out: &mut Vec<u8>) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let ty = value.type_()?;
+    match ty.id() {
+        LogicalTypeId::List | LogicalTypeId::Array => {
+            for item in value.children()? {
+                if item.type_()?.id() == LogicalTypeId::List {
+                    // A list of lists: each inner list in an element of its own
+                    out.push(b'<');
+                    out.extend_from_slice(name.as_bytes());
+                    out.push(b'>');
+                    value_xml(factory, "item", &item, options, out)?;
+                    out.extend_from_slice(b"</");
+                    out.extend_from_slice(name.as_bytes());
+                    out.push(b'>');
+                } else {
+                    value_xml(factory, name, &item, options, out)?;
+                }
+            }
+        }
+        LogicalTypeId::Struct => {
+            let fields = ty.struct_children()?;
+            let values = value.children()?;
+            out.push(b'<');
+            out.extend_from_slice(name.as_bytes());
+            for ((field, _), field_value) in fields.iter().zip(&values) {
+                if let Some(attribute) = field.strip_prefix(options.attribute_prefix.as_str()).filter(|a| !options.attribute_prefix.is_empty() && !a.is_empty() && field != &options.value_tag) {
+                    if field_value.is_null() {
+                        continue;
+                    }
+                    out.push(b' ');
+                    out.extend_from_slice(attribute.as_bytes());
+                    out.extend_from_slice(b"=\"");
+                    escape_attribute(field_value.to_text()?.as_bytes(), out);
+                    out.push(b'"');
+                }
+            }
+            let mut content = Vec::new();
+            for ((field, _), field_value) in fields.iter().zip(&values) {
+                if field == &options.value_tag {
+                    if !field_value.is_null() {
+                        escape_text(field_value.to_text()?.as_bytes(), &mut content);
+                    }
+                } else if options.attribute_prefix.is_empty() || !field.starts_with(options.attribute_prefix.as_str()) {
+                    value_xml(factory, field, field_value, options, &mut content)?;
+                }
+            }
+            if content.is_empty() {
+                out.extend_from_slice(b"/>");
+            } else {
+                out.push(b'>');
+                out.extend_from_slice(&content);
+                out.extend_from_slice(b"</");
+                out.extend_from_slice(name.as_bytes());
+                out.push(b'>');
+            }
+        }
+        LogicalTypeId::Map => {
+            out.push(b'<');
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'>');
+            for entry in value.children()? {
+                let kv = entry.children()?;
+                value_xml(factory, &kv[0].to_text()?, &kv[1], options, out)?;
+            }
+            out.extend_from_slice(b"</");
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'>');
+        }
+        _ => {
+            out.push(b'<');
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'>');
+            escape_text(value.to_text()?.as_bytes(), out);
+            out.extend_from_slice(b"</");
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'>');
+        }
+    }
+    Ok(())
+}
+
+impl ScalarFunctionCallbacks for ToXml {
+    type BindData = ToXmlBind;
+    type LocalState = ();
+
+    fn bind(&self, _context: &Context, arguments: Vec<BindArgument>) -> Result<ToXmlBind> {
+        let row_tag = match arguments.get(1) {
+            Some(argument) => match argument.value.as_ref() {
+                Some(v) if !v.is_null() => v.as_string()?,
+                Some(_) => "ROW".to_string(),
+                None => return Err(invalid("to_xml: the row tag must be a constant")),
+            },
+            None => "ROW".to_string(),
+        };
+        if row_tag.is_empty() || row_tag.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&')) {
+            return Err(invalid(format!("to_xml: '{row_tag}' is not an element name")));
+        }
+        Ok(ToXmlBind { row_tag, options: MappingOptions::default() })
+    }
+
+    fn init(&self, _bind: &ToXmlBind, _context: &Context) -> Result<()> {
+        Ok(())
+    }
+
+    fn exec(&self, bind: &ToXmlBind, _local: &mut (), context: &Context, input: ScalarInput<'_>, mut result: Vector<'_>) -> Result<()> {
+        let count = input.row_count()?;
+        let argument = input.arg(0)?;
+        let factory = context.factory();
+        let mut strings = Strings::default();
+        let mut out = Vec::new();
+        for row in 0..count {
+            let value = argument.value_at(row)?;
+            if value.is_null() {
+                strings.push_null_value();
+                continue;
+            }
+            out.clear();
+            if value.type_()?.id() == LogicalTypeId::List {
+                // A list of rows: wrap them, so that the result is one document
+                out.extend_from_slice(b"<ROWS>");
+                value_xml(factory, &bind.row_tag, &value, &bind.options, &mut out)?;
+                out.extend_from_slice(b"</ROWS>");
+            } else {
+                value_xml(factory, &bind.row_tag, &value, &bind.options, &mut out)?;
+            }
+            strings.push(&out);
+        }
+        Builder::Str(strings).flush(&mut result)
+    }
+}
+
+//===--------------------------------------------------------------------===//
+// Registration
+//===--------------------------------------------------------------------===//
+
+pub fn register(ext: &Extension, factory: Factory) -> Result<()> {
+    let varchar = || factory.varchar();
+    let xpath_functions: &[(&'static str, XPathResult, fn(Factory) -> Result<LogicalType>)] = &[
+        ("xpath", XPathResult::Strings, |f| f.list(&f.varchar()?)),
+        ("xml_extract", XPathResult::Nodes, |f| f.list(&f.varchar()?)),
+        ("xpath_string", XPathResult::String, |f| f.varchar()),
+        ("xpath_boolean", XPathResult::Boolean, |f| f.boolean()),
+        ("xpath_exists", XPathResult::Exists, |f| f.boolean()),
+        ("xpath_count", XPathResult::Count, |f| f.bigint()),
+        ("xpath_number", XPathResult::Double, |f| f.double()),
+        ("xpath_double", XPathResult::Double, |f| f.double()),
+        ("xpath_float", XPathResult::Float, |f| f.float()),
+        ("xpath_long", XPathResult::BigInt, |f| f.bigint()),
+        ("xpath_bigint", XPathResult::BigInt, |f| f.bigint()),
+        ("xpath_int", XPathResult::Integer, |f| f.integer()),
+        ("xpath_short", XPathResult::SmallInt, |f| f.smallint()),
+    ];
+    for (name, result, return_type) in xpath_functions {
+        let signature = SignatureBuilder::new()
+            .param(FunctionParameter::with_type("xml", varchar()?))
+            .param(FunctionParameter::with_type("path", varchar()?))
+            .return_type(return_type(factory)?);
+        ScalarFunctionBuilder::new(name, signature, XPathFunction { name, result: *result }).register(ext)?;
+    }
+    let unary: &[(&'static str, TextFunction, fn(Factory) -> Result<LogicalType>)] = &[
+        ("xml_valid", TextFunction::Valid, |f| f.boolean()),
+        ("xml_well_formed", TextFunction::Valid, |f| f.boolean()),
+        ("xml_to_json", TextFunction::ToJson, |f| f.varchar()),
+        ("schema_of_xml", TextFunction::SchemaOf, |f| f.varchar()),
+        ("xml_escape", TextFunction::Escape, |f| f.varchar()),
+        ("xml_unescape", TextFunction::Unescape, |f| f.varchar()),
+    ];
+    for (name, kind, return_type) in unary {
+        let signature = SignatureBuilder::new().param(FunctionParameter::with_type("xml", varchar()?)).return_type(return_type(factory)?);
+        ScalarFunctionBuilder::new(name, signature, UnaryFunction { name, kind: *kind }).register(ext)?;
+    }
+    let signature = SignatureBuilder::new()
+        .param(FunctionParameter::with_type("xml", varchar()?))
+        .param(FunctionParameter::with_type("schema", varchar()?))
+        .return_type(factory.any()?);
+    ScalarFunctionBuilder::new("from_xml", signature, FromXml).with_return_type().register(ext)?;
+    for with_tag in [false, true] {
+        let mut signature = SignatureBuilder::new().param(FunctionParameter::with_type("value", factory.any()?));
+        if with_tag {
+            signature = signature.param(FunctionParameter::with_type("row_tag", varchar()?));
+        }
+        ScalarFunctionBuilder::new("to_xml", signature.return_type(varchar()?), ToXml)
+            .with_null_handling(NullHandling::Default)
+            .register(ext)?;
+    }
+    Ok(())
+}

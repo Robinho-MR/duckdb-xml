@@ -21,6 +21,7 @@ pub mod copy_function;
 pub mod expression;
 pub mod multi_file;
 pub mod replacement_scan;
+pub mod scalar_function;
 pub mod signature;
 pub mod stats;
 pub mod table_function;

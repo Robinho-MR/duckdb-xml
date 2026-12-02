@@ -188,8 +188,8 @@ impl ReadOptions {
         let names: Vec<&str> =
             PARAMETERS.iter().map(|(n, _)| *n).filter(|n| !objects || OBJECT_PARAMETERS.contains(n)).collect();
         let mut types = InferTypes::default();
-        for (index, name) in names.iter().enumerate() {
-            let Some(argument) = arguments.get(index + 1) else { break };
+        for name in names.iter() {
+            let Some(argument) = arguments.iter().skip(1).find(|a| a.name.eq_ignore_ascii_case(name)) else { continue };
             let Some(value) = argument.value.as_ref() else {
                 return Err(Error::invalid_input(format!("XML: {name} must be a constant")));
             };

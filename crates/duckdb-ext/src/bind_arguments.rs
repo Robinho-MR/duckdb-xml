@@ -51,6 +51,8 @@ pub struct BindArgument {
     ///
     /// SQL NULL is represented by `Some` containing a null [`Value`], not `None`.
     pub value: Option<Value>,
+    /// The declared parameter name; empty for positional `*args`.
+    pub name: String,
 }
 
 impl<'a> BindArguments<'a> {
@@ -131,7 +133,7 @@ impl<'a> BindArguments<'a> {
     /// Collects every argument with its folded value.
     pub(crate) fn collect(&self) -> Result<Vec<BindArgument>> {
         (0..self.len()?)
-            .map(|index| Ok(BindArgument { logical_type: self.logical_type(index)?, value: self.value(index)? }))
+            .map(|index| Ok(BindArgument { logical_type: self.logical_type(index)?, value: self.value(index)?, name: self.name(index)? }))
             .collect()
     }
 }

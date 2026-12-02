@@ -48,29 +48,29 @@ impl<'a> RecordParser<'a> {
         RecordParser { options, entities, convert, text: Vec::new() }
     }
 
-    /// Parses the record in `record` as one row of `builder`. On error the builder may hold part of the row: truncate
-    /// it back to its length from before the call.
+    /// Parses the record at the start of `record` as one row of `builder`, returning the bytes it took (`record` may
+    /// go on past it). On error the builder may hold part of the row: truncate it back to its length from before.
     pub fn parse_record(
         &mut self,
         record: &[u8],
         base_offset: usize,
         spec: &StructSpec,
         builder: &mut StructBuilder,
-    ) -> ParseResult<()> {
+    ) -> ParseResult<usize> {
         let mut tokenizer = Tokenizer::with_offset(record, base_offset);
         self.text.clear();
         loop {
             match tokenizer.next_token()? {
                 Some(Token::StartTag { name, attributes, self_closing }) => {
                     self.struct_element(&mut tokenizer, name, attributes, self_closing, spec, builder, 0)?;
-                    break;
+                    // The bytes the record took, up to the end of its end tag
+                    return Ok(tokenizer.position());
                 }
                 Some(Token::Text(text)) if is_all_whitespace(text) => {}
                 Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
                 Some(_) | None => return Err(XmlError::new(base_offset, "a record must be an element").into()),
             }
         }
-        Ok(())
     }
 
     fn error_at(&self, tokenizer: &Tokenizer<'_>, position: usize, message: impl Into<String>) -> RecordError {

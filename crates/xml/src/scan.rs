@@ -25,14 +25,15 @@ use duckdb_ext::table_function::{
 use duckdb_ext::value::Value;
 use duckdb_ext::{Error, Result};
 use xml_format::infer::{record_columns, Inferrer};
+use xml_format::records::element_end;
 
 use crate::builder::{Builder, ConvertContext, StructBuilder};
 use crate::options::{parameters, ReadOptions};
 use crate::parser::{RecordError, RecordParser};
 use crate::schema::{logical_type_for, record_spec, StructSpec};
 use crate::source::{
-    open_stream, plan_parallel, repair_range, split_range, Batch, BufferPool, FileReader, ParallelPlan, RangeValidator,
-    RecordSource, SourceError,
+    open_stream, plan_parallel, repair_range, Batch, BufferPool, FileReader, LazyRange, ParallelPlan, RangeOutcome,
+    RangeValidator, RecordSource, SourceError,
 };
 
 /// The table function that reads one file into columns.
@@ -181,6 +182,8 @@ pub struct LocalState {
     /// A range claimed in a parallel scan, not split yet.
     range: Option<u64>,
     batch: Option<Batch>,
+    /// The range of a parallel scan being parsed, which is cut into records as it goes.
+    lazy: Option<(u64, LazyRange)>,
     next_record: usize,
     builder: StructBuilder,
     /// The file row number of each output row.
@@ -316,6 +319,7 @@ impl TableFunctionCallbacks for XmlScan {
         Ok(Some(LocalState {
             range: None,
             batch: None,
+            lazy: None,
             next_record: 0,
             builder: StructBuilder::new(&global_state.spec),
             row_numbers: Vec::new(),
@@ -336,69 +340,121 @@ impl TableFunctionCallbacks for XmlScan {
         let local = required(local_state, "local state")?;
         if let Some(range) = local.range.take() {
             let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
-            local.batch = split_parallel_range(bind_data, global_state, parallel, range)?;
-            local.next_record = 0;
+            local.lazy = open_parallel_range(bind_data, global_state, parallel, range)?.map(|lazy| (range, lazy));
+            if local.lazy.is_none() {
+                return Ok(());
+            }
         }
-        let Some(batch) = local.batch.as_ref() else { return Ok(()) };
         let capacity = output.capacity()?;
         let options = &bind_data.options;
         local.builder.truncate(0);
         local.row_numbers.clear();
         local.corrupt.clear();
-        let keeps_corrupt = options.corrupt_record_column.is_some();
         let convert = ConvertContext {
             factory: context.factory(),
             date_format: options.date_format.as_ref(),
             timestamp_format: options.timestamp_format.as_ref(),
         };
-        let mut parser = RecordParser::new(&options.mapping, &batch.entities, convert);
-        while local.next_record < batch.records.len() && local.builder.len < capacity {
-            let index = local.next_record;
-            local.next_record += 1;
-            let (start, end) = batch.records[index];
-            let record = &batch.data[start as usize..end as usize];
-            let offset = batch.base_offset + start as u64;
-            let rows_before = local.builder.len;
-            let result = if !record.is_ascii() && std::str::from_utf8(record).is_err() {
-                Err(RecordError::Malformed(xml_format::XmlError::new(
-                    offset as usize,
-                    "invalid UTF-8 (set the encoding parameter if the file is not UTF-8)",
-                )))
-            } else if self.objects {
-                if let Some(Builder::Str(strings)) = local.builder.fields.first_mut() {
-                    strings.push(record);
-                }
-                local.builder.len += 1;
-                Ok(())
-            } else {
-                parser.parse_record(record, 0, &global_state.spec, &mut local.builder)
-            };
-            let row_number = batch.first_record.map_or(-1, |first| (first + index as u64) as i64);
-            match result {
-                Ok(()) => {
-                    local.row_numbers.push(row_number);
-                    local.corrupt.push(None);
-                }
-                Err(_) if keeps_corrupt => {
-                    local.builder.truncate(rows_before);
-                    local.builder.push_null();
-                    local.row_numbers.push(row_number);
-                    local.corrupt.push(Some((start, end)));
-                }
-                Err(error) => {
-                    local.builder.truncate(rows_before);
-                    if options.ignore_errors {
-                        continue;
+        let spec = &global_state.spec;
+        let mut rows =
+            Rows { builder: &mut local.builder, row_numbers: &mut local.row_numbers, corrupt: &mut local.corrupt };
+        let data: &[u8] = if let Some((range, lazy)) = local.lazy.as_mut() {
+            let entities = lazy.entities.clone();
+            let mut parser = RecordParser::new(&options.mapping, &entities, convert);
+            let source = |error| fail(global_state, source_error(&bind_data.path, error).raw_message);
+            let was_done = lazy.is_done();
+            while rows.builder.len < capacity {
+                let Some(start) = lazy.next_start().map_err(source)? else { break };
+                let offset = lazy.base + start as u64;
+                loop {
+                    let rows_before = rows.builder.len;
+                    let parsed = if self.objects {
+                        element_end(&lazy.data, start).map_err(RecordError::Malformed).map(|end| end.map(|e| e - start))
+                    } else {
+                        parser.parse_record(&lazy.data[start..], 0, spec, rows.builder).map(Some)
+                    };
+                    match parsed {
+                        Ok(Some(len)) => {
+                            let end = start + len;
+                            let record = &lazy.data[start..end];
+                            let result = check_utf8(record, offset);
+                            if result.is_ok() && self.objects {
+                                if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
+                                    strings.push(record);
+                                }
+                                rows.builder.len += 1;
+                            }
+                            rows.finish(bind_data, result, rows_before, start, end, offset, None)?;
+                            lazy.pos = end;
+                            break;
+                        }
+                        Ok(None) | Err(_) => {
+                            rows.builder.truncate(rows_before);
+                            // The end of the record, to skip it, or more of the file when it is cut off
+                            match element_end(&lazy.data, start) {
+                                Ok(Some(end)) => {
+                                    let error = match parsed {
+                                        Err(error) => error,
+                                        Ok(_) => unreachable!("an element with an end was cut off"),
+                                    };
+                                    rows.finish(bind_data, Err(error), rows_before, start, end, offset, None)?;
+                                    lazy.pos = end;
+                                    break;
+                                }
+                                Ok(None) if lazy.grow().map_err(source)? => continue,
+                                Ok(None) => {
+                                    let error = xml_format::XmlError::new(0, "unexpected end of input inside a record");
+                                    return Err(record_error(
+                                        &bind_data.path,
+                                        offset,
+                                        None,
+                                        RecordError::Malformed(error),
+                                    ));
+                                }
+                                Err(error) => {
+                                    return Err(record_error(
+                                        &bind_data.path,
+                                        offset,
+                                        None,
+                                        RecordError::Malformed(error),
+                                    ))
+                                }
+                            }
+                        }
                     }
-                    return Err(record_error(
-                        &bind_data.path,
-                        offset,
-                        batch.first_record.map(|first| first + index as u64 + 1),
-                        error,
-                    ));
                 }
             }
-        }
+            if lazy.is_done() && !was_done {
+                let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
+                check_range(bind_data, global_state, parallel, *range, lazy.outcome())?;
+            }
+            &lazy.data
+        } else {
+            let Some(batch) = local.batch.as_ref() else { return Ok(()) };
+            let mut parser = RecordParser::new(&options.mapping, &batch.entities, convert);
+            while local.next_record < batch.records.len() && rows.builder.len < capacity {
+                let index = local.next_record;
+                local.next_record += 1;
+                let (start, end) = batch.records[index];
+                let record = &batch.data[start as usize..end as usize];
+                let offset = batch.base_offset + start as u64;
+                let rows_before = rows.builder.len;
+                let result = check_utf8(record, offset).and_then(|()| {
+                    if self.objects {
+                        if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
+                            strings.push(record);
+                        }
+                        rows.builder.len += 1;
+                        Ok(())
+                    } else {
+                        parser.parse_record(record, 0, spec, rows.builder).map(|_| ())
+                    }
+                });
+                let number = batch.first_record.map(|first| first + index as u64);
+                rows.finish(bind_data, result, rows_before, start as usize, end as usize, offset, number)?;
+            }
+            &batch.data
+        };
         let rows = local.builder.len;
         for (column, out) in global_state.outputs.iter().enumerate() {
             let mut vector = output.vector(column)?;
@@ -408,7 +464,7 @@ impl TableFunctionCallbacks for XmlScan {
                     let mut writer = vector.string_writer(rows)?;
                     for entry in &local.corrupt {
                         match entry {
-                            Some((start, end)) => writer.write_value(&batch.data[*start as usize..*end as usize])?,
+                            Some((start, end)) => writer.write_value(&data[*start as usize..*end as usize])?,
                             None => writer.write_null()?,
                         }
                     }
@@ -422,12 +478,16 @@ impl TableFunctionCallbacks for XmlScan {
             }
         }
         output.set_size(rows)?;
-        if rows == 0 && local.next_record < batch.records.len() {
-            return Err(Error::internal("XML: no progress in a batch"));
-        }
         if rows == 0 {
-            // The batch is exhausted (or held only records that were skipped)
+            if local.lazy.as_ref().is_some_and(|(_, lazy)| !lazy.is_done()) {
+                return Err(Error::internal("XML: no progress in a range"));
+            }
+            if local.batch.as_ref().is_some_and(|batch| local.next_record < batch.records.len()) {
+                return Err(Error::internal("XML: no progress in a batch"));
+            }
+            // The batch or range is exhausted (or held only records that were skipped)
             local.batch = None;
+            local.lazy = None;
         }
         Ok(())
     }
@@ -448,19 +508,20 @@ impl TableFunctionCallbacks for XmlScan {
     }
 }
 
-/// Splits a range of a parallel scan, and checks it against its neighbours.
-fn split_parallel_range(
+fn fail(global_state: &GlobalState, message: String) -> Error {
+    *lock(&global_state.failed) = Some(message.clone());
+    Error::invalid_input(message)
+}
+
+/// Opens a range of a parallel scan; `None` when no record starts in it.
+fn open_parallel_range(
     bind_data: &BindData,
     global_state: &GlobalState,
     parallel: &ParallelScan,
     range: u64,
-) -> Result<Option<Batch>> {
-    let fail = |message: String| {
-        *lock(&global_state.failed) = Some(message.clone());
-        Error::invalid_input(message)
-    };
+) -> Result<Option<LazyRange>> {
     let (start, end) = parallel.bounds(bind_data.size, range);
-    let result = split_range(
+    let opened = LazyRange::open(
         &bind_data.file,
         bind_data.size,
         &parallel.plan,
@@ -469,13 +530,26 @@ fn split_parallel_range(
         range == 0,
         bind_data.options.max_record_size,
         &parallel.pool,
-        range,
     );
     global_state.consumed.fetch_add(end - start, Ordering::Relaxed);
-    let (batch, outcome) = match result {
-        Ok(result) => result,
-        Err(error) => return Err(fail(source_error(&bind_data.path, error).raw_message)),
-    };
+    match opened {
+        Ok(Ok(lazy)) => Ok(Some(lazy)),
+        Ok(Err(outcome)) => {
+            check_range(bind_data, global_state, parallel, range, outcome)?;
+            Ok(None)
+        }
+        Err(error) => Err(fail(global_state, source_error(&bind_data.path, error).raw_message)),
+    }
+}
+
+/// Checks where a range of a parallel scan found records against its neighbours, reading what was missed again.
+fn check_range(
+    bind_data: &BindData,
+    global_state: &GlobalState,
+    parallel: &ParallelScan,
+    range: u64,
+    outcome: RangeOutcome,
+) -> Result<()> {
     let ends = |r| parallel.bounds(bind_data.size, r).1;
     let mut validator = lock(&parallel.validator);
     let mut checked = validator.add(range, outcome, ends);
@@ -491,22 +565,79 @@ fn split_parallel_range(
             &parallel.pool,
             mismatch.range,
         )
-        .map_err(|error| fail(source_error(&bind_data.path, error).raw_message))?;
+        .map_err(|error| fail(global_state, source_error(&bind_data.path, error).raw_message))?;
         let Some((missed, next)) = repaired else {
             let tag = String::from_utf8_lossy(&parallel.plan.tag);
-            return Err(fail(format!(
-                "XML: \"{}\" could not be split in parallel near byte {}: <{tag} also appears inside comments, CDATA \
-                 sections or other <{tag}> elements. Set parallel = false",
-                bind_data.path,
-                mismatch.outcome.first.unwrap_or(mismatch.expected)
-            )));
+            return Err(fail(
+                global_state,
+                format!(
+                    "XML: \"{}\" could not be split in parallel near byte {}: <{tag} also appears inside comments, \
+                     CDATA sections or other <{tag}> elements. Set parallel = false",
+                    bind_data.path,
+                    mismatch.outcome.first.unwrap_or(mismatch.expected)
+                ),
+            ));
         };
         if let Some(missed) = missed {
             lock(&parallel.repairs).push(missed);
         }
         checked = validator.resolve(next, ends);
     }
-    Ok(batch)
+    Ok(())
+}
+
+/// What became of a record that was read (or not), into the rows of a chunk.
+struct Rows<'a> {
+    builder: &'a mut StructBuilder,
+    row_numbers: &'a mut Vec<i64>,
+    corrupt: &'a mut Vec<Option<(u32, u32)>>,
+}
+
+impl Rows<'_> {
+    /// Ends a record at `[start, end)` that took the rows from `rows_before` on.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        bind_data: &BindData,
+        result: std::result::Result<(), RecordError>,
+        rows_before: usize,
+        start: usize,
+        end: usize,
+        offset: u64,
+        number: Option<u64>,
+    ) -> Result<()> {
+        let options = &bind_data.options;
+        let row_number = number.map_or(-1, |n| n as i64);
+        match result {
+            Ok(()) => {
+                self.row_numbers.push(row_number);
+                self.corrupt.push(None);
+            }
+            Err(_) if options.corrupt_record_column.is_some() => {
+                self.builder.truncate(rows_before);
+                self.builder.push_null();
+                self.row_numbers.push(row_number);
+                self.corrupt.push(Some((start as u32, end as u32)));
+            }
+            Err(error) => {
+                self.builder.truncate(rows_before);
+                if !options.ignore_errors {
+                    return Err(record_error(&bind_data.path, offset, number.map(|n| n + 1), error));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_utf8(record: &[u8], offset: u64) -> std::result::Result<(), RecordError> {
+    if record.is_ascii() || std::str::from_utf8(record).is_ok() {
+        return Ok(());
+    }
+    Err(RecordError::Malformed(xml_format::XmlError::new(
+        offset as usize,
+        "invalid UTF-8 (set the encoding parameter if the file is not UTF-8)",
+    )))
 }
 
 fn is_corrupt_column(bind_data: &BindData, column: usize) -> bool {

@@ -648,3 +648,154 @@ pub fn repair_range(
     batch.records.truncate(split);
     Ok(Some((if batch.records.is_empty() { None } else { Some(batch) }, outcome.next)))
 }
+
+/// A range of a parallel split that is cut into records as it is parsed: the splitter finds where each record
+/// starts, and the parser, which reads the record anyway, where it ends. That scans every record once instead of
+/// twice.
+pub struct LazyRange {
+    pub data: Vec<u8>,
+    /// Offset of `data` in the file.
+    pub base: u64,
+    /// The position in `data` up to which the records of the range start.
+    range_end: usize,
+    /// Safe position in `data`: between records.
+    pub pos: usize,
+    splitter: RecordSplitter,
+    first: u64,
+    /// Where the first record after the range starts, once the range is done.
+    next: Option<Option<u64>>,
+    file: Arc<File>,
+    size: u64,
+    max_record_size: usize,
+    pool: Arc<BufferPool>,
+    pub entities: Arc<EntityMap>,
+}
+
+impl Drop for LazyRange {
+    fn drop(&mut self) {
+        self.pool.put(std::mem::take(&mut self.data));
+    }
+}
+
+impl LazyRange {
+    /// Opens range `[start, end)`; `None` with the outcome when no record starts in it. `exact` says that `start` is
+    /// known to be the start of a record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        file: &Arc<File>,
+        size: u64,
+        plan: &ParallelPlan,
+        start: u64,
+        end: u64,
+        exact: bool,
+        max_record_size: usize,
+        pool: &Arc<BufferPool>,
+    ) -> std::result::Result<std::result::Result<LazyRange, RangeOutcome>, SourceError> {
+        let io = |e: Error| SourceError::Io(e.raw_message);
+        let lookback = if exact { 0 } else { (start - plan.first_offset).min(1 << 16) };
+        let base = start - lookback;
+        let loaded = (end + (1 << 16)).min(size);
+        let mut data = pool.get((loaded - base) as usize);
+        data.resize((loaded - base) as usize, 0);
+        file.read_at(&mut data, base).map_err(io)?;
+        let skip = lookback as usize;
+        let range_end = (end - base) as usize;
+        let first = if exact {
+            Some(0)
+        } else {
+            let mut from = 0;
+            loop {
+                match find_start_tag_outside_markup(&data[from..], &plan.tag).map(|at| from + at) {
+                    Some(at) if at < skip => from = at + 1,
+                    other => break other.filter(|&at| at < range_end),
+                }
+            }
+        };
+        let Some(first) = first else {
+            pool.put(data);
+            return Ok(Err(RangeOutcome { first: None, next: None }));
+        };
+        let splitter =
+            RecordSplitter::fragment(plan.tag.clone(), plan.ignore_namespaces, plan.strict_siblings).starts_only();
+        Ok(Ok(LazyRange {
+            data,
+            base,
+            range_end,
+            pos: first,
+            splitter,
+            first: base + first as u64,
+            next: None,
+            file: file.clone(),
+            size,
+            max_record_size,
+            pool: pool.clone(),
+            entities: plan.entities.clone(),
+        }))
+    }
+
+    fn at_eof(&self) -> bool {
+        self.base + self.data.len() as u64 >= self.size
+    }
+
+    /// Reads more of the file; false at its end.
+    pub fn grow(&mut self) -> std::result::Result<bool, SourceError> {
+        if self.at_eof() {
+            return Ok(false);
+        }
+        if self.data.len() - self.pos.min(self.data.len()) > self.max_record_size {
+            return Err(SourceError::Malformed {
+                offset: self.base + self.pos as u64,
+                message: format!("a record is larger than maximum_record_size ({} bytes)", self.max_record_size),
+            });
+        }
+        let loaded = self.base + self.data.len() as u64;
+        let grow = (self.data.len() as u64).max(1 << 20).min(self.size - loaded);
+        let old_len = self.data.len();
+        self.data.resize(old_len + grow as usize, 0);
+        self.file.read_at(&mut self.data[old_len..], loaded).map_err(|e| SourceError::Io(e.raw_message))?;
+        Ok(true)
+    }
+
+    /// Where the next record of the range starts; `None` when the range is done. The caller moves `pos` past the
+    /// record.
+    pub fn next_start(&mut self) -> std::result::Result<Option<usize>, SourceError> {
+        if self.next.is_some() {
+            return Ok(None);
+        }
+        loop {
+            let eof = self.at_eof();
+            match self.splitter.next_record(&self.data, &mut self.pos, eof) {
+                Ok(Split::Record { start, .. }) => {
+                    if start >= self.range_end {
+                        self.next = Some(Some(self.base + start as u64));
+                        return Ok(None);
+                    }
+                    return Ok(Some(start));
+                }
+                Ok(Split::End) => {
+                    self.next = Some(None);
+                    return Ok(None);
+                }
+                Ok(Split::NeedMore) => {
+                    if !self.grow()? {
+                        self.next = Some(None);
+                        return Ok(None);
+                    }
+                }
+                Err(e) => {
+                    return Err(SourceError::Malformed { offset: self.base + e.offset as u64, message: e.message })
+                }
+            }
+        }
+    }
+
+    /// Whether the range is done: [`LazyRange::next_start`] returned `None`.
+    pub fn is_done(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Where records start, as the range found it; only complete once the range is done.
+    pub fn outcome(&self) -> RangeOutcome {
+        RangeOutcome { first: Some(self.first), next: self.next.flatten() }
+    }
+}

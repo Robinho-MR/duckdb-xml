@@ -143,9 +143,11 @@ fn column_list(factory: Factory, name: &str, value: &Value) -> Result<Vec<(Strin
             }
             pairs
         }
-        _ => return Err(Error::invalid_input(format!(
+        _ => {
+            return Err(Error::invalid_input(format!(
             "XML: {name} must be a STRUCT of column names to type names, e.g. {{'id': 'INTEGER', 'name': 'VARCHAR'}}"
-        ))),
+        )))
+        }
     };
     let mut out = Vec::with_capacity(pairs.len());
     for (column, type_value) in pairs {

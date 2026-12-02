@@ -145,6 +145,8 @@ pub struct RecordSplitter {
     fragment: bool,
     /// In a fragment: the records are all the elements at their level, so any element between records is one.
     strict_siblings: bool,
+    /// Report where records start only, leaving the position there: the caller moves it past the record.
+    starts_only: bool,
 }
 
 impl RecordSplitter {
@@ -158,6 +160,7 @@ impl RecordSplitter {
             entities: EntityMap::default(),
             fragment: false,
             strict_siblings: false,
+            starts_only: false,
         }
     }
 
@@ -169,6 +172,13 @@ impl RecordSplitter {
             strict_siblings,
             ..RecordSplitter::new(RecordSelector::Tag(tag), ignore_namespaces)
         }
+    }
+
+    /// Makes [`RecordSplitter::next_record`] stop at the start of a record, returning it as an empty range and leaving
+    /// the position at it; the caller finds its end (by parsing it) and moves the position past it.
+    pub fn starts_only(mut self) -> Self {
+        self.starts_only = true;
+        self
     }
 
     /// The entities declared by the DOCTYPE, once the splitter has passed it.
@@ -232,6 +242,10 @@ impl RecordSplitter {
                     let name = &buf[at + 1..name_end];
                     let self_closing = buf[tag_end - 1] == b'/';
                     if self.is_record(name) {
+                        if self.starts_only {
+                            *pos = at;
+                            return Ok(Split::Record { start: at, end: at });
+                        }
                         if self_closing {
                             *pos = tag_end + 1;
                             return Ok(Split::Record { start: at, end: tag_end + 1 });
@@ -349,6 +363,16 @@ impl RecordSplitter {
         }
         Ok(None)
     }
+}
+
+/// The end of the element whose start tag begins at `start`, or `None` when `buf` ends first.
+pub fn element_end(buf: &[u8], start: usize) -> XmlResult<Option<usize>> {
+    let Some(tag_end) = find_tag_end(buf, start + 1) else { return Ok(None) };
+    if buf[tag_end - 1] == b'/' {
+        return Ok(Some(tag_end + 1));
+    }
+    let splitter = RecordSplitter::new(RecordSelector::root_children(), false);
+    splitter.find_record_end(buf, tag_end + 1)
 }
 
 /// The first position at or after `from` where a start tag named `tag` begins, judged by the bytes alone.

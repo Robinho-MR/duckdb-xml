@@ -11,6 +11,7 @@ use memchr::memmem;
 
 use crate::error::{XmlError, XmlResult};
 use crate::escape::EntityMap;
+use crate::structural::ElementEnd;
 use crate::tokenizer::{find_byte, find_doctype_end, find_tag_end, is_whitespace, local_name};
 
 /// Which elements are records.
@@ -327,6 +328,12 @@ impl RecordSplitter {
 
     /// Finds the end of the record whose start tag ends just before `from`.
     fn find_record_end(&self, buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
+        find_element_end(buf, from)
+    }
+
+    /// [`RecordSplitter::find_record_end`] one byte at a time, to check the block-wise scan against.
+    #[doc(hidden)]
+    pub fn find_record_end_reference(&self, buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
         let mut depth = 1usize;
         let mut pos = from;
         while let Some(at) = find_byte(buf, pos, b'<') {
@@ -373,14 +380,33 @@ impl RecordSplitter {
     }
 }
 
+/// The end of the element whose start tag ends just before `from`.
+fn find_element_end(buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
+    match crate::structural::find_element_end(buf, from) {
+        ElementEnd::Found { end, .. } => Ok(Some(end)),
+        ElementEnd::Truncated => Ok(None),
+        ElementEnd::Markup(at) => Err(XmlError::new(at, "unexpected markup inside an element")),
+    }
+}
+
 /// The end of the element whose start tag begins at `start`, or `None` when `buf` ends first.
 pub fn element_end(buf: &[u8], start: usize) -> XmlResult<Option<usize>> {
     let Some(tag_end) = find_tag_end(buf, start + 1) else { return Ok(None) };
     if buf[tag_end - 1] == b'/' {
         return Ok(Some(tag_end + 1));
     }
+    find_element_end(buf, tag_end + 1)
+}
+
+/// [`element_end`] one byte at a time, to check the block-wise scan against.
+#[doc(hidden)]
+pub fn element_end_reference(buf: &[u8], start: usize) -> XmlResult<Option<usize>> {
+    let Some(tag_end) = find_tag_end(buf, start + 1) else { return Ok(None) };
+    if buf[tag_end - 1] == b'/' {
+        return Ok(Some(tag_end + 1));
+    }
     let splitter = RecordSplitter::new(RecordSelector::root_children(), false);
-    splitter.find_record_end(buf, tag_end + 1)
+    splitter.find_record_end_reference(buf, tag_end + 1)
 }
 
 /// The first position at or after `from` where a start tag named `tag` begins, judged by the bytes alone.

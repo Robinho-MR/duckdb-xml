@@ -6,6 +6,7 @@ pub mod error;
 pub mod escape;
 pub mod infer;
 pub mod records;
+pub mod structural;
 pub mod tokenizer;
 pub mod validate;
 pub mod values;

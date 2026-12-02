@@ -28,6 +28,17 @@ fn main() {
             }
         }
         let tokenize = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        for &(start, end) in &ranges {
+            assert_eq!(xml_format::records::element_end(&data, start).unwrap(), Some(end));
+        }
+        let ends = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        for &(start, end) in &ranges {
+            assert_eq!(xml_format::records::element_end_reference(&data, start).unwrap(), Some(end));
+        }
+        let reference = started.elapsed().as_secs_f64();
+        println!("element ends: {ends:.3}s ({:.0} MB/s), byte by byte {reference:.3}s", mb / ends);
         println!(
             "{records} records: split {split:.3}s ({:.0} MB/s), tokenize {tokenize:.3}s ({:.0} MB/s, {tokens} tokens)",
             mb / split,

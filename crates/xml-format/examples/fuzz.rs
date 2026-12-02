@@ -181,6 +181,12 @@ fn exercise(doc: &[u8], rng: &mut Rng) {
             "tag end at {at} of {:?}",
             String::from_utf8_lossy(doc)
         );
+        assert_eq!(
+            format!("{:?}", xml_format::records::element_end(doc, at)),
+            format!("{:?}", xml_format::records::element_end_reference(doc, at)),
+            "element end at {at} of {:?}",
+            String::from_utf8_lossy(doc)
+        );
     }
     for tag in [None, Some("row"), Some("t")] {
         let _ = xsd::schema_columns(doc, tag, &MappingOptions::default()).map(|c| xsd::SchemaType::Struct(c).to_sql());

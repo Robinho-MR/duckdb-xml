@@ -403,50 +403,18 @@ impl<'a> Tokenizer<'a> {
     /// Skips the content of the element whose start tag was just read, up to and including its end tag. Returns the
     /// range of the content within the input.
     pub fn skip_element(&mut self) -> XmlResult<(usize, usize)> {
-        // Counts the depth from the bytes alone, which is much cheaper than tokenizing what is skipped
+        // Counts the depth from the tags alone, which is much cheaper than tokenizing what is skipped
         let start = self.pos;
-        let input = self.input;
-        let mut depth = 1usize;
-        let mut pos = start;
-        let truncated = |this: &Self| this.error(start, "unexpected end of input inside an element");
-        while let Some(at) = find_byte(input, pos, b'<') {
-            match input.get(at + 1) {
-                None => break,
-                Some(b'/') => {
-                    let Some(end) = find_byte(input, at, b'>') else { break };
-                    depth -= 1;
-                    if depth == 0 {
-                        self.pos = end + 1;
-                        return Ok((start, at));
-                    }
-                    pos = end + 1;
-                }
-                Some(b'!') => {
-                    let rest = &input[at..];
-                    let end = if rest.starts_with(b"<!--") {
-                        memmem::find(&rest[4..], b"-->").map(|n| 4 + n + 3)
-                    } else if rest.starts_with(b"<![CDATA[") {
-                        memmem::find(&rest[9..], b"]]>").map(|n| 9 + n + 3)
-                    } else {
-                        return Err(self.error(at, "unexpected markup inside an element"));
-                    };
-                    let Some(end) = end else { break };
-                    pos = at + end;
-                }
-                Some(b'?') => {
-                    let Some(end) = memmem::find(&input[at + 2..], b"?>") else { break };
-                    pos = at + 2 + end + 2;
-                }
-                Some(_) => {
-                    let Some(end) = find_tag_end(input, at + 1) else { break };
-                    if input[end - 1] != b'/' {
-                        depth += 1;
-                    }
-                    pos = end + 1;
-                }
+        match crate::structural::find_element_end(self.input, start) {
+            crate::structural::ElementEnd::Found { close, end } => {
+                self.pos = end;
+                Ok((start, close))
             }
+            crate::structural::ElementEnd::Truncated => {
+                Err(self.error(start, "unexpected end of input inside an element"))
+            }
+            crate::structural::ElementEnd::Markup(at) => Err(self.error(at, "unexpected markup inside an element")),
         }
-        Err(truncated(self))
     }
 }
 

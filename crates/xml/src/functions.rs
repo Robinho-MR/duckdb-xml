@@ -7,6 +7,7 @@
 //! * `xml_valid(xml)`: whether text is a well-formed document; `xml_valid(xml, xsd)` whether it is valid against an
 //!   XML Schema, and `xml_validate(xml, xsd)` why it is not (NULL when it is);
 //! * `from_xml(xml, schema)`: parses a document into a STRUCT of the given type, as `read_xml` reads a record;
+//! * `xmltable(xml, row_path, columns)`: SQL/XML's XMLTABLE, see [`crate::xmltable`];
 //! * `schema_of_xml(xml)`: the type `read_xml` would infer for a document;
 //! * `xml_to_json(xml)`: a document as JSON;
 //! * `to_xml(value [, row_tag])`: a value as XML;
@@ -945,6 +946,14 @@ pub fn register(ext: &Extension, factory: Factory) -> Result<()> {
         .param(FunctionParameter::with_type("schema", varchar()?))
         .return_type(factory.any()?);
     ScalarFunctionBuilder::new("from_xml", signature, FromXml).with_return_type().register(ext)?;
+    for name in ["xmltable", "xml_table"] {
+        let signature = SignatureBuilder::new()
+            .param(FunctionParameter::with_type("xml", varchar()?))
+            .param(FunctionParameter::with_type("row_path", varchar()?))
+            .param(FunctionParameter::with_type("columns", varchar()?))
+            .return_type(factory.any()?);
+        ScalarFunctionBuilder::new(name, signature, crate::xmltable::XmlTable).with_return_type().register(ext)?;
+    }
     for with_tag in [false, true] {
         let mut signature = SignatureBuilder::new().param(FunctionParameter::with_type("value", factory.any()?));
         if with_tag {

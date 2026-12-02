@@ -9,6 +9,7 @@ pub mod scan;
 pub mod schema;
 pub mod source;
 pub mod variant;
+pub mod xmltable;
 
 duckdb_ext::entrypoint!(xml, |ext, ctx| {
     let factory = ctx.try_factory()?;

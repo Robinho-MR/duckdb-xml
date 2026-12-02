@@ -126,6 +126,24 @@ impl<'a> RecordParser<'a> {
         }
     }
 
+    /// Reads the element at the start of `xml` as one value of `spec`, appended to `builder`. On error the builder
+    /// may hold part of the value: truncate it back to its length from before.
+    pub fn parse_value(&mut self, xml: &[u8], name: &str, spec: &Spec, builder: &mut Builder) -> ParseResult<()> {
+        let mut tokenizer = Tokenizer::new(xml);
+        self.text.clear();
+        self.wildcard.clear();
+        loop {
+            match tokenizer.next_token()? {
+                Some(Token::StartTag { name: tag, attributes, self_closing }) => {
+                    return self.element(&mut tokenizer, name, tag, attributes, self_closing, spec, builder, 0);
+                }
+                Some(Token::Text(text)) if is_all_whitespace(text) => {}
+                Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                Some(_) | None => return Err(XmlError::new(0, "a value must be an element").into()),
+            }
+        }
+    }
+
     fn error_at(&self, tokenizer: &Tokenizer<'_>, position: usize, message: impl Into<String>) -> RecordError {
         RecordError::Malformed(XmlError::new(tokenizer.base_offset() + position, message))
     }

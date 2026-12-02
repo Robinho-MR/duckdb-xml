@@ -99,6 +99,13 @@ them.
 | `xml_to_json(xml)` | A document as JSON (`@` attributes, `#text`) |
 | `xml_escape(text)`, `xml_unescape(text)` | |
 
+Documents stored in a column become rows with `from_xml` and `unnest`:
+
+```sql
+SELECT order_id, unnest(from_xml(doc, 'item STRUCT(_sku VARCHAR, qty INT)[]').item, recursive := true)
+FROM orders;
+```
+
 XPath supports all axes but `namespace`, predicates, the operators and the XPath 1.0 function library except `id()`.
 
 ## Writing

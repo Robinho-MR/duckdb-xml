@@ -1,0 +1,484 @@
+//! Parsing a record into column builders, guided by the spec of the scan.
+//!
+//! The parser walks the tokens of the record once. Elements and attributes the spec has no field for (including
+//! the columns a query does not read) are skipped without being converted, and text is only unescaped and converted
+//! for the fields that want it.
+use std::borrow::Cow;
+
+use xml_format::escape::{unescape_attribute, unescape_into, EntityMap};
+use xml_format::infer::{MappingOptions, MAX_DEPTH};
+use xml_format::tokenizer::{is_all_whitespace, trim_whitespace, Attributes, Token, Tokenizer};
+use xml_format::XmlError;
+
+use crate::builder::{append_text, Builder, ConvertContext, StructBuilder};
+use crate::schema::{Kind, Spec, StructSpec};
+
+/// Why a record could not be read.
+#[derive(Debug)]
+pub enum RecordError {
+    /// The record is not well-formed.
+    Malformed(XmlError),
+    /// A value does not convert to the type of its field.
+    Convert { field: String, value: String, type_name: String, message: Option<String> },
+}
+
+impl From<XmlError> for RecordError {
+    fn from(error: XmlError) -> Self {
+        RecordError::Malformed(error)
+    }
+}
+
+type ParseResult<T> = Result<T, RecordError>;
+
+/// Parses records into builders; one per scanning thread.
+pub struct RecordParser<'a> {
+    pub options: &'a MappingOptions,
+    pub entities: &'a EntityMap,
+    pub convert: ConvertContext<'a>,
+    /// Text being gathered, shared by the nested elements (each uses the part past where it started).
+    text: Vec<u8>,
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+impl<'a> RecordParser<'a> {
+    pub fn new(options: &'a MappingOptions, entities: &'a EntityMap, convert: ConvertContext<'a>) -> Self {
+        RecordParser { options, entities, convert, text: Vec::new() }
+    }
+
+    /// Parses the record in `record` as one row of `builder`. On error the builder may hold part of the row: truncate
+    /// it back to its length from before the call.
+    pub fn parse_record(
+        &mut self,
+        record: &[u8],
+        base_offset: usize,
+        spec: &StructSpec,
+        builder: &mut StructBuilder,
+    ) -> ParseResult<()> {
+        let mut tokenizer = Tokenizer::with_offset(record, base_offset);
+        self.text.clear();
+        loop {
+            match tokenizer.next_token()? {
+                Some(Token::StartTag { name, attributes, self_closing }) => {
+                    self.struct_element(&mut tokenizer, name, attributes, self_closing, spec, builder, 0)?;
+                    break;
+                }
+                Some(Token::Text(text)) if is_all_whitespace(text) => {}
+                Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                Some(_) | None => return Err(XmlError::new(base_offset, "a record must be an element").into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn error_at(&self, tokenizer: &Tokenizer<'_>, position: usize, message: impl Into<String>) -> RecordError {
+        RecordError::Malformed(XmlError::new(tokenizer.base_offset() + position, message))
+    }
+
+    /// Converts the text of an attribute or element into a field.
+    fn convert_text(&mut self, field_name: &str, spec: &Spec, builder: &mut Builder, text: &[u8]) -> ParseResult<()> {
+        let options = self.options;
+        let text = if options.trim_whitespace { trim_whitespace(text) } else { text };
+        match &spec.kind {
+            Kind::List(child) => {
+                let Builder::List(list) = builder else { unreachable!() };
+                if options.is_null(text) {
+                    return Ok(());
+                }
+                list.open();
+                self.convert_text(field_name, child, &mut list.child, text)
+            }
+            Kind::Struct(fields) => {
+                // Text for a STRUCT goes to its value field
+                let Builder::Struct(b) = builder else { unreachable!() };
+                if options.is_null(text) {
+                    b.push_null();
+                    return Ok(());
+                }
+                for (i, field) in fields.fields.iter().enumerate() {
+                    if Some(i) == fields.value_field {
+                        self.convert_text(&field.name, &field.spec, &mut b.fields[i], text)?;
+                    } else {
+                        b.fields[i].push_null();
+                    }
+                }
+                b.len += 1;
+                Ok(())
+            }
+            kind => {
+                if options.is_null(text) {
+                    builder.push_null();
+                    return Ok(());
+                }
+                append_text(kind, builder, text, &self.convert).map_err(|e| RecordError::Convert {
+                    field: field_name.to_string(),
+                    value: lossy(text),
+                    type_name: spec.logical_type.to_text(),
+                    message: e.message,
+                })
+            }
+        }
+    }
+
+    /// Reads an element into a value of `spec`.
+    #[allow(clippy::too_many_arguments)]
+    fn element(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        field_name: &str,
+        name: &[u8],
+        attributes: Attributes<'_>,
+        self_closing: bool,
+        spec: &Spec,
+        builder: &mut Builder,
+        depth: usize,
+    ) -> ParseResult<()> {
+        match &spec.kind {
+            Kind::Struct(fields) => {
+                let Builder::Struct(b) = builder else { unreachable!() };
+                self.struct_element(tokenizer, name, attributes, self_closing, fields, b, depth)
+            }
+            Kind::List(child) => {
+                // An element whose type is a list itself: its child elements are the items
+                let Builder::List(list) = builder else { unreachable!() };
+                list.open();
+                self.items(tokenizer, field_name, name, self_closing, child, &mut list.child, depth, true)?;
+                list.close();
+                Ok(())
+            }
+            _ => self.primitive_element(tokenizer, field_name, name, self_closing, spec, builder, depth),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn struct_element(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        name: &[u8],
+        attributes: Attributes<'_>,
+        self_closing: bool,
+        spec: &StructSpec,
+        builder: &mut StructBuilder,
+        depth: usize,
+    ) -> ParseResult<()> {
+        if depth > MAX_DEPTH {
+            return Err(self.error_at(tokenizer, tokenizer.position(), "elements are nested too deeply"));
+        }
+        let options = self.options;
+        builder.filled.iter_mut().for_each(|f| *f = false);
+        if spec.has_attributes() && !options.exclude_attributes && !attributes.is_empty() {
+            for attribute in attributes.iter() {
+                let attribute = attribute?;
+                if options.is_dropped_attribute(attribute.name) {
+                    continue;
+                }
+                let Some(index) = spec.attribute(options.element_name(attribute.name)) else { continue };
+                if builder.filled[index] {
+                    continue;
+                }
+                let value = unescape_attribute(attribute.value, Some(self.entities))?;
+                let field = &spec.fields[index];
+                self.convert_text(&field.name, &field.spec, &mut builder.fields[index], &value)?;
+                builder.filled[index] = true;
+            }
+        }
+        let text_start = self.text.len();
+        if !self_closing {
+            let mut hint = usize::MAX;
+            loop {
+                let position = tokenizer.position();
+                match tokenizer.next_token()? {
+                    Some(Token::StartTag { name: child, attributes, self_closing }) => {
+                        let Some(index) = spec.element(options.element_name(child), hint) else {
+                            if !self_closing {
+                                tokenizer.skip_element()?;
+                            }
+                            continue;
+                        };
+                        hint = spec.element_hint(index);
+                        let field = &spec.fields[index];
+                        match &field.spec.kind {
+                            Kind::List(item) => {
+                                let Builder::List(list) = &mut builder.fields[index] else { unreachable!() };
+                                list.open();
+                                if matches!(item.kind, Kind::Struct(_) | Kind::List(_)) {
+                                    self.element(
+                                        tokenizer,
+                                        &field.name,
+                                        child,
+                                        attributes,
+                                        self_closing,
+                                        item,
+                                        &mut list.child,
+                                        depth + 1,
+                                    )?;
+                                } else {
+                                    self.items(tokenizer, &field.name, child, self_closing, item, &mut list.child, depth + 1, false)?;
+                                }
+                                builder.filled[index] = true;
+                            }
+                            _ if builder.filled[index] => {
+                                // A repeated element of a field that is not a list: the first occurrence wins
+                                if !self_closing {
+                                    tokenizer.skip_element()?;
+                                }
+                            }
+                            _ => {
+                                self.element(
+                                    tokenizer,
+                                    &field.name,
+                                    child,
+                                    attributes,
+                                    self_closing,
+                                    &field.spec,
+                                    &mut builder.fields[index],
+                                    depth + 1,
+                                )?;
+                                builder.filled[index] = true;
+                            }
+                        }
+                    }
+                    Some(Token::EndTag { name: end }) => {
+                        if end != name {
+                            return Err(self.error_at(
+                                tokenizer,
+                                position,
+                                format!("end tag </{}> does not match <{}>", lossy(end), lossy(name)),
+                            ));
+                        }
+                        break;
+                    }
+                    Some(Token::Text(text)) => {
+                        if spec.value_field.is_some() {
+                            unescape_into(text, Some(self.entities), &mut self.text).map_err(|e| {
+                                self.error_at(tokenizer, position + e.offset, e.message)
+                            })?;
+                        }
+                    }
+                    Some(Token::CData(text)) => {
+                        if spec.value_field.is_some() {
+                            self.text.extend_from_slice(text);
+                        }
+                    }
+                    Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                    Some(Token::Doctype(_)) => return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element")),
+                    None => {
+                        return Err(self.error_at(
+                            tokenizer,
+                            position,
+                            format!("unexpected end of input inside <{}>", lossy(name)),
+                        ))
+                    }
+                }
+            }
+        }
+        if let Some(value_index) = spec.value_field {
+            if !builder.filled[value_index] && self.text.len() > text_start && !is_all_whitespace(&self.text[text_start..]) {
+                let text = std::mem::take(&mut self.text);
+                let field = &spec.fields[value_index];
+                let result =
+                    self.convert_text(&field.name, &field.spec, &mut builder.fields[value_index], &text[text_start..]);
+                self.text = text;
+                result?;
+                builder.filled[value_index] = true;
+            }
+        }
+        self.text.truncate(text_start);
+        for (index, field) in builder.fields.iter_mut().enumerate() {
+            match field {
+                Builder::List(list) => list.close(),
+                _ if builder.filled[index] => {}
+                _ => field.push_null(),
+            }
+        }
+        builder.len += 1;
+        Ok(())
+    }
+
+    /// Reads the items of a list of primitives from an element. Each occurrence of a list field's element is one item
+    /// -- unless its content is child elements only, in which case the element wraps the items
+    /// (`<tags><tag>a</tag><tag>b</tag></tags>` read as `tags VARCHAR[]` is `['a', 'b']`). With `wrapper` set the
+    /// child elements are always the items.
+    #[allow(clippy::too_many_arguments)]
+    fn items(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        field_name: &str,
+        name: &[u8],
+        self_closing: bool,
+        item: &Spec,
+        builder: &mut Builder,
+        depth: usize,
+        wrapper: bool,
+    ) -> ParseResult<()> {
+        if self_closing {
+            if !wrapper {
+                builder.push_null();
+            }
+            return Ok(());
+        }
+        let content_start = tokenizer.position();
+        let text_start = self.text.len();
+        let mut items = 0usize;
+        loop {
+            let position = tokenizer.position();
+            match tokenizer.next_token()? {
+                Some(Token::StartTag { name: child, attributes, self_closing: child_closing }) => {
+                    if !wrapper && items == 0 && !is_all_whitespace(&self.text[text_start..]) {
+                        // Mixed content: read the element as one value after all
+                        tokenizer.set_position(content_start);
+                        self.text.truncate(text_start);
+                        return self.primitive_element(tokenizer, field_name, name, false, item, builder, depth);
+                    }
+                    self.text.truncate(text_start);
+                    self.element(tokenizer, field_name, child, attributes, child_closing, item, builder, depth + 1)?;
+                    items += 1;
+                }
+                Some(Token::EndTag { name: end }) => {
+                    if end != name {
+                        return Err(self.error_at(
+                            tokenizer,
+                            position,
+                            format!("end tag </{}> does not match <{}>", lossy(end), lossy(name)),
+                        ));
+                    }
+                    break;
+                }
+                Some(Token::Text(text)) => {
+                    if items == 0 && !wrapper {
+                        unescape_into(text, Some(self.entities), &mut self.text)
+                            .map_err(|e| self.error_at(tokenizer, position + e.offset, e.message))?;
+                    }
+                }
+                Some(Token::CData(text)) => {
+                    if items == 0 && !wrapper {
+                        self.text.extend_from_slice(text);
+                    }
+                }
+                Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                Some(Token::Doctype(_)) => return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element")),
+                None => {
+                    return Err(self.error_at(
+                        tokenizer,
+                        position,
+                        format!("unexpected end of input inside <{}>", lossy(name)),
+                    ))
+                }
+            }
+        }
+        if items == 0 && !wrapper {
+            // A single item: the element's own text
+            let text = std::mem::take(&mut self.text);
+            let result = self.convert_text_or_null(field_name, item, builder, &text[text_start..]);
+            self.text = text;
+            self.text.truncate(text_start);
+            return result;
+        }
+        self.text.truncate(text_start);
+        Ok(())
+    }
+
+    fn convert_text_or_null(&mut self, field_name: &str, spec: &Spec, builder: &mut Builder, text: &[u8]) -> ParseResult<()> {
+        let trimmed = if self.options.trim_whitespace { trim_whitespace(text) } else { text };
+        if self.options.is_null(trimmed) && !matches!(spec.kind, Kind::List(_)) {
+            builder.push_null();
+            return Ok(());
+        }
+        self.convert_text(field_name, spec, builder, text)
+    }
+
+    /// Reads an element into a primitive: its text, or for VARCHAR an element with child elements as its inner XML.
+    #[allow(clippy::too_many_arguments)]
+    fn primitive_element(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        field_name: &str,
+        name: &[u8],
+        self_closing: bool,
+        spec: &Spec,
+        builder: &mut Builder,
+        depth: usize,
+    ) -> ParseResult<()> {
+        if self_closing {
+            builder.push_null();
+            return Ok(());
+        }
+        let content_start = tokenizer.position();
+        let input = tokenizer.input();
+        // The common case: text, then the end tag
+        if let Some(lt) = memchr::memchr(b'<', &input[content_start..]) {
+            let text_end = content_start + lt;
+            if input.get(text_end + 1) == Some(&b'/') {
+                let mut probe = tokenizer.clone();
+                probe.set_position(text_end);
+                if let Ok(Some(Token::EndTag { name: end })) = probe.next_token() {
+                    if end == name {
+                        let raw = &input[content_start..text_end];
+                        let text: Cow<'_, [u8]> = xml_format::escape::unescape(raw, Some(self.entities))
+                            .map_err(|e| self.error_at(tokenizer, content_start + e.offset, e.message))?;
+                        *tokenizer = probe;
+                        return self.convert_text_or_null(field_name, spec, builder, &text);
+                    }
+                }
+            }
+        }
+        let text_start = self.text.len();
+        let mut nested = 0usize;
+        let mut has_children = false;
+        loop {
+            let position = tokenizer.position();
+            match tokenizer.next_token()? {
+                Some(Token::StartTag { self_closing, .. }) => {
+                    has_children = true;
+                    if depth + nested > MAX_DEPTH {
+                        return Err(self.error_at(tokenizer, position, "elements are nested too deeply"));
+                    }
+                    if !self_closing {
+                        nested += 1;
+                    }
+                }
+                Some(Token::EndTag { name: end }) => {
+                    if nested == 0 {
+                        if end != name {
+                            return Err(self.error_at(
+                                tokenizer,
+                                position,
+                                format!("end tag </{}> does not match <{}>", lossy(end), lossy(name)),
+                            ));
+                        }
+                        if has_children && matches!(spec.kind, Kind::Varchar) {
+                            // The markup of the content, as written
+                            let raw = &input[content_start..position];
+                            self.text.truncate(text_start);
+                            let raw = if self.options.trim_whitespace { trim_whitespace(raw) } else { raw };
+                            return self.convert_text_or_null(field_name, spec, builder, raw);
+                        }
+                        break;
+                    }
+                    nested -= 1;
+                }
+                Some(Token::Text(text)) => {
+                    unescape_into(text, Some(self.entities), &mut self.text)
+                        .map_err(|e| self.error_at(tokenizer, position + e.offset, e.message))?;
+                }
+                Some(Token::CData(text)) => self.text.extend_from_slice(text),
+                Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                Some(Token::Doctype(_)) => return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element")),
+                None => {
+                    return Err(self.error_at(
+                        tokenizer,
+                        position,
+                        format!("unexpected end of input inside <{}>", lossy(name)),
+                    ))
+                }
+            }
+        }
+        let text = std::mem::take(&mut self.text);
+        let result = self.convert_text_or_null(field_name, spec, builder, &text[text_start..]);
+        self.text = text;
+        self.text.truncate(text_start);
+        result
+    }
+}

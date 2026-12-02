@@ -1,0 +1,12 @@
+[package]
+name = "duckdb-capi-sys"
+version = "0.1.0"
+edition = "2021"
+description = "Raw bindings to DuckDB's unstable C extension API (v2), called through the extension function table"
+
+[build-dependencies]
+bindgen = "0.71"
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+prettyplease = "0.2"

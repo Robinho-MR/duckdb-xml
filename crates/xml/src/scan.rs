@@ -1,0 +1,450 @@
+//! The XML table functions.
+//!
+//! `read_xml` reads one file, a glob or a list of them into typed columns; `read_xml_objects` returns each record as
+//! XML text. Both are multi-file functions wrapped around a table function that reads a single file, which gives
+//! them globbing, `union_by_name`, hive partitioning and the `filename` column, as `read_parquet` has.
+//!
+//! Within a file, one thread at a time reads the next buffer and cuts it into whole records (see
+//! [`crate::source`]); the parsing and conversion of the records, which is most of the work, runs on all of them.
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use duckdb_ext::bind_arguments::BindArgument;
+use duckdb_ext::chunk::DataChunk;
+use duckdb_ext::context::{Context, Factory};
+use duckdb_ext::extension::Extension;
+use duckdb_ext::file_system::{file_path, File, FileFlag};
+use duckdb_ext::logical_type::LogicalType;
+use duckdb_ext::multi_file::MultiFileFunctionBuilder;
+use duckdb_ext::replacement_scan::ReplacementScan;
+use duckdb_ext::signature::{FunctionParameter, SignatureBuilder};
+use duckdb_ext::table_function::{
+    BindFunctionHandle, ExecColumnInfo, InitColumnData, ScanColumn, TableClaimBatchCallbacks, TableFunctionBuilder,
+    TableFunctionCallbacks, VirtualColumn,
+};
+use duckdb_ext::value::Value;
+use duckdb_ext::{Error, Result};
+use xml_format::infer::{record_columns, Inferrer};
+
+use crate::builder::{Builder, ConvertContext, StructBuilder};
+use crate::options::{parameters, ReadOptions};
+use crate::parser::{RecordError, RecordParser};
+use crate::schema::{logical_type_for, record_spec, StructSpec};
+use crate::source::{open_stream, Batch, FileReader, RecordSource, SourceError};
+
+/// The table function that reads one file into columns.
+const SINGLE_FILE_FUNCTION: &str = "read_xml_file";
+/// ... and the one that reads one file into XML text.
+const SINGLE_FILE_OBJECTS_FUNCTION: &str = "read_xml_objects_file";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the bind of a single file knows.
+pub struct BindData {
+    path: String,
+    file: Arc<File>,
+    size: u64,
+    options: Arc<ReadOptions>,
+    /// The declared columns.
+    columns: Vec<(String, LogicalType)>,
+    /// Whether this reads records as XML text.
+    objects: bool,
+}
+
+fn open_file(context: &Context, file: &Value) -> Result<(String, Arc<File>, u64)> {
+    let path = file_path(file)?;
+    let fs = context.file_system()?;
+    let mut options = fs.open_options()?;
+    options.set_flag(FileFlag::Read)?.set_flag(FileFlag::ParallelAccess)?.set_values(file)?;
+    let file = fs.open(&path, &options)?;
+    let size = file.size()?;
+    Ok((path, Arc::new(file), size))
+}
+
+fn source_error(path: &str, error: SourceError) -> Error {
+    match error {
+        SourceError::Io(message) => Error::invalid_input(format!("XML: reading \"{path}\" failed: {message}")),
+        SourceError::Malformed { offset, message } => {
+            Error::invalid_input(format!("XML: \"{path}\" is not well-formed: {message} (at byte {offset})"))
+        }
+    }
+}
+
+fn open_source(bind_data: &BindData, consumed: Arc<AtomicU64>) -> Result<RecordSource> {
+    let options = &bind_data.options;
+    let reader = FileReader::new(bind_data.file.clone(), bind_data.size, consumed);
+    let stream = open_stream(reader, &bind_data.path, options.compression, options.encoding.as_deref())?;
+    Ok(RecordSource::new(
+        stream,
+        options.selector.clone(),
+        options.mapping.ignore_namespaces,
+        options.buffer_size,
+        options.max_record_size,
+    ))
+}
+
+/// Infers the columns of a file from a sample of its records.
+fn infer_columns(context: &Context, bind_data: &BindData) -> Result<Vec<(String, LogicalType)>> {
+    let options = &bind_data.options;
+    let mut source = open_source(bind_data, Arc::new(AtomicU64::new(0)))?;
+    let mut inferrer = Inferrer::new(options.mapping.clone());
+    let limit = options.sample_size.unwrap_or(usize::MAX);
+    'sample: while inferrer.records < limit {
+        let batch = match source.next_batch(limit - inferrer.records) {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            // A sample that stops at a malformed spot is still a sample, when errors are ignored
+            Err(_) if options.ignore_errors && inferrer.records > 0 => break,
+            Err(e) => return Err(source_error(&bind_data.path, e)),
+        };
+        for &(start, end) in &batch.records {
+            let record = &batch.data[start as usize..end as usize];
+            if let Err(e) = inferrer.add_record(record, &batch.entities, (batch.base_offset + start as u64) as usize) {
+                if options.ignore_errors {
+                    continue;
+                }
+                return Err(Error::invalid_input(format!(
+                    "XML: \"{}\" is not well-formed: {e}",
+                    bind_data.path
+                )));
+            }
+            if inferrer.records >= limit {
+                break 'sample;
+            }
+        }
+    }
+    let factory = context.factory();
+    let mut columns = Vec::new();
+    for (name, ty) in record_columns(inferrer.record_type, &options.mapping) {
+        let logical_type = match options.column_types.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            Some((_, ty)) => ty.try_clone()?,
+            None => logical_type_for(factory, &ty)?,
+        };
+        columns.push((name, logical_type));
+    }
+    for (name, _) in &options.column_types {
+        if !columns.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Err(Error::invalid_input(format!(
+                "XML: column_types names \"{name}\", which \"{}\" does not have",
+                bind_data.path
+            )));
+        }
+    }
+    Ok(columns)
+}
+
+//===--------------------------------------------------------------------===//
+// Scan
+//===--------------------------------------------------------------------===//
+
+/// What an output column is filled with.
+#[derive(Clone, Copy)]
+enum Output {
+    /// The field of the record builder with this index.
+    Field(usize),
+    FileRowNumber,
+}
+
+pub struct GlobalState {
+    source: Mutex<RecordSource>,
+    spec: StructSpec,
+    outputs: Vec<Output>,
+    /// Bytes of the file read so far, for progress.
+    consumed: Arc<AtomicU64>,
+    /// The first error a thread ran into, reported by all of them.
+    failed: Mutex<Option<String>>,
+}
+
+pub struct LocalState {
+    batch: Option<Batch>,
+    next_record: usize,
+    builder: StructBuilder,
+    /// The file row number of each output row.
+    row_numbers: Vec<i64>,
+}
+
+struct XmlScan {
+    objects: bool,
+}
+
+fn required<T>(state: Option<T>, what: &str) -> Result<T> {
+    state.ok_or_else(|| Error::internal(format!("XML: the scan has no {what}")))
+}
+
+impl TableFunctionCallbacks for XmlScan {
+    type BindData = BindData;
+    type GlobalState = GlobalState;
+    type LocalState = LocalState;
+
+    fn bind(&self, context: &Context, arguments: Vec<BindArgument>, bind_handle: BindFunctionHandle<'_>) -> Result<BindData> {
+        let factory = context.factory();
+        let file = required(arguments.first().and_then(|a| a.value.as_ref()), "constant file argument")?;
+        let options = ReadOptions::from_arguments(factory, &arguments, self.objects)?;
+        let (path, file, size) = open_file(context, file)?;
+        let mut bind_data =
+            BindData { path, file, size, options: Arc::new(options), columns: Vec::new(), objects: self.objects };
+        bind_data.columns = if self.objects {
+            vec![("xml".to_string(), factory.varchar()?)]
+        } else if let Some(columns) = &bind_data.options.columns {
+            columns.iter().map(|(n, t)| Ok((n.clone(), t.try_clone()?))).collect::<Result<_>>()?
+        } else if !bind_data.options.auto_detect {
+            return Err(Error::invalid_input("XML: auto_detect = false needs the columns parameter"));
+        } else {
+            infer_columns(context, &bind_data)?
+        };
+        if bind_data.columns.is_empty() {
+            // No records, or only empty ones: one column for their text
+            bind_data.columns.push((bind_data.options.mapping.value_tag.clone(), factory.varchar()?));
+        }
+        for (name, logical_type) in &bind_data.columns {
+            bind_handle.add_result_column(name, logical_type)?;
+        }
+        Ok(bind_data)
+    }
+
+    fn init_global_state(
+        &self,
+        bind_data: &BindData,
+        _context: &Context,
+        column_data: InitColumnData<'_>,
+    ) -> Result<(Option<GlobalState>, Option<usize>)> {
+        let mut projection = Vec::new();
+        let mut outputs = Vec::new();
+        for index in 0..column_data.count()? {
+            outputs.push(match column_data.scan_column(index)? {
+                ScanColumn::Declared(column) => {
+                    projection.push(column);
+                    Output::Field(projection.len() - 1)
+                }
+                ScanColumn::Virtual(VirtualColumn::FileRowNumber) => Output::FileRowNumber,
+            });
+        }
+        let spec = record_spec(&bind_data.columns, &projection, &bind_data.options.mapping)?;
+        let consumed = Arc::new(AtomicU64::new(0));
+        let source = open_source(bind_data, consumed.clone())?;
+        // A thread per batch of the file, as far as its size tells
+        let batches = (bind_data.size as usize / bind_data.options.buffer_size.max(1)) + 1;
+        let global_state =
+            GlobalState { source: Mutex::new(source), spec, outputs, consumed, failed: Mutex::new(None) };
+        Ok((Some(global_state), Some(batches.min(256))))
+    }
+
+    fn init_local_state(
+        &self,
+        _bind_data: &BindData,
+        global_state: Option<&GlobalState>,
+        _context: &Context,
+        _column_data: InitColumnData<'_>,
+    ) -> Result<Option<LocalState>> {
+        let global_state = required(global_state, "global state")?;
+        Ok(Some(LocalState {
+            batch: None,
+            next_record: 0,
+            builder: StructBuilder::new(&global_state.spec),
+            row_numbers: Vec::new(),
+        }))
+    }
+
+    fn exec(
+        &self,
+        bind_data: &BindData,
+        global_state: Option<&GlobalState>,
+        local_state: Option<&mut LocalState>,
+        context: &Context,
+        output: DataChunk<'_>,
+        _column_info: ExecColumnInfo<'_>,
+    ) -> Result<()> {
+        let global_state = required(global_state, "global state")?;
+        let local = required(local_state, "local state")?;
+        let Some(batch) = local.batch.as_ref() else { return Ok(()) };
+        let capacity = output.capacity()?;
+        let options = &bind_data.options;
+        local.builder.truncate(0);
+        local.row_numbers.clear();
+        let convert = ConvertContext {
+            factory: context.factory(),
+            date_format: options.date_format.as_ref(),
+            timestamp_format: options.timestamp_format.as_ref(),
+        };
+        let mut parser = RecordParser::new(&options.mapping, &batch.entities, convert);
+        while local.next_record < batch.records.len() && local.builder.len < capacity {
+            let index = local.next_record;
+            local.next_record += 1;
+            let (start, end) = batch.records[index];
+            let record = &batch.data[start as usize..end as usize];
+            let offset = batch.base_offset + start as u64;
+            let rows_before = local.builder.len;
+            let result = if !record.is_ascii() && std::str::from_utf8(record).is_err() {
+                Err(RecordError::Malformed(xml_format::XmlError::new(
+                    offset as usize,
+                    "invalid UTF-8 (set the encoding parameter if the file is not UTF-8)",
+                )))
+            } else if self.objects {
+                if let Some(Builder::Str(strings)) = local.builder.fields.first_mut() {
+                    strings.push(record);
+                }
+                local.builder.len += 1;
+                Ok(())
+            } else {
+                parser.parse_record(record, 0, &global_state.spec, &mut local.builder)
+            };
+            match result {
+                Ok(()) => local.row_numbers.push((batch.first_record + index as u64) as i64),
+                Err(error) => {
+                    local.builder.truncate(rows_before);
+                    if options.ignore_errors {
+                        continue;
+                    }
+                    return Err(record_error(&bind_data.path, offset, batch.first_record + index as u64, error));
+                }
+            }
+        }
+        let rows = local.builder.len;
+        for (column, out) in global_state.outputs.iter().enumerate() {
+            let mut vector = output.vector(column)?;
+            match out {
+                Output::Field(field) => local.builder.fields[*field].flush(&mut vector)?,
+                Output::FileRowNumber => {
+                    let mut writer = vector.flat_writer::<i64>(rows)?;
+                    for &number in &local.row_numbers {
+                        writer.write_value(number);
+                    }
+                }
+            }
+        }
+        output.set_size(rows)?;
+        if rows == 0 && local.next_record < batch.records.len() {
+            return Err(Error::internal("XML: no progress in a batch"));
+        }
+        if rows == 0 {
+            // The batch is exhausted (or held only records that were skipped)
+            local.batch = None;
+        }
+        Ok(())
+    }
+
+    fn progress(&self, bind_data: &BindData, global_state: Option<&GlobalState>, _context: &Context) -> Result<Option<f64>> {
+        Ok(global_state.map(|g| {
+            if bind_data.size == 0 {
+                1.0
+            } else {
+                (g.consumed.load(Ordering::Relaxed) as f64 / bind_data.size as f64).min(1.0)
+            }
+        }))
+    }
+}
+
+fn record_error(path: &str, offset: u64, record: u64, error: RecordError) -> Error {
+    match error {
+        RecordError::Malformed(e) => Error::invalid_input(format!(
+            "XML: record {record} of \"{path}\" is not well-formed: {} (at byte {}); ignore_errors = true skips such records",
+            e.message,
+            offset + e.offset as u64
+        )),
+        RecordError::Convert { field, value, type_name, message } => {
+            let mut value = value;
+            if value.len() > 100 {
+                let mut cut = 100;
+                while !value.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                value.truncate(cut);
+                value.push_str("...");
+            }
+            Error::conversion(format!(
+                "XML: record {record} of \"{path}\" (at byte {offset}): could not convert \"{value}\" in field \"{field}\" to {type_name}{}. \
+                 Declare the column with column_types, raise sample_size so inference sees the value, or set ignore_errors = true",
+                message.map(|m| format!(" ({m})")).unwrap_or_default()
+            ))
+        }
+    }
+}
+
+impl TableClaimBatchCallbacks for XmlScan {
+    fn claim_batch(
+        &self,
+        bind_data: &BindData,
+        global_state: Option<&GlobalState>,
+        local_state: Option<&mut LocalState>,
+        _context: &Context,
+    ) -> Result<bool> {
+        let global_state = required(global_state, "global state")?;
+        let local = required(local_state, "local state")?;
+        local.batch = None;
+        if let Some(message) = lock(&global_state.failed).as_ref() {
+            return Err(Error::invalid_input(message.clone()));
+        }
+        let mut source = lock(&global_state.source);
+        match source.next_batch(usize::MAX) {
+            Ok(Some(batch)) => {
+                local.batch = Some(batch);
+                local.next_record = 0;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(error) => {
+                if bind_data.options.ignore_errors {
+                    // The rest of the file cannot be split into records
+                    return Ok(false);
+                }
+                let error = source_error(&bind_data.path, error);
+                *lock(&global_state.failed) = Some(error.raw_message.clone());
+                Err(error)
+            }
+        }
+    }
+}
+
+fn register_single_file_function(ext: &Extension, factory: Factory, name: &str, objects: bool) -> Result<()> {
+    let mut signature = SignatureBuilder::new().param(FunctionParameter::with_type("file", factory.any()?));
+    for parameter in parameters(factory, objects)? {
+        signature = signature.param(parameter);
+    }
+    TableFunctionBuilder::new(name, signature, XmlScan { objects })
+        .with_projection_pushdown(true)
+        .with_virtual_column(VirtualColumn::FileRowNumber)
+        .with_claim_batch()
+        .with_progress()
+        .register(ext)
+}
+
+//===--------------------------------------------------------------------===//
+// Replacement scan
+//===--------------------------------------------------------------------===//
+
+const EXTENSIONS: &[&str] = &[".xml", ".xml.gz", ".xml.zst", ".xml.bz2"];
+
+/// Lets `SELECT * FROM 'file.xml'` resolve to `read_xml`.
+fn replacement_scan(ext: &Extension, factory: Factory) -> Result<()> {
+    let scan = ReplacementScan::new(factory).callback(|input| {
+        let name = input.name()?;
+        if name.part_count()? != 1 {
+            return Ok(());
+        }
+        let path = name.part(0)?;
+        let lower = path.to_lowercase();
+        let Some(extension) = EXTENSIONS.iter().find(|e| lower.ends_with(*e)) else { return Ok(()) };
+        input.set_function_name("read_xml")?;
+        input.add_argument(&Value::varchar(input.context().factory(), &path)?)?;
+        if !path.contains(['*', '?', '[']) {
+            let base = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+            input.set_alias(&base[..base.len() - extension.len()])?;
+        }
+        Ok(())
+    });
+    ext.register_replacement_scan(scan)
+}
+
+/// Registers `read_xml` and `read_xml_objects`, the single-file functions they wrap, and the replacement scan.
+pub fn register(ext: &Extension, factory: Factory) -> Result<()> {
+    register_single_file_function(ext, factory, SINGLE_FILE_FUNCTION, false)?;
+    register_single_file_function(ext, factory, SINGLE_FILE_OBJECTS_FUNCTION, true)?;
+    MultiFileFunctionBuilder::new("read_xml", SINGLE_FILE_FUNCTION).reader_type("XML").file_extension("xml").register(ext)?;
+    MultiFileFunctionBuilder::new("read_xml_objects", SINGLE_FILE_OBJECTS_FUNCTION)
+        .reader_type("XML")
+        .file_extension("xml")
+        .register(ext)?;
+    replacement_scan(ext, factory)
+}

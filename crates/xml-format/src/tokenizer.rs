@@ -1,0 +1,453 @@
+//! A zero-copy pull tokenizer over a complete UTF-8 (or ASCII-compatible) XML buffer.
+//!
+//! The tokenizer recognises markup and hands out borrowed slices: it does not unescape text or attribute values (see
+//! [`crate::escape`]) and does not check that end tags match their start tags (see [`crate::reader`] for a reader that
+//! does). That keeps the hot loop down to a few `memchr` calls per token.
+use memchr::{memchr, memchr3, memmem};
+
+use crate::error::{XmlError, XmlResult};
+
+/// One piece of markup or character data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Token<'a> {
+    /// `<name attr="v">` or `<name/>`.
+    StartTag { name: &'a [u8], attributes: Attributes<'a>, self_closing: bool },
+    /// `</name>`.
+    EndTag { name: &'a [u8] },
+    /// Character data between markup, still escaped.
+    Text(&'a [u8]),
+    /// The content of `<![CDATA[...]]>`, which is not escaped.
+    CData(&'a [u8]),
+    /// The content of `<!--...-->`.
+    Comment(&'a [u8]),
+    /// `<?target content?>`, which includes the XML declaration.
+    ProcessingInstruction { target: &'a [u8], content: &'a [u8] },
+    /// The content of `<!DOCTYPE ...>`, including any internal subset.
+    Doctype(&'a [u8]),
+}
+
+/// The raw attributes of a start tag, parsed lazily.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attributes<'a> {
+    raw: &'a [u8],
+    /// Offset of `raw` in the input, for error positions.
+    offset: usize,
+}
+
+impl<'a> Attributes<'a> {
+    pub fn new(raw: &'a [u8], offset: usize) -> Self {
+        Attributes { raw, offset }
+    }
+
+    /// Whether the tag has no attributes at all.
+    pub fn is_empty(&self) -> bool {
+        self.raw.iter().all(|b| is_whitespace(*b))
+    }
+
+    pub fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    pub fn iter(&self) -> AttributeIter<'a> {
+        AttributeIter { raw: self.raw, pos: 0, offset: self.offset }
+    }
+}
+
+impl<'a> IntoIterator for Attributes<'a> {
+    type Item = XmlResult<Attribute<'a>>;
+    type IntoIter = AttributeIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// One `name="value"` pair. The value is still escaped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attribute<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// Iterates over the attributes of a start tag.
+#[derive(Debug, Clone)]
+pub struct AttributeIter<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    offset: usize,
+}
+
+impl<'a> Iterator for AttributeIter<'a> {
+    type Item = XmlResult<Attribute<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let raw = self.raw;
+        let mut pos = self.pos;
+        while pos < raw.len() && is_whitespace(raw[pos]) {
+            pos += 1;
+        }
+        if pos >= raw.len() {
+            self.pos = pos;
+            return None;
+        }
+        let error = |pos: usize, message: &str| Some(Err(XmlError::new(self.offset + pos, message)));
+        let name_start = pos;
+        while pos < raw.len() && !is_whitespace(raw[pos]) && raw[pos] != b'=' {
+            pos += 1;
+        }
+        let name = &raw[name_start..pos];
+        while pos < raw.len() && is_whitespace(raw[pos]) {
+            pos += 1;
+        }
+        if pos >= raw.len() || raw[pos] != b'=' {
+            self.pos = raw.len();
+            return error(name_start, "attribute without a value");
+        }
+        pos += 1;
+        while pos < raw.len() && is_whitespace(raw[pos]) {
+            pos += 1;
+        }
+        if pos >= raw.len() || (raw[pos] != b'"' && raw[pos] != b'\'') {
+            self.pos = raw.len();
+            return error(pos, "attribute value is not quoted");
+        }
+        let quote = raw[pos];
+        let value_start = pos + 1;
+        let Some(length) = memchr(quote, &raw[value_start..]) else {
+            self.pos = raw.len();
+            return error(pos, "unterminated attribute value");
+        };
+        let value = &raw[value_start..value_start + length];
+        pos = value_start + length + 1;
+        if pos < raw.len() && !is_whitespace(raw[pos]) {
+            self.pos = raw.len();
+            return error(pos, "attributes must be separated by whitespace");
+        }
+        self.pos = pos;
+        Some(Ok(Attribute { name, value }))
+    }
+}
+
+/// XML whitespace: space, tab, carriage return and line feed.
+#[inline]
+pub fn is_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Whether a slice is only whitespace.
+#[inline]
+pub fn is_all_whitespace(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| is_whitespace(*b))
+}
+
+/// Trims XML whitespace on both ends.
+#[inline]
+pub fn trim_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|b| !is_whitespace(*b)).unwrap_or(bytes.len());
+    let end = bytes.iter().rposition(|b| !is_whitespace(*b)).map_or(start, |p| p + 1);
+    &bytes[start..end]
+}
+
+/// Strips a namespace prefix: `ns:name` is `name`.
+#[inline]
+pub fn local_name(name: &[u8]) -> &[u8] {
+    match memchr(b':', name) {
+        Some(colon) => &name[colon + 1..],
+        None => name,
+    }
+}
+
+/// Finds the `>` that ends a tag starting at `from`, skipping quoted attribute values.
+#[inline]
+pub fn find_tag_end(input: &[u8], from: usize) -> Option<usize> {
+    let mut pos = from;
+    loop {
+        let found = memchr3(b'>', b'"', b'\'', &input[pos..])?;
+        let at = pos + found;
+        let byte = input[at];
+        if byte == b'>' {
+            return Some(at);
+        }
+        let close = memchr(byte, &input[at + 1..])?;
+        pos = at + 1 + close + 1;
+    }
+}
+
+/// Finds the end of a `<!DOCTYPE ...>` starting at `from` (just after `<!DOCTYPE`), including an internal subset in
+/// brackets that may itself contain quoted strings, comments and markup declarations. Returns the position of the
+/// final `>`.
+pub fn find_doctype_end(input: &[u8], from: usize) -> Option<usize> {
+    let mut pos = from;
+    let mut in_subset = false;
+    while pos < input.len() {
+        match input[pos] {
+            b'"' | b'\'' => {
+                let quote = input[pos];
+                pos += 1 + memchr(quote, &input[pos + 1..])? + 1;
+                continue;
+            }
+            b'[' if !in_subset => in_subset = true,
+            b']' if in_subset => in_subset = false,
+            b'<' if in_subset && input[pos..].starts_with(b"<!--") => {
+                pos += 4 + memmem::find(&input[pos + 4..], b"-->")? + 3;
+                continue;
+            }
+            b'>' if !in_subset => return Some(pos),
+            _ => {}
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// The tokenizer: call [`Tokenizer::next_token`] until it returns `None`.
+#[derive(Debug, Clone)]
+pub struct Tokenizer<'a> {
+    input: &'a [u8],
+    pos: usize,
+    /// Added to positions in errors, when `input` is a window of a larger document.
+    base_offset: usize,
+}
+
+impl<'a> Tokenizer<'a> {
+    pub fn new(input: &'a [u8]) -> Self {
+        let mut tokenizer = Tokenizer { input, pos: 0, base_offset: 0 };
+        // A UTF-8 byte order mark is not part of the document
+        if input.starts_with(b"\xEF\xBB\xBF") {
+            tokenizer.pos = 3;
+        }
+        tokenizer
+    }
+
+    /// Tokenizes a window of a larger document; error positions are reported relative to the document.
+    pub fn with_offset(input: &'a [u8], base_offset: usize) -> Self {
+        Tokenizer { input, pos: 0, base_offset }
+    }
+
+    pub fn input(&self) -> &'a [u8] {
+        self.input
+    }
+
+    /// Position of the next token within the input.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn set_position(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    pub fn base_offset(&self) -> usize {
+        self.base_offset
+    }
+
+    fn error(&self, pos: usize, message: impl Into<String>) -> XmlError {
+        XmlError::new(self.base_offset + pos, message)
+    }
+
+    /// The next token, or `None` at the end of the input.
+    #[inline]
+    pub fn next_token(&mut self) -> XmlResult<Option<Token<'a>>> {
+        let input = self.input;
+        let pos = self.pos;
+        if pos >= input.len() {
+            return Ok(None);
+        }
+        if input[pos] != b'<' {
+            let end = memchr(b'<', &input[pos..]).map_or(input.len(), |n| pos + n);
+            self.pos = end;
+            return Ok(Some(Token::Text(&input[pos..end])));
+        }
+        let Some(&next) = input.get(pos + 1) else {
+            return Err(self.error(pos, "unexpected end of input after '<'"));
+        };
+        match next {
+            b'/' => {
+                let Some(end) = memchr(b'>', &input[pos + 2..]).map(|n| pos + 2 + n) else {
+                    return Err(self.error(pos, "unterminated end tag"));
+                };
+                let name = trim_whitespace(&input[pos + 2..end]);
+                if name.is_empty() {
+                    return Err(self.error(pos, "end tag without a name"));
+                }
+                self.pos = end + 1;
+                Ok(Some(Token::EndTag { name }))
+            }
+            b'!' => self.markup_declaration(pos),
+            b'?' => {
+                let Some(end) = memmem::find(&input[pos + 2..], b"?>").map(|n| pos + 2 + n) else {
+                    return Err(self.error(pos, "unterminated processing instruction"));
+                };
+                let body = &input[pos + 2..end];
+                let target_end = body.iter().position(|b| is_whitespace(*b)).unwrap_or(body.len());
+                self.pos = end + 2;
+                Ok(Some(Token::ProcessingInstruction {
+                    target: &body[..target_end],
+                    content: trim_whitespace(&body[target_end..]),
+                }))
+            }
+            _ => self.start_tag(pos),
+        }
+    }
+
+    #[inline]
+    fn start_tag(&mut self, pos: usize) -> XmlResult<Option<Token<'a>>> {
+        let input = self.input;
+        let name_start = pos + 1;
+        let mut name_end = name_start;
+        while name_end < input.len() {
+            let byte = input[name_end];
+            if is_whitespace(byte) || byte == b'>' || byte == b'/' {
+                break;
+            }
+            name_end += 1;
+        }
+        if name_end == name_start {
+            return Err(self.error(pos, "'<' not followed by a tag name"));
+        }
+        let first = input[name_start];
+        if first.is_ascii_digit() || first == b'-' || first == b'.' || first == b'<' || first == b'=' {
+            return Err(self.error(pos, "invalid tag name"));
+        }
+        let end = if name_end < input.len() && input[name_end] == b'>' {
+            name_end
+        } else {
+            match find_tag_end(input, name_end) {
+                Some(end) => end,
+                None => return Err(self.error(pos, "unterminated start tag")),
+            }
+        };
+        let self_closing = end > name_start && input[end - 1] == b'/';
+        let attributes_end = if self_closing { end - 1 } else { end };
+        let attributes_start = name_end.min(attributes_end);
+        self.pos = end + 1;
+        Ok(Some(Token::StartTag {
+            name: &input[name_start..name_end],
+            attributes: Attributes::new(&input[attributes_start..attributes_end], self.base_offset + attributes_start),
+            self_closing,
+        }))
+    }
+
+    fn markup_declaration(&mut self, pos: usize) -> XmlResult<Option<Token<'a>>> {
+        let input = self.input;
+        let rest = &input[pos..];
+        if rest.starts_with(b"<!--") {
+            let Some(end) = memmem::find(&input[pos + 4..], b"-->").map(|n| pos + 4 + n) else {
+                return Err(self.error(pos, "unterminated comment"));
+            };
+            self.pos = end + 3;
+            return Ok(Some(Token::Comment(&input[pos + 4..end])));
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            let Some(end) = memmem::find(&input[pos + 9..], b"]]>").map(|n| pos + 9 + n) else {
+                return Err(self.error(pos, "unterminated CDATA section"));
+            };
+            self.pos = end + 3;
+            return Ok(Some(Token::CData(&input[pos + 9..end])));
+        }
+        if rest.len() >= 9 && rest[2..9].eq_ignore_ascii_case(b"DOCTYPE") {
+            let Some(end) = find_doctype_end(input, pos + 9) else {
+                return Err(self.error(pos, "unterminated DOCTYPE"));
+            };
+            self.pos = end + 1;
+            return Ok(Some(Token::Doctype(trim_whitespace(&input[pos + 9..end]))));
+        }
+        Err(self.error(pos, "unrecognised markup after '<!'"))
+    }
+
+    /// Skips the content of the element whose start tag was just read, up to and including its end tag. Returns the
+    /// range of the content within the input.
+    pub fn skip_element(&mut self) -> XmlResult<(usize, usize)> {
+        let start = self.pos;
+        let mut depth = 1usize;
+        loop {
+            let before = self.pos;
+            match self.next_token()? {
+                None => return Err(self.error(start, "unexpected end of input inside an element")),
+                Some(Token::StartTag { self_closing: false, .. }) => depth += 1,
+                Some(Token::EndTag { .. }) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((start, before));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(input: &str) -> Vec<Token<'_>> {
+        let mut tokenizer = Tokenizer::new(input.as_bytes());
+        let mut out = Vec::new();
+        while let Some(token) = tokenizer.next_token().unwrap() {
+            out.push(token);
+        }
+        out
+    }
+
+    #[test]
+    fn basic_document() {
+        let input = r#"<?xml version="1.0"?><!-- c --><a x="1" y='>'><b/>text<![CDATA[<raw>]]></a>"#;
+        let tokens = tokens(input);
+        assert_eq!(tokens.len(), 7);
+        assert!(matches!(tokens[0], Token::ProcessingInstruction { target: b"xml", .. }));
+        assert_eq!(tokens[1], Token::Comment(b" c "));
+        let Token::StartTag { name, attributes, self_closing } = tokens[2] else { panic!() };
+        assert_eq!(name, b"a");
+        assert!(!self_closing);
+        let attrs: Vec<_> = attributes.iter().map(|a| a.unwrap()).collect();
+        assert_eq!(attrs, vec![Attribute { name: b"x", value: b"1" }, Attribute { name: b"y", value: b">" }]);
+        assert!(matches!(tokens[3], Token::StartTag { name: b"b", self_closing: true, .. }));
+        assert_eq!(tokens[4], Token::Text(b"text"));
+        assert_eq!(tokens[5], Token::CData(b"<raw>"));
+        assert_eq!(tokens[6], Token::EndTag { name: b"a" });
+    }
+
+    #[test]
+    fn doctype_with_subset() {
+        let input = r#"<!DOCTYPE r [ <!ENTITY e "]>"> <!-- ] > --> ]><r/>"#;
+        let tokens = tokens(input);
+        assert_eq!(tokens.len(), 2);
+        assert!(matches!(tokens[0], Token::Doctype(_)));
+    }
+
+    #[test]
+    fn errors() {
+        for bad in ["<a", "<a x=1>", "<!-- x", "</>", "< a>", "<a x='1'y='2'>"] {
+            let mut tokenizer = Tokenizer::new(bad.as_bytes());
+            let mut failed = false;
+            loop {
+                match tokenizer.next_token() {
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Token::StartTag { attributes, .. })) => {
+                        if attributes.iter().any(|a| a.is_err()) {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                }
+            }
+            assert!(failed, "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn skip() {
+        let input = b"<a><b><c/></b><b>x</b></a><d/>";
+        let mut tokenizer = Tokenizer::new(input);
+        tokenizer.next_token().unwrap();
+        let (start, end) = tokenizer.skip_element().unwrap();
+        assert_eq!(&input[start..end], b"<b><c/></b><b>x</b>");
+        assert!(matches!(tokenizer.next_token().unwrap(), Some(Token::StartTag { name: b"d", .. })));
+    }
+}

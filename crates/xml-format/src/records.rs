@@ -1,0 +1,402 @@
+//! Splitting a document into records: the elements a scan turns into rows.
+//!
+//! The splitter only recognises markup: it finds the start tag of a record, then counts start and end tags until the
+//! record's element closes, skipping comments, CDATA sections and processing instructions and the quoted attribute
+//! values that may contain `>`. Records are parsed properly (and checked for well-formedness) afterwards, in
+//! parallel, which keeps the sequential part of a scan cheap.
+//!
+//! The splitter is incremental: it works on a buffer that may end in the middle of a record, and reports how much of
+//! the buffer it is done with, so that the caller can read more and continue.
+use memchr::{memchr, memmem};
+
+use crate::error::{XmlError, XmlResult};
+use crate::escape::EntityMap;
+use crate::tokenizer::{find_doctype_end, find_tag_end, is_whitespace, local_name};
+
+/// Which elements are records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordSelector {
+    /// Elements with this name, at any depth (but not within another record). With `ignore_namespaces` the name is
+    /// compared without its prefix.
+    Tag(Vec<u8>),
+    /// Elements whose path from the root matches. Each step is a name or `*`; `descendant` steps (written `//`) may
+    /// skip any number of levels. `/*/*`, the children of the root element, is the default.
+    Path(Vec<PathStep>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStep {
+    /// `None` for `*`.
+    pub name: Option<Vec<u8>>,
+    /// Whether the step was preceded by `//`.
+    pub descendant: bool,
+}
+
+impl RecordSelector {
+    /// The children of the root element.
+    pub fn root_children() -> Self {
+        RecordSelector::Path(vec![
+            PathStep { name: None, descendant: false },
+            PathStep { name: None, descendant: false },
+        ])
+    }
+
+    /// Parses a record selector: a bare name is a tag, anything with a `/` a path (`/catalog/book`, `//book`,
+    /// `/*/item`). A relative path `a/b` is taken as `//a/b`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("the record selector is empty".to_string());
+        }
+        if !text.contains('/') {
+            if text.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '[' | ']' | '@' | '"' | '\'')) {
+                return Err(format!("'{text}' is not an element name"));
+            }
+            return Ok(RecordSelector::Tag(text.as_bytes().to_vec()));
+        }
+        let (mut rest, mut descendant) = if let Some(rest) = text.strip_prefix("//") {
+            (rest, true)
+        } else if let Some(rest) = text.strip_prefix('/') {
+            (rest, false)
+        } else {
+            (text, true)
+        };
+        let mut steps = Vec::new();
+        loop {
+            let (step, next, next_descendant) = match rest.find('/') {
+                Some(i) if rest[i + 1..].starts_with('/') => (&rest[..i], &rest[i + 2..], true),
+                Some(i) => (&rest[..i], &rest[i + 1..], false),
+                None => (rest, "", false),
+            };
+            if step.is_empty() || step.contains(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '@' | '(')) {
+                return Err(format!("'{text}' is not a supported record path: use steps like /a/b, //b or /*/b"));
+            }
+            steps.push(PathStep { name: (step != "*").then(|| step.as_bytes().to_vec()), descendant });
+            if next.is_empty() {
+                if text.ends_with('/') {
+                    return Err(format!("'{text}' ends with a '/'"));
+                }
+                break;
+            }
+            rest = next;
+            descendant = next_descendant;
+        }
+        Ok(RecordSelector::Path(steps))
+    }
+}
+
+fn names_match(pattern: &[u8], name: &[u8], ignore_namespaces: bool) -> bool {
+    if ignore_namespaces {
+        local_name(pattern) == local_name(name)
+    } else {
+        pattern == name
+    }
+}
+
+/// Whether the open elements `stack` (outermost first), plus `name`, match `steps`.
+fn path_matches(steps: &[PathStep], stack: &[Vec<u8>], name: &[u8], ignore_namespaces: bool) -> bool {
+    fn step_matches(step: &PathStep, name: &[u8], ignore_namespaces: bool) -> bool {
+        step.name.as_deref().map_or(true, |pattern| names_match(pattern, name, ignore_namespaces))
+    }
+    // Backtracking match of the steps against the full path, last step against `name`
+    fn matches(steps: &[PathStep], path: &[&[u8]], ignore_namespaces: bool) -> bool {
+        let Some((step, steps_before)) = steps.split_last() else { return path.is_empty() };
+        let Some((last, path_before)) = path.split_last() else { return false };
+        if !step_matches(step, last, ignore_namespaces) {
+            return false;
+        }
+        if step.descendant {
+            // Any number of skipped ancestors
+            (0..=path_before.len()).rev().any(|keep| matches(steps_before, &path_before[..keep], ignore_namespaces))
+        } else {
+            matches(steps_before, path_before, ignore_namespaces)
+        }
+    }
+    let mut path: Vec<&[u8]> = stack.iter().map(Vec::as_slice).collect();
+    path.push(name);
+    matches(steps, &path, ignore_namespaces)
+}
+
+/// What the splitter found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// A record, as the range of the buffer from its `<` to just past its end tag.
+    Record { start: usize, end: usize },
+    /// The buffer ends before the next record does: keep the buffer from the safe position on, read more, and call
+    /// again with the safe position rebased.
+    NeedMore,
+    /// No more records.
+    End,
+}
+
+/// Finds records in a buffer; see the [module documentation](self).
+#[derive(Debug, Clone)]
+pub struct RecordSplitter {
+    selector: RecordSelector,
+    ignore_namespaces: bool,
+    /// Elements open outside records, outermost first (only tracked for path selectors).
+    stack: Vec<Vec<u8>>,
+    /// Depth of open elements outside records, for tag selectors, which do not need their names.
+    depth: usize,
+    /// Whether the root element has been closed: anything after it but comments and PIs is an error.
+    seen_root: bool,
+    entities: EntityMap,
+}
+
+impl RecordSplitter {
+    pub fn new(selector: RecordSelector, ignore_namespaces: bool) -> Self {
+        RecordSplitter { selector, ignore_namespaces, stack: Vec::new(), depth: 0, seen_root: false, entities: EntityMap::default() }
+    }
+
+    /// The entities declared by the DOCTYPE, once the splitter has passed it.
+    pub fn entities(&self) -> &EntityMap {
+        &self.entities
+    }
+
+    /// Finds the next record in `buf`, starting at `*pos`, which must be a safe position: the start of the buffer,
+    /// or a position a previous call left in `*pos`. `eof` says whether `buf` holds the rest of the document.
+    pub fn next_record(&mut self, buf: &[u8], pos: &mut usize, eof: bool) -> XmlResult<Split> {
+        let need_more = |message: &str, at: usize| {
+            if eof {
+                Err(XmlError::new(at, message))
+            } else {
+                Ok(Split::NeedMore)
+            }
+        };
+        loop {
+            let Some(found) = memchr(b'<', &buf[*pos..]) else {
+                // Only text left in this buffer: done with it
+                *pos = buf.len();
+                return if eof { self.finish(buf.len()) } else { Ok(Split::NeedMore) };
+            };
+            let at = *pos + found;
+            let Some(&next) = buf.get(at + 1) else {
+                *pos = at;
+                return need_more("unexpected end of input after '<'", at);
+            };
+            match next {
+                b'/' => {
+                    let Some(end) = memchr(b'>', &buf[at..]).map(|n| at + n) else {
+                        *pos = at;
+                        return need_more("unterminated end tag", at);
+                    };
+                    match &self.selector {
+                        RecordSelector::Tag(_) => self.depth = self.depth.saturating_sub(1),
+                        RecordSelector::Path(_) => {
+                            self.stack.pop();
+                        }
+                    }
+                    if self.depth == 0 && self.stack.is_empty() {
+                        self.seen_root = true;
+                    }
+                    *pos = end + 1;
+                }
+                b'!' | b'?' => match self.skip_markup(buf, at)? {
+                    Some(end) => *pos = end,
+                    None => {
+                        *pos = at;
+                        return need_more("unterminated markup", at);
+                    }
+                },
+                _ => {
+                    let Some(tag_end) = find_tag_end(buf, at + 1) else {
+                        *pos = at;
+                        return need_more("unterminated start tag", at);
+                    };
+                    let name_end = buf[at + 1..tag_end]
+                        .iter()
+                        .position(|b| is_whitespace(*b) || *b == b'/' || *b == b'>')
+                        .map_or(tag_end, |n| at + 1 + n);
+                    let name = &buf[at + 1..name_end];
+                    let self_closing = buf[tag_end - 1] == b'/';
+                    if self.is_record(name) {
+                        if self_closing {
+                            *pos = tag_end + 1;
+                            return Ok(Split::Record { start: at, end: tag_end + 1 });
+                        }
+                        return match self.find_record_end(buf, tag_end + 1)? {
+                            Some(end) => {
+                                *pos = end;
+                                Ok(Split::Record { start: at, end })
+                            }
+                            None => {
+                                *pos = at;
+                                need_more("unexpected end of input inside a record", at)
+                            }
+                        };
+                    }
+                    if !self_closing {
+                        match &self.selector {
+                            RecordSelector::Tag(_) => self.depth += 1,
+                            RecordSelector::Path(_) => self.stack.push(name.to_vec()),
+                        }
+                    }
+                    *pos = tag_end + 1;
+                }
+            }
+        }
+    }
+
+    fn finish(&self, at: usize) -> XmlResult<Split> {
+        if self.depth > 0 || !self.stack.is_empty() {
+            return Err(XmlError::new(at, "unexpected end of input: the document element is not closed"));
+        }
+        Ok(Split::End)
+    }
+
+    fn is_record(&self, name: &[u8]) -> bool {
+        match &self.selector {
+            RecordSelector::Tag(tag) => names_match(tag, name, self.ignore_namespaces),
+            RecordSelector::Path(steps) => path_matches(steps, &self.stack, name, self.ignore_namespaces),
+        }
+    }
+
+    /// Skips `<!...>` or `<?...?>` at `at`; returns the position after it, or `None` when the buffer ends first.
+    fn skip_markup(&mut self, buf: &[u8], at: usize) -> XmlResult<Option<usize>> {
+        let rest = &buf[at..];
+        if rest[1] == b'?' {
+            return Ok(memmem::find(&rest[2..], b"?>").map(|n| at + 2 + n + 2));
+        }
+        if rest.starts_with(b"<!--") {
+            return Ok(memmem::find(&rest[4..], b"-->").map(|n| at + 4 + n + 3));
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            return Ok(memmem::find(&rest[9..], b"]]>").map(|n| at + 9 + n + 3));
+        }
+        if rest.len() < 9 {
+            return Ok(None);
+        }
+        if rest[2..9].eq_ignore_ascii_case(b"DOCTYPE") {
+            let Some(end) = find_doctype_end(buf, at + 9) else { return Ok(None) };
+            self.entities = EntityMap::from_doctype(&buf[at + 9..end]);
+            return Ok(Some(end + 1));
+        }
+        Err(XmlError::new(at, "unrecognised markup after '<!'"))
+    }
+
+    /// Finds the end of the record whose start tag ends just before `from`.
+    fn find_record_end(&self, buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
+        let mut depth = 1usize;
+        let mut pos = from;
+        while let Some(found) = memchr(b'<', &buf[pos..]) {
+            let at = pos + found;
+            let Some(&next) = buf.get(at + 1) else { return Ok(None) };
+            match next {
+                b'/' => {
+                    let Some(end) = memchr(b'>', &buf[at..]).map(|n| at + n) else { return Ok(None) };
+                    depth -= 1;
+                    pos = end + 1;
+                    if depth == 0 {
+                        return Ok(Some(pos));
+                    }
+                }
+                b'!' => {
+                    let rest = &buf[at..];
+                    let end = if rest.starts_with(b"<!--") {
+                        memmem::find(&rest[4..], b"-->").map(|n| at + 4 + n + 3)
+                    } else if rest.starts_with(b"<![CDATA[") {
+                        memmem::find(&rest[9..], b"]]>").map(|n| at + 9 + n + 3)
+                    } else if rest.len() < 9 && (b"<![CDATA[".starts_with(rest) || b"<!--".starts_with(rest)) {
+                        None
+                    } else {
+                        return Err(XmlError::new(at, "unexpected markup inside an element"));
+                    };
+                    let Some(end) = end else { return Ok(None) };
+                    pos = end;
+                }
+                b'?' => {
+                    let Some(end) = memmem::find(&buf[at + 2..], b"?>").map(|n| at + 2 + n + 2) else {
+                        return Ok(None);
+                    };
+                    pos = end;
+                }
+                _ => {
+                    let Some(end) = find_tag_end(buf, at + 1) else { return Ok(None) };
+                    if buf[end - 1] != b'/' {
+                        depth += 1;
+                    }
+                    pos = end + 1;
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split_all(input: &[u8], selector: RecordSelector) -> Vec<String> {
+        let mut splitter = RecordSplitter::new(selector, false);
+        let mut pos = 0;
+        let mut out = Vec::new();
+        loop {
+            match splitter.next_record(input, &mut pos, true).unwrap() {
+                Split::Record { start, end } => out.push(String::from_utf8(input[start..end].to_vec()).unwrap()),
+                Split::End => return out,
+                Split::NeedMore => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn tags_and_paths() {
+        let doc = br#"<?xml version="1.0"?><!-- <row> --><rows a="<row>"><row id="1"><row/>x</row><![CDATA[<row>]]><g><row>2</row></g></rows>"#;
+        assert_eq!(split_all(doc, RecordSelector::parse("row").unwrap()), vec![r#"<row id="1"><row/>x</row>"#, "<row>2</row>"]);
+        assert_eq!(split_all(doc, RecordSelector::root_children()), vec![r#"<row id="1"><row/>x</row>"#, "<g><row>2</row></g>"]);
+        assert_eq!(split_all(doc, RecordSelector::parse("/rows/g/row").unwrap()), vec!["<row>2</row>"]);
+        assert_eq!(split_all(doc, RecordSelector::parse("//g/row").unwrap()), vec!["<row>2</row>"]);
+        assert_eq!(split_all(doc, RecordSelector::parse("//row").unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn incremental() {
+        let doc = b"<r><a>1</a><a><!-- </a> -->2</a><a x='>'>3</a></r>";
+        let expected = split_all(doc, RecordSelector::parse("a").unwrap());
+        // Feed the document in every possible pair of pieces
+        for cut in 1..doc.len() {
+            let mut splitter = RecordSplitter::new(RecordSelector::parse("a").unwrap(), false);
+            let mut buffer = doc[..cut].to_vec();
+            let mut fed = cut;
+            let mut pos = 0;
+            let mut out = Vec::new();
+            loop {
+                let eof = fed == doc.len();
+                match splitter.next_record(&buffer, &mut pos, eof).unwrap() {
+                    Split::Record { start, end } => out.push(String::from_utf8(buffer[start..end].to_vec()).unwrap()),
+                    Split::End => break,
+                    Split::NeedMore => {
+                        buffer.drain(..pos);
+                        pos = 0;
+                        buffer.extend_from_slice(&doc[fed..]);
+                        fed = doc.len();
+                    }
+                }
+            }
+            assert_eq!(out, expected, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn selector_parsing() {
+        assert!(RecordSelector::parse("").is_err());
+        assert!(RecordSelector::parse("a b").is_err());
+        assert!(RecordSelector::parse("/a/").is_err());
+        assert!(RecordSelector::parse("/a[1]").is_err());
+        assert_eq!(
+            RecordSelector::parse("a/b").unwrap(),
+            RecordSelector::Path(vec![
+                PathStep { name: Some(b"a".to_vec()), descendant: true },
+                PathStep { name: Some(b"b".to_vec()), descendant: false }
+            ])
+        );
+    }
+
+    #[test]
+    fn truncated() {
+        let mut splitter = RecordSplitter::new(RecordSelector::parse("a").unwrap(), false);
+        let mut pos = 0;
+        assert!(splitter.next_record(b"<r><a>1", &mut pos, true).is_err());
+    }
+}

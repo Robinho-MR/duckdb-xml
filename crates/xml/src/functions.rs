@@ -184,14 +184,9 @@ impl ScalarFunctionCallbacks for XPathFunction {
                 _ => {
                     let empty = matches!(&value, XValue::NodeSet(nodes) if nodes.is_empty());
                     let number = to_number(&value, doc);
-                    // No match is zero, as in Spark; a match that is not a number is NULL
-                    numbers.push(if empty {
-                        Some(0.0)
-                    } else if number.is_nan() {
-                        None
-                    } else {
-                        Some(number)
-                    });
+                    // As in Spark: no match is zero, a match that is not a number NaN (zero for the integer
+                    // results)
+                    numbers.push(Some(if empty { 0.0 } else { number }));
                 }
             }
         }
@@ -229,28 +224,32 @@ impl ScalarFunctionCallbacks for XPathFunction {
             XPathResult::BigInt => {
                 let mut writer = result.flat_writer::<i64>(count)?;
                 for value in numbers {
-                    writer.write_option(value.and_then(|v| {
-                        (v.trunc() >= i64::MIN as f64 && v.trunc() <= i64::MAX as f64).then_some(v as i64)
-                    }))?;
+                    writer.write_option(value.and_then(integral))?;
                 }
                 Ok(())
             }
             XPathResult::Integer => {
                 let mut writer = result.flat_writer::<i32>(count)?;
                 for value in numbers {
-                    writer.write_option(value.and_then(|v| i32::try_from(v.trunc() as i64).ok()))?;
+                    writer.write_option(value.and_then(|v| i32::try_from(integral(v)?).ok()))?;
                 }
                 Ok(())
             }
             XPathResult::SmallInt => {
                 let mut writer = result.flat_writer::<i16>(count)?;
                 for value in numbers {
-                    writer.write_option(value.and_then(|v| i16::try_from(v.trunc() as i64).ok()))?;
+                    writer.write_option(value.and_then(|v| i16::try_from(integral(v)?).ok()))?;
                 }
                 Ok(())
             }
         }
     }
+}
+
+/// A number as an integer result: NaN is 0, a number out of range of an `i64` none.
+fn integral(v: f64) -> Option<i64> {
+    let v = if v.is_nan() { 0.0 } else { v.trunc() };
+    (v >= i64::MIN as f64 && v <= i64::MAX as f64).then_some(v as i64)
 }
 
 trait PushNull {

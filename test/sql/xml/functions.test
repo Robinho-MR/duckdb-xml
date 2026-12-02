@@ -14,11 +14,17 @@ SELECT xpath_boolean('<a><b>1</b></a>', 'count(//b) = 1'), xpath_exists('<a/>', 
 ----
 true	false	2	0
 
-# a value that is not a number is NULL
-query I
-SELECT xpath_int('<a>x</a>', '/a')
+# as in Spark, a value that is not a number is NaN, or 0 for the integer results
+query IIII
+SELECT xpath_int('<a>x</a>', '/a'), xpath_double('<a>x</a>', '/a'), xpath_float('<a>x</a>', '/a'), xpath_int('<a>1e30</a>', 'number(/a) * 1')
 ----
-NULL
+0	nan	nan	0
+
+# a number out of the range of an integer result is NULL
+query II
+SELECT xpath_int('<a>9999999999</a>', '/a'), xpath_short('<a>-99999</a>', '/a')
+----
+NULL	NULL
 
 query I
 SELECT xpath('<a x="1" y="2"/>', '/a/@*')

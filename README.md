@@ -89,7 +89,7 @@ them.
 | Function | |
 |---|---|
 | `xpath(xml, path)` | The string values of the nodes an XPath 1.0 expression selects, `VARCHAR[]` |
-| `xpath_string`, `xpath_boolean`, `xpath_double`/`xpath_number`, `xpath_float`, `xpath_long`/`xpath_bigint`, `xpath_int`, `xpath_short` | The value of an expression, as in Spark and Hive (no match is 0 for the numeric ones, a non-number NULL) |
+| `xpath_string`, `xpath_boolean`, `xpath_double`/`xpath_number`, `xpath_float`, `xpath_long`/`xpath_bigint`, `xpath_int`, `xpath_short` | The value of an expression, as in Spark and Hive (as there, no match is 0, and a match that is not a number NaN, or 0 for the integer ones; a number out of range of an integer result is NULL) |
 | `xpath_exists(xml, path)`, `xpath_count(xml, path)` | Whether an expression selects anything, and how many nodes |
 | `xml_extract(xml, path)` | The selected nodes as XML, `VARCHAR[]` |
 | `xml_valid(xml)` | Whether text is a well-formed document |

@@ -76,7 +76,8 @@ Conversion Error: XML: record 2 of "rows.xml" (at byte 39): could not convert "o
 
 A file is cut into `buffer_size` pieces, and each thread finds the records of its piece itself, starting at the first
 `<row_tag` in it, like Spark's and Hadoop's XML input formats do. Compressed files and other encodings are split the
-same way, by the offsets of the decoded document, which one thread decodes ahead of the others. Unlike those formats,
+same way, by the offsets of the decoded document, which one thread decodes ahead of the others. bzip2 files of many
+streams, as pbzip2 and lbzip2 write them (and the writer below), are also decoded in parallel. Unlike those formats,
 every piece is checked against the one before it: when a piece started at a `<row_tag` that is inside a comment, a
 CDATA section or another record, the records it missed are read again, and when it produced records it should not
 have, the query fails rather than return them. That only happens when the row tag is nested in itself, where

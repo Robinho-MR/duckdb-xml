@@ -1,5 +1,6 @@
 //! The XML extension for DuckDB, written against the C extension API (v2).
 pub mod builder;
+pub mod bz2;
 pub mod copy;
 pub mod functions;
 pub mod options;

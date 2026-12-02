@@ -129,7 +129,10 @@ pub fn open_stream(raw: FileReader, path: &str, compression: Compression, encodi
         Compression::Zstd => {
             Box::new(zstd::stream::read::Decoder::with_buffer(io::BufReader::with_capacity(1 << 20, raw)).map_err(io)?)
         }
-        Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(io::BufReader::with_capacity(1 << 20, raw))),
+        Compression::Bzip2 => {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+            Box::new(crate::bz2::ParallelBz2Reader::new(raw, threads))
+        }
         Compression::None | Compression::Auto => Box::new(raw),
     };
     let decoded = peek(decompressed, 512).map_err(io)?;

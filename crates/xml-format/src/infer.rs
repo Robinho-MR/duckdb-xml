@@ -56,6 +56,25 @@ impl StructType {
         self.index.get(name).copied()
     }
 
+    /// The position of the field `prefix` + `name`, looked for where `hint` says first (and moved past it), and then
+    /// among all fields by bytes; `None` when no field has those bytes as its name.
+    #[inline]
+    pub fn find_hinted(&self, prefix: &[u8], name: &[u8], hint: &mut usize) -> Option<usize> {
+        let matches = |field: &str| {
+            let field = field.as_bytes();
+            field.len() == prefix.len() + name.len() && field.starts_with(prefix) && &field[prefix.len()..] == name
+        };
+        let found = match self.fields.get(*hint) {
+            Some((field, _)) if matches(field) => Some(*hint),
+            _ if self.fields.len() <= 16 => self.fields.iter().position(|(field, _)| matches(field)),
+            _ => None,
+        };
+        if let Some(index) = found {
+            *hint = index + 1;
+        }
+        found
+    }
+
     /// Adds a field, merging it with an existing one of the same name.
     pub fn add(&mut self, name: &str, ty: XmlType, value_tag: &str) {
         match self.index.get(name) {
@@ -251,6 +270,8 @@ impl Inferrer {
         let mut pending: Option<XmlType> = None;
         let mut has_fields = false;
         let counts_start = self.counts.len();
+        // Where the next field is likely to be: elements mostly have their fields in the same order
+        let mut hint = 0;
         if !self.options.exclude_attributes && !attributes.is_empty() {
             for attribute in attributes.iter() {
                 let attribute = attribute?;
@@ -258,13 +279,25 @@ impl Inferrer {
                     continue;
                 }
                 let value = unescape_attribute(attribute.value, Some(entities))?;
-                let ty = self.options.classify(&value);
                 let fields = promote(target, &mut pending);
                 has_fields = true;
-                self.name.clear();
-                self.name.push_str(&self.options.attribute_prefix);
-                push_lossy(&mut self.name, self.options.element_name(attribute.name));
-                fields.add(&self.name, ty, &self.options.value_tag);
+                let prefix = self.options.attribute_prefix.as_bytes();
+                let name = self.options.element_name(attribute.name);
+                match fields.find_hinted(prefix, name, &mut hint) {
+                    // Nothing widens VARCHAR: the value need not be classified
+                    Some(index) if fields.fields[index].1 == XmlType::Primitive(Primitive::Varchar) => {}
+                    Some(index) => {
+                        let ty = self.options.classify(&value);
+                        merge_into(&mut fields.fields[index].1, ty, &self.options.value_tag)
+                    }
+                    None => {
+                        let ty = self.options.classify(&value);
+                        self.name.clear();
+                        self.name.push_str(&self.options.attribute_prefix);
+                        push_lossy(&mut self.name, name);
+                        fields.add(&self.name, ty, &self.options.value_tag);
+                    }
+                }
             }
         }
         let mut has_text = false;
@@ -276,13 +309,19 @@ impl Inferrer {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
                         let fields = promote(target, &mut pending);
                         has_fields = true;
-                        self.name.clear();
-                        push_lossy(&mut self.name, self.options.element_name(child));
-                        let index = match fields.position(&self.name) {
+                        let child_name = self.options.element_name(child);
+                        let index = match fields.find_hinted(b"", child_name, &mut hint) {
                             Some(index) => index,
                             None => {
-                                fields.add(&self.name, XmlType::Null, &self.options.value_tag);
-                                fields.fields.len() - 1
+                                self.name.clear();
+                                push_lossy(&mut self.name, child_name);
+                                match fields.position(&self.name) {
+                                    Some(index) => index,
+                                    None => {
+                                        fields.add(&self.name, XmlType::Null, &self.options.value_tag);
+                                        fields.fields.len() - 1
+                                    }
+                                }
                             }
                         };
                         let slot = counts_start + index;
@@ -339,6 +378,10 @@ impl Inferrer {
                     }
                 }
             }
+        }
+        if !has_fields && *target == XmlType::Primitive(Primitive::Varchar) {
+            self.text.truncate(text_start);
+            return Ok(());
         }
         let options = &self.options;
         let text = &self.text[text_start..];
@@ -506,6 +549,15 @@ impl Inferrer {
             }
         }
         Ok(XmlType::Struct(fields))
+    }
+}
+
+/// Merges `ty` into `slot`, in place for two primitives.
+#[inline]
+fn merge_into(slot: &mut XmlType, ty: XmlType, value_tag: &str) {
+    match (&mut *slot, ty) {
+        (XmlType::Primitive(a), XmlType::Primitive(b)) => *a = a.merge(b),
+        (_, ty) => *slot = merge(std::mem::replace(slot, XmlType::Null), ty, value_tag),
     }
 }
 

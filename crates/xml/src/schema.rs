@@ -290,6 +290,7 @@ pub fn logical_type_for(factory: Factory, ty: &XmlType) -> Result<LogicalType> {
             Primitive::Boolean => factory.boolean(),
             Primitive::BigInt => factory.bigint(),
             Primitive::HugeInt => factory.hugeint(),
+            Primitive::Decimal { width, scale } => factory.decimal(*width, *scale),
             Primitive::Double => factory.double(),
             Primitive::Date => factory.date(),
             Primitive::Time => factory.time(),

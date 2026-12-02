@@ -216,3 +216,18 @@ statement error
 FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'a': 'INT', 'w': 'INT'}, wildcard_column='w')
 ----
 must be a VARCHAR or VARCHAR[]
+
+# prefer_decimal infers DECIMAL for numbers with a fractional part (Spark's prefersDecimal)
+statement ok
+COPY (SELECT '<r><x><p>5.95</p><q>1</q><z>1.5</z></x><x><p>12345.25</p><q>2.25</q><z>1e3</z></x></r>') TO '__TEST_DIR__/decimal.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query III
+SELECT typeof(p), typeof(q), typeof(z) FROM read_xml('__TEST_DIR__/decimal.xml', prefer_decimal=true) LIMIT 1
+----
+DECIMAL(18,2)	DECIMAL(21,2)	DOUBLE
+
+query III
+FROM read_xml('__TEST_DIR__/decimal.xml', prefer_decimal=true)
+----
+5.95	1.00	1.5
+12345.25	2.25	1000.0

@@ -48,6 +48,7 @@ element by name (for elements whose children vary); a VARCHAR column for an elem
 | `auto_detect` | true | Infer the schema; without it, `columns` is required |
 | `sample_size` | 20480 | Records inference reads, -1 for all |
 | `all_varchar` | false | Infer every value as VARCHAR |
+| `prefer_decimal` | false | Infer numbers with a fractional part as DECIMAL (of their scale, at least 18 digits wide) rather than DOUBLE |
 | `attribute_prefix` | `_` | Prefix of attribute columns |
 | `value_tag` | `_VALUE` | Column for the text of an element that also has attributes or children |
 | `exclude_attributes` | false | Leave attributes out |

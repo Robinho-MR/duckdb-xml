@@ -41,6 +41,7 @@ const PARAMETERS: &[(&str, ParamType)] = &[
     ("trim_whitespace", ParamType::Boolean),
     ("null_value", ParamType::Any),
     ("all_varchar", ParamType::Boolean),
+    ("prefer_decimal", ParamType::Boolean),
     ("date_format", ParamType::Varchar),
     ("timestamp_format", ParamType::Varchar),
     ("ignore_errors", ParamType::Boolean),
@@ -259,6 +260,7 @@ impl ReadOptions {
                     };
                 }
                 "all_varchar" => types.all_varchar = value.as_bool()?,
+                "prefer_decimal" => types.prefer_decimal = value.as_bool()?,
                 "date_format" => {
                     let format = StrpFormat::parse_format(&varchar(value)?)
                         .map_err(|e| Error::invalid_input(format!("XML: date_format: {e}")))?;

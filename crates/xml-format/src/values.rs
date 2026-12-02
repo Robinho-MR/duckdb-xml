@@ -10,6 +10,11 @@ pub enum Primitive {
     Boolean,
     BigInt,
     HugeInt,
+    /// Only inferred with `prefer_decimal`.
+    Decimal {
+        width: u8,
+        scale: u8,
+    },
     Double,
     Date,
     Time,
@@ -25,7 +30,19 @@ impl Primitive {
         if self == other {
             return self;
         }
+        let decimal = |integer: u8, scale: u8| {
+            if integer as usize + scale as usize <= 38 {
+                Decimal { width: integer + scale, scale }
+            } else {
+                Double
+            }
+        };
         match (self.min(other), self.max(other)) {
+            (Decimal { width: w1, scale: s1 }, Decimal { width: w2, scale: s2 }) => {
+                decimal((w1 - s1).max(w2 - s2), s1.max(s2))
+            }
+            (BigInt, Decimal { width, scale }) => decimal((width - scale).max(19), scale),
+            (HugeInt | Decimal { .. }, Double) | (HugeInt, Decimal { .. }) => Double,
             (BigInt, HugeInt) => HugeInt,
             (BigInt | HugeInt, Double) => Double,
             (Date, Timestamp) => Timestamp,
@@ -44,6 +61,8 @@ pub struct InferTypes {
     pub date_format: Option<StrpFormat>,
     /// A `strptime` format timestamps are recognised by, instead of ISO 8601.
     pub timestamp_format: Option<StrpFormat>,
+    /// Classify numbers with a fractional part and no exponent as DECIMAL rather than DOUBLE.
+    pub prefer_decimal: bool,
 }
 
 impl InferTypes {
@@ -67,6 +86,11 @@ impl InferTypes {
                 return Primitive::Double;
             }
             if is_float(text) {
+                if self.prefer_decimal {
+                    if let Some(decimal) = decimal_shape(text) {
+                        return decimal;
+                    }
+                }
                 return Primitive::Double;
             }
         }
@@ -139,6 +163,22 @@ fn is_integer(text: &[u8]) -> bool {
 }
 
 /// A decimal or scientific number, or NaN/Infinity, again without superfluous leading zeros.
+/// The DECIMAL of a plain decimal number (`-12.50`), if it has at most 38 digits: its scale, with room for at least 18
+/// digits in all, as a sample does not tell how large the values get.
+fn decimal_shape(text: &[u8]) -> Option<Primitive> {
+    let body = if matches!(text[0], b'-' | b'+') { &text[1..] } else { text };
+    let dot = memchr::memchr(b'.', body)?;
+    let (integer, fraction) = (&body[..dot], &body[dot + 1..]);
+    if !integer.iter().chain(fraction).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let integer = integer.len().max(1);
+    if integer + fraction.len() > 38 {
+        return None;
+    }
+    Some(Primitive::Decimal { width: (integer + fraction.len()).max(18) as u8, scale: fraction.len() as u8 })
+}
+
 fn is_float(text: &[u8]) -> bool {
     let body = match text[0] {
         b'-' | b'+' => &text[1..],
@@ -830,6 +870,18 @@ mod tests {
     fn merging() {
         use Primitive::*;
         assert_eq!(BigInt.merge(Double), Double);
+        let types = InferTypes { prefer_decimal: true, ..Default::default() };
+        assert_eq!(types.classify(b"-12.50"), Decimal { width: 18, scale: 2 });
+        assert_eq!(types.classify(b".5"), Decimal { width: 18, scale: 1 });
+        assert_eq!(types.classify(b"12345678901234567890.5"), Decimal { width: 21, scale: 1 });
+        assert_eq!(types.classify(b"1.5e3"), Double);
+        assert_eq!(
+            Decimal { width: 4, scale: 2 }.merge(Decimal { width: 6, scale: 1 }),
+            Decimal { width: 7, scale: 2 }
+        );
+        assert_eq!(BigInt.merge(Decimal { width: 4, scale: 2 }), Decimal { width: 21, scale: 2 });
+        assert_eq!(Decimal { width: 38, scale: 2 }.merge(Decimal { width: 3, scale: 3 }), Double);
+        assert_eq!(HugeInt.merge(Decimal { width: 4, scale: 2 }), Double);
         assert_eq!(Double.merge(BigInt), Double);
         assert_eq!(Date.merge(Timestamp), Timestamp);
         assert_eq!(Boolean.merge(BigInt), Varchar);

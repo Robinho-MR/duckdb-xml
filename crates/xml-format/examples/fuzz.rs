@@ -16,7 +16,8 @@ const SEEDS: &[&str] = &[
     "<r>\n  <row><l>1</l><l>2</l><s><t>x</t></s></row>\n  <row><l>3</l></row>\n</r>",
 ];
 
-const PATHS: &[&str] = &["//a", "/r/*[1]/@x", "count(//row)", "sum(//l) div 2", "string(/*)", "//*[text()='t']/..", "name(//*[last()])"];
+const PATHS: &[&str] =
+    &["//a", "/r/*[1]/@x", "count(//row)", "sum(//l) div 2", "string(/*)", "//*[text()='t']/..", "name(//*[last()])"];
 
 struct Rng(u64);
 
@@ -33,7 +34,34 @@ impl Rng {
     }
 }
 
-const PIECES: &[&[u8]] = &[b"<", b">", b"/", b"</a>", b"<a>", b"<row>", b"</row>", b"&", b";", b"&amp;", b"\"", b"'", b"<!--", b"-->", b"<![CDATA[", b"]]>", b"<?", b"?>", b"=", b" ", b"\r\n", b"\xff", b"\xc3", b"&#x10FFFF;", b"&#0;", b"&e;"];
+const PIECES: &[&[u8]] = &[
+    b"<",
+    b">",
+    b"/",
+    b"</a>",
+    b"<a>",
+    b"<row>",
+    b"</row>",
+    b"&",
+    b";",
+    b"&amp;",
+    b"\"",
+    b"'",
+    b"<!--",
+    b"-->",
+    b"<![CDATA[",
+    b"]]>",
+    b"<?",
+    b"?>",
+    b"=",
+    b" ",
+    b"\r\n",
+    b"\xff",
+    b"\xc3",
+    b"&#x10FFFF;",
+    b"&#0;",
+    b"&e;",
+];
 
 fn mutate(rng: &mut Rng, doc: &[u8]) -> Vec<u8> {
     let mut out = doc.to_vec();
@@ -104,7 +132,9 @@ fn split_pieces(doc: &[u8], selector: &RecordSelector, step: usize) -> Result<Ve
 fn exercise(doc: &[u8], rng: &mut Rng) {
     let mut tokenizer = Tokenizer::new(doc);
     while let Ok(Some(_)) = tokenizer.next_token() {}
-    for selector in [RecordSelector::root_children(), RecordSelector::parse("row").unwrap(), RecordSelector::parse("//a").unwrap()] {
+    for selector in
+        [RecordSelector::root_children(), RecordSelector::parse("row").unwrap(), RecordSelector::parse("//a").unwrap()]
+    {
         let whole = split_whole(doc, &selector);
         let step = 1 + rng.below(40);
         let pieces = split_pieces(doc, &selector, step);

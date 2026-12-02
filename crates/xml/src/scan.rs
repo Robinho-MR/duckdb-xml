@@ -31,8 +31,8 @@ use crate::options::{parameters, ReadOptions};
 use crate::parser::{RecordError, RecordParser};
 use crate::schema::{logical_type_for, record_spec, StructSpec};
 use crate::source::{
-    open_stream, plan_parallel, repair_range, split_range, Batch, BufferPool, FileReader, ParallelPlan, RangeValidator, RecordSource,
-    SourceError,
+    open_stream, plan_parallel, repair_range, split_range, Batch, BufferPool, FileReader, ParallelPlan, RangeValidator,
+    RecordSource, SourceError,
 };
 
 /// The table function that reads one file into columns.
@@ -52,8 +52,6 @@ pub struct BindData {
     options: Arc<ReadOptions>,
     /// The declared columns.
     columns: Vec<(String, LogicalType)>,
-    /// Whether this reads records as XML text.
-    objects: bool,
 }
 
 fn open_file(context: &Context, file: &Value) -> Result<(String, Arc<File>, u64)> {
@@ -108,10 +106,7 @@ fn infer_columns(context: &Context, bind_data: &BindData) -> Result<Vec<(String,
                 if options.skips_bad_records() {
                     continue;
                 }
-                return Err(Error::invalid_input(format!(
-                    "XML: \"{}\" is not well-formed: {e}",
-                    bind_data.path
-                )));
+                return Err(Error::invalid_input(format!("XML: \"{}\" is not well-formed: {e}", bind_data.path)));
             }
             if inferrer.records >= limit {
                 break 'sample;
@@ -207,13 +202,17 @@ impl TableFunctionCallbacks for XmlScan {
     type GlobalState = GlobalState;
     type LocalState = LocalState;
 
-    fn bind(&self, context: &Context, arguments: Vec<BindArgument>, bind_handle: BindFunctionHandle<'_>) -> Result<BindData> {
+    fn bind(
+        &self,
+        context: &Context,
+        arguments: Vec<BindArgument>,
+        bind_handle: BindFunctionHandle<'_>,
+    ) -> Result<BindData> {
         let factory = context.factory();
         let file = required(arguments.first().and_then(|a| a.value.as_ref()), "constant file argument")?;
         let options = ReadOptions::from_arguments(factory, &arguments, self.objects)?;
         let (path, file, size) = open_file(context, file)?;
-        let mut bind_data =
-            BindData { path, file, size, options: Arc::new(options), columns: Vec::new(), objects: self.objects };
+        let mut bind_data = BindData { path, file, size, options: Arc::new(options), columns: Vec::new() };
         bind_data.columns = if self.objects {
             vec![("xml".to_string(), factory.varchar()?)]
         } else if let Some(columns) = &bind_data.options.columns {
@@ -230,7 +229,9 @@ impl TableFunctionCallbacks for XmlScan {
         if let Some(corrupt) = &bind_data.options.corrupt_record_column {
             match bind_data.columns.iter().find(|(n, _)| n.eq_ignore_ascii_case(corrupt)) {
                 Some((_, ty)) if ty.id() != LogicalTypeId::Varchar => {
-                    return Err(Error::invalid_input(format!("XML: the corrupt record column \"{corrupt}\" must be a VARCHAR")));
+                    return Err(Error::invalid_input(format!(
+                        "XML: the corrupt record column \"{corrupt}\" must be a VARCHAR"
+                    )));
                 }
                 Some(_) => {}
                 None => bind_data.columns.push((corrupt.clone(), factory.varchar()?)),
@@ -389,7 +390,12 @@ impl TableFunctionCallbacks for XmlScan {
                     if options.ignore_errors {
                         continue;
                     }
-                    return Err(record_error(&bind_data.path, offset, batch.first_record.map(|first| first + index as u64 + 1), error));
+                    return Err(record_error(
+                        &bind_data.path,
+                        offset,
+                        batch.first_record.map(|first| first + index as u64 + 1),
+                        error,
+                    ));
                 }
             }
         }
@@ -426,7 +432,12 @@ impl TableFunctionCallbacks for XmlScan {
         Ok(())
     }
 
-    fn progress(&self, bind_data: &BindData, global_state: Option<&GlobalState>, _context: &Context) -> Result<Option<f64>> {
+    fn progress(
+        &self,
+        bind_data: &BindData,
+        global_state: Option<&GlobalState>,
+        _context: &Context,
+    ) -> Result<Option<f64>> {
         Ok(global_state.map(|g| {
             if bind_data.size == 0 {
                 1.0
@@ -626,7 +637,10 @@ fn replacement_scan(ext: &Extension, factory: Factory) -> Result<()> {
 pub fn register(ext: &Extension, factory: Factory) -> Result<()> {
     register_single_file_function(ext, factory, SINGLE_FILE_FUNCTION, false)?;
     register_single_file_function(ext, factory, SINGLE_FILE_OBJECTS_FUNCTION, true)?;
-    MultiFileFunctionBuilder::new("read_xml", SINGLE_FILE_FUNCTION).reader_type("XML").file_extension("xml").register(ext)?;
+    MultiFileFunctionBuilder::new("read_xml", SINGLE_FILE_FUNCTION)
+        .reader_type("XML")
+        .file_extension("xml")
+        .register(ext)?;
     MultiFileFunctionBuilder::new("read_xml_objects", SINGLE_FILE_OBJECTS_FUNCTION)
         .reader_type("XML")
         .file_extension("xml")

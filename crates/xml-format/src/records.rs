@@ -164,7 +164,11 @@ impl RecordSplitter {
     /// A splitter for the records named `tag` of a fragment of a document that starts between records.
     /// With `strict_siblings`, any element between records is a record too.
     pub fn fragment(tag: Vec<u8>, ignore_namespaces: bool, strict_siblings: bool) -> Self {
-        RecordSplitter { fragment: true, strict_siblings, ..RecordSplitter::new(RecordSelector::Tag(tag), ignore_namespaces) }
+        RecordSplitter {
+            fragment: true,
+            strict_siblings,
+            ..RecordSplitter::new(RecordSelector::Tag(tag), ignore_namespaces)
+        }
     }
 
     /// The entities declared by the DOCTYPE, once the splitter has passed it.
@@ -377,7 +381,8 @@ pub fn find_start_tag_outside_markup(buf: &[u8], tag: &[u8]) -> Option<usize> {
         let mut skip_to = None;
         for (open, close) in [(&b"<!--"[..], &b"-->"[..]), (b"<![CDATA[", b"]]>"), (b"<?", b"?>")] {
             if let Some(opened) = memmem::rfind(prefix, open) {
-                let closed = memmem::find(&buf[opened + open.len()..], close).map(|n| opened + open.len() + n + close.len());
+                let closed =
+                    memmem::find(&buf[opened + open.len()..], close).map(|n| opened + open.len() + n + close.len());
                 match closed {
                     Some(end) if end <= at => {}
                     Some(end) => skip_to = Some(skip_to.map_or(end, |s: usize| s.max(end))),
@@ -423,8 +428,14 @@ mod tests {
     #[test]
     fn tags_and_paths() {
         let doc = br#"<?xml version="1.0"?><!-- <row> --><rows a="<row>"><row id="1"><row/>x</row><![CDATA[<row>]]><g><row>2</row></g></rows>"#;
-        assert_eq!(split_all(doc, RecordSelector::parse("row").unwrap()), vec![r#"<row id="1"><row/>x</row>"#, "<row>2</row>"]);
-        assert_eq!(split_all(doc, RecordSelector::root_children()), vec![r#"<row id="1"><row/>x</row>"#, "<g><row>2</row></g>"]);
+        assert_eq!(
+            split_all(doc, RecordSelector::parse("row").unwrap()),
+            vec![r#"<row id="1"><row/>x</row>"#, "<row>2</row>"]
+        );
+        assert_eq!(
+            split_all(doc, RecordSelector::root_children()),
+            vec![r#"<row id="1"><row/>x</row>"#, "<g><row>2</row></g>"]
+        );
         assert_eq!(split_all(doc, RecordSelector::parse("/rows/g/row").unwrap()), vec!["<row>2</row>"]);
         assert_eq!(split_all(doc, RecordSelector::parse("//g/row").unwrap()), vec!["<row>2</row>"]);
         assert_eq!(split_all(doc, RecordSelector::parse("//row").unwrap()).len(), 2);

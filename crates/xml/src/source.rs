@@ -10,8 +10,8 @@ use duckdb_ext::file_system::File;
 use duckdb_ext::{Error, Result};
 use xml_format::encoding::{detect, encoding_for_label, Detected, TranscodingReader};
 use xml_format::escape::EntityMap;
-use xml_format::tokenizer::is_whitespace;
 use xml_format::records::{count_start_tags, find_start_tag_outside_markup, RecordSelector, RecordSplitter, Split};
+use xml_format::tokenizer::is_whitespace;
 
 /// How a file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,9 +125,9 @@ pub fn open_stream(raw: FileReader, path: &str, compression: Compression, encodi
     let raw = peek(raw, 4).map_err(io)?;
     let decompressed: Stream = match compression.resolve(path, &raw.head) {
         Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(io::BufReader::with_capacity(1 << 20, raw))),
-        Compression::Zstd => Box::new(
-            zstd::stream::read::Decoder::with_buffer(io::BufReader::with_capacity(1 << 20, raw)).map_err(io)?,
-        ),
+        Compression::Zstd => {
+            Box::new(zstd::stream::read::Decoder::with_buffer(io::BufReader::with_capacity(1 << 20, raw)).map_err(io)?)
+        }
         Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(io::BufReader::with_capacity(1 << 20, raw))),
         Compression::None | Compression::Auto => Box::new(raw),
     };
@@ -234,7 +234,13 @@ pub struct RecordSource {
 }
 
 impl RecordSource {
-    pub fn new(stream: Stream, selector: RecordSelector, ignore_namespaces: bool, read_size: usize, max_record_size: usize) -> Self {
+    pub fn new(
+        stream: Stream,
+        selector: RecordSelector,
+        ignore_namespaces: bool,
+        read_size: usize,
+        max_record_size: usize,
+    ) -> Self {
         let pool = Arc::new(BufferPool::default());
         RecordSource {
             stream,
@@ -327,7 +333,10 @@ impl RecordSource {
                     }
                     Err(e) => {
                         self.finished = true;
-                        return Err(SourceError::Malformed { offset: self.base_offset + e.offset as u64, message: e.message });
+                        return Err(SourceError::Malformed {
+                            offset: self.base_offset + e.offset as u64,
+                            message: e.message,
+                        });
                     }
                 }
             }
@@ -562,7 +571,12 @@ pub struct RangeValidator {
 impl RangeValidator {
     /// Records the outcome of range `index`, and checks the ranges that can be checked now; `ends` gives the end of
     /// a range. Stops at the first range that disagrees, which [`RangeValidator::resolve`] continues from.
-    pub fn add(&mut self, index: u64, outcome: RangeOutcome, ends: impl Fn(u64) -> u64) -> std::result::Result<(), Mismatch> {
+    pub fn add(
+        &mut self,
+        index: u64,
+        outcome: RangeOutcome,
+        ends: impl Fn(u64) -> u64,
+    ) -> std::result::Result<(), Mismatch> {
         self.outcomes.insert(index, outcome);
         self.advance(ends)
     }

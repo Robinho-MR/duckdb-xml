@@ -52,7 +52,9 @@ struct WriteOptions {
 
 fn check_name(option: &str, name: &str) -> Result<()> {
     let valid_start = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == ':');
-    if !valid_start || name.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&' | '=')) {
+    if !valid_start
+        || name.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&' | '='))
+    {
         return Err(Error::binder(format!("XML: {option} '{name}' is not an element name")));
     }
     Ok(())
@@ -100,7 +102,9 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
             "value_tag" | "valuetag" => result.mapping.value_tag = as_text(factory, &value)?,
             "declaration" => result.declaration = as_bool(factory, &value)?,
             "pretty" | "indent" => result.pretty = as_bool(factory, &value)?,
-            "null_value" | "nullvalue" => result.null_value = if value.is_null() { None } else { Some(as_text(factory, &value)?) },
+            "null_value" | "nullvalue" => {
+                result.null_value = if value.is_null() { None } else { Some(as_text(factory, &value)?) }
+            }
             "compression" => {
                 compression = match as_text(factory, &value)?.to_ascii_lowercase().as_str() {
                     "auto" | "auto_detect" => compression,
@@ -125,7 +129,9 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
             "encoding" => {
                 let encoding = as_text(factory, &value)?;
                 if !matches!(encoding.to_ascii_lowercase().as_str(), "utf-8" | "utf8") {
-                    return Err(Error::not_implemented(format!("XML: writing {encoding} is not supported, only UTF-8")));
+                    return Err(Error::not_implemented(format!(
+                        "XML: writing {encoding} is not supported, only UTF-8"
+                    )));
                 }
             }
             _ => return Err(Error::binder(format!("XML: unknown option \"{name}\""))),
@@ -167,7 +173,6 @@ enum Role {
 }
 
 struct Column {
-    name: String,
     /// The name of an attribute or element.
     tag: String,
     role: Role,
@@ -217,13 +222,15 @@ fn compress(data: &[u8], compression: WriteCompression) -> Result<Vec<u8>> {
     Ok(match compression {
         WriteCompression::None => data.to_vec(),
         WriteCompression::Gzip => {
-            let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 4), flate2::Compression::default());
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 4), flate2::Compression::default());
             encoder.write_all(data).map_err(io)?;
             encoder.finish().map_err(io)?
         }
         WriteCompression::Zstd => zstd::bulk::compress(data, 3).map_err(io)?,
         WriteCompression::Bzip2 => {
-            let mut encoder = bzip2::write::BzEncoder::new(Vec::with_capacity(data.len() / 4), bzip2::Compression::default());
+            let mut encoder =
+                bzip2::write::BzEncoder::new(Vec::with_capacity(data.len() / 4), bzip2::Compression::default());
             encoder.write_all(data).map_err(io)?;
             encoder.finish().map_err(io)?
         }
@@ -466,7 +473,10 @@ impl CopyToFunctionCallbacks for Xml {
         let mut columns = Vec::with_capacity(names.len());
         let mut has_value = false;
         for (name, ty) in names.iter().zip(&types) {
-            let nested = matches!(ty.id(), LogicalTypeId::Struct | LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map);
+            let nested = matches!(
+                ty.id(),
+                LogicalTypeId::Struct | LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map
+            );
             let (role, tag) = if *name == options.mapping.value_tag {
                 (Role::Value, name.clone())
             } else if !prefix.is_empty() && name.len() > prefix.len() && name.starts_with(prefix) && !nested {
@@ -480,8 +490,9 @@ impl CopyToFunctionCallbacks for Xml {
                 }
                 has_value = true;
             }
-            check_name("column", &tag).map_err(|_| Error::binder(format!("XML: column \"{name}\" is not a valid XML name")))?;
-            columns.push(Column { name: name.clone(), tag, role, render: render_for(ty) });
+            check_name("column", &tag)
+                .map_err(|_| Error::binder(format!("XML: column \"{name}\" is not a valid XML name")))?;
+            columns.push(Column { tag, role, render: render_for(ty) });
         }
         if has_value && columns.iter().any(|c| c.role == Role::Element) {
             // Mixed content would not read back as the same columns
@@ -490,7 +501,6 @@ impl CopyToFunctionCallbacks for Xml {
                 "XML: the value column \"{value}\" can only be combined with attribute columns, not with elements"
             )));
         }
-        let _ = columns.iter().map(|c| &c.name).count();
         Ok(WriteBindData { types, columns, options })
     }
 
@@ -563,7 +573,12 @@ impl CopyToFunctionCallbacks for Xml {
 }
 
 impl CopyToStatisticsCallbacks for Xml {
-    fn statistics(&self, _context: &Context, _bind_data: &WriteBindData, init_data: &WriteInitData) -> Result<CopyToStatistics> {
+    fn statistics(
+        &self,
+        _context: &Context,
+        _bind_data: &WriteBindData,
+        init_data: &WriteInitData,
+    ) -> Result<CopyToStatistics> {
         let written = init_data.state.lock().unwrap_or_else(PoisonError::into_inner).written;
         Ok(CopyToStatistics {
             row_count: Some(init_data.rows.load(Ordering::Relaxed) as usize),

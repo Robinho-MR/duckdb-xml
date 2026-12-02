@@ -570,7 +570,9 @@ pub fn append_text(
             let Builder::I32(b) = builder else { unreachable!() };
             let days = match context.date_format {
                 Some(format) => format.parse(text).map(|p| p.days()),
-                None => parse_date(text).or_else(|| parse_timestamp(text).map(|(m, _)| m.div_euclid(86_400_000_000) as i32)),
+                None => {
+                    parse_date(text).or_else(|| parse_timestamp(text).map(|(m, _)| m.div_euclid(86_400_000_000) as i32))
+                }
             };
             match days {
                 Some(v) => b.push(v),

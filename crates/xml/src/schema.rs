@@ -26,7 +26,10 @@ pub enum Kind {
     Float,
     Double,
     /// Stored in a vector of the physical width DuckDB uses for `width`.
-    Decimal { width: u8, scale: u8 },
+    Decimal {
+        width: u8,
+        scale: u8,
+    },
     Date,
     Time,
     Timestamp,
@@ -113,13 +116,15 @@ impl NameLookup {
             Some(map) => map.get(name).copied(),
             None => self.names.iter().find(|(n, _)| n == name).map(|(_, i)| *i),
         };
-        found.or_else(|| {
-            if self.folded.is_empty() {
-                None
-            } else {
-                self.folded.get(&name.to_ascii_lowercase()).copied()
-            }
-        })
+        found.or_else(
+            || {
+                if self.folded.is_empty() {
+                    None
+                } else {
+                    self.folded.get(&name.to_ascii_lowercase()).copied()
+                }
+            },
+        )
     }
 
     /// Position in `names` of a field index, for the next hint.
@@ -181,7 +186,10 @@ impl StructSpec {
 pub fn field_source(name: &str, options: &MappingOptions) -> Source {
     if name == options.value_tag {
         Source::Value
-    } else if !options.attribute_prefix.is_empty() && name.starts_with(&options.attribute_prefix) && name.len() > options.attribute_prefix.len() {
+    } else if !options.attribute_prefix.is_empty()
+        && name.starts_with(&options.attribute_prefix)
+        && name.len() > options.attribute_prefix.len()
+    {
         Source::Attribute
     } else {
         Source::Element
@@ -284,7 +292,11 @@ pub fn logical_type_for(factory: Factory, ty: &XmlType) -> Result<LogicalType> {
 }
 
 /// The record-level spec of a scan: the projected columns, as the fields of the record element.
-pub fn record_spec(columns: &[(String, LogicalType)], projection: &[usize], options: &MappingOptions) -> Result<StructSpec> {
+pub fn record_spec(
+    columns: &[(String, LogicalType)],
+    projection: &[usize],
+    options: &MappingOptions,
+) -> Result<StructSpec> {
     let mut fields = Vec::with_capacity(projection.len());
     for &index in projection {
         let (name, logical_type) = &columns[index];

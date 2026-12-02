@@ -560,8 +560,20 @@ enum FormatItem {
     ZoneName,
 }
 
-const MONTHS: [&str; 12] =
-    ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
 
 impl StrpFormat {
     pub fn parse_format(format: &str) -> Result<StrpFormat, String> {
@@ -713,7 +725,10 @@ impl StrpFormat {
                     let rest = &text[pos..];
                     let (index, length) = MONTHS.iter().enumerate().find_map(|(i, name)| {
                         let name = name.as_bytes();
-                        if *item == MonthName && rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+                        if *item == MonthName
+                            && rest.len() >= name.len()
+                            && rest[..name.len()].eq_ignore_ascii_case(name)
+                        {
                             Some((i, name.len()))
                         } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(&name[..3]) {
                             Some((i, 3))
@@ -773,7 +788,8 @@ impl StrpFormat {
                 days_from_civil(year, month, day)
             }
         };
-        let mut total = days * 86_400_000_000 + ((hour as i64 * 60 + minute as i64) * 60 + second as i64) * 1_000_000 + micros;
+        let mut total =
+            days * 86_400_000_000 + ((hour as i64 * 60 + minute as i64) * 60 + second as i64) * 1_000_000 + micros;
         if let Some(offset) = offset {
             total -= offset * 1_000_000;
         }

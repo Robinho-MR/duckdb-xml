@@ -176,14 +176,17 @@ impl Inferrer {
             match tokenizer.next_token()? {
                 Some(Token::StartTag { name, attributes, self_closing }) => {
                     let ty = self.element(&mut tokenizer, name, attributes, self_closing, entities, 0)?;
-                    let merged = merge(std::mem::replace(&mut self.record_type, XmlType::Null), ty, &self.options.value_tag);
+                    let merged =
+                        merge(std::mem::replace(&mut self.record_type, XmlType::Null), ty, &self.options.value_tag);
                     self.record_type = merged;
                     self.records += 1;
                     return Ok(());
                 }
                 Some(Token::Text(text)) if is_all_whitespace(text) => {}
                 Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
-                Some(_) => return Err(XmlError::new(base_offset + tokenizer.position(), "a record must be an element")),
+                Some(_) => {
+                    return Err(XmlError::new(base_offset + tokenizer.position(), "a record must be an element"))
+                }
                 None => return Err(XmlError::new(base_offset, "empty record")),
             }
         }
@@ -199,7 +202,10 @@ impl Inferrer {
         depth: usize,
     ) -> XmlResult<XmlType> {
         if depth > MAX_DEPTH {
-            return Err(XmlError::new(tokenizer.base_offset() + tokenizer.position(), "elements are nested too deeply"));
+            return Err(XmlError::new(
+                tokenizer.base_offset() + tokenizer.position(),
+                "elements are nested too deeply",
+            ));
         }
         let options = &self.options;
         let mut fields: Option<StructType> = None;
@@ -275,8 +281,11 @@ impl Inferrer {
         let options = &self.options;
         let text = &self.text[text_start..];
         // Whitespace between child elements is formatting, not a value
-        let text_type =
-            if has_text && !(fields.is_some() && is_all_whitespace(text)) { options.classify(text) } else { XmlType::Null };
+        let text_type = if has_text && !(fields.is_some() && is_all_whitespace(text)) {
+            options.classify(text)
+        } else {
+            XmlType::Null
+        };
         self.text.truncate(text_start);
         let Some(mut fields) = fields else { return Ok(text_type) };
         if text_type != XmlType::Null {

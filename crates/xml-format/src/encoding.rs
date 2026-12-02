@@ -150,7 +150,8 @@ mod tests {
         reader.read_to_string(&mut out).unwrap();
         assert_eq!(out, "<a>café</a>");
 
-        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("<a>€</a>".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16: Vec<u8> =
+            [0xFF, 0xFE].into_iter().chain("<a>€</a>".encode_utf16().flat_map(u16::to_le_bytes)).collect();
         let mut reader = TranscodingReader::new(utf16.as_slice(), UTF_16LE, 2).unwrap();
         let mut out = String::new();
         reader.read_to_string(&mut out).unwrap();

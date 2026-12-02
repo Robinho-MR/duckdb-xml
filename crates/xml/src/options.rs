@@ -87,7 +87,9 @@ pub fn parameters(factory: Factory, objects: bool) -> Result<Vec<FunctionParamet
             _ => param_type(factory, *ty)?,
         };
         let default = Value::null(factory, &default_type)?;
-        out.push(FunctionParameter::with_type(*name, logical_type).kind(FunctionParameterKind::Named).default_value(default));
+        out.push(
+            FunctionParameter::with_type(*name, logical_type).kind(FunctionParameterKind::Named).default_value(default),
+        );
     }
     Ok(out)
 }
@@ -141,11 +143,9 @@ fn column_list(factory: Factory, name: &str, value: &Value) -> Result<Vec<(Strin
             }
             pairs
         }
-        _ => {
-            return Err(Error::invalid_input(format!(
-                "XML: {name} must be a STRUCT of column names to type names, e.g. {{'id': 'INTEGER', 'name': 'VARCHAR'}}"
-            )))
-        }
+        _ => return Err(Error::invalid_input(format!(
+            "XML: {name} must be a STRUCT of column names to type names, e.g. {{'id': 'INTEGER', 'name': 'VARCHAR'}}"
+        ))),
     };
     let mut out = Vec::with_capacity(pairs.len());
     for (column, type_value) in pairs {
@@ -222,7 +222,11 @@ impl ReadOptions {
                     let size = value.as_i64()?;
                     options.sample_size = match size {
                         -1 => None,
-                        0 => return Err(Error::invalid_input("XML: sample_size must be positive, or -1 for all records")),
+                        0 => {
+                            return Err(Error::invalid_input(
+                                "XML: sample_size must be positive, or -1 for all records",
+                            ))
+                        }
                         n => Some(non_negative(name, n)?),
                     };
                 }
@@ -239,14 +243,20 @@ impl ReadOptions {
                 "null_value" => {
                     let ty = value.type_()?;
                     options.mapping.null_values = if ty.id() == LogicalTypeId::List {
-                        value.children()?.iter().filter(|v| !v.is_null()).map(|v| v.as_string().map(String::into_bytes)).collect::<Result<_>>()?
+                        value
+                            .children()?
+                            .iter()
+                            .filter(|v| !v.is_null())
+                            .map(|v| v.as_string().map(String::into_bytes))
+                            .collect::<Result<_>>()?
                     } else {
                         vec![value.as_string()?.into_bytes()]
                     };
                 }
                 "all_varchar" => types.all_varchar = value.as_bool()?,
                 "date_format" => {
-                    let format = StrpFormat::parse_format(&varchar(value)?).map_err(|e| Error::invalid_input(format!("XML: date_format: {e}")))?;
+                    let format = StrpFormat::parse_format(&varchar(value)?)
+                        .map_err(|e| Error::invalid_input(format!("XML: date_format: {e}")))?;
                     types.date_format = Some(format.clone());
                     options.date_format = Some(format);
                 }

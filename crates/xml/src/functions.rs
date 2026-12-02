@@ -24,7 +24,7 @@ use duckdb_ext::{Error, Result};
 use xml_format::dom::{Document, NodeId, NodeKind, ParseOptions};
 use xml_format::escape::{escape_attribute, escape_text, unescape, EntityMap};
 use xml_format::infer::{finalize, Inferrer, MappingOptions, XmlType};
-use xml_format::xpath::{to_boolean, to_number, to_string, write_xml, string_of, XPath, XValue};
+use xml_format::xpath::{string_of, to_boolean, to_number, to_string, write_xml, XPath, XValue};
 
 use crate::builder::{Builder, ConvertContext, Strings, StructBuilder};
 use crate::parser::RecordParser;
@@ -113,9 +113,10 @@ impl ScalarFunctionCallbacks for XPathFunction {
         // Evaluate row by row, writing each result before the document is reused
         let mut strings = Strings::default();
         let mut list = match self.result {
-            XPathResult::Strings | XPathResult::Nodes => {
-                Some(crate::builder::ListBuilder { child: Box::new(Builder::Str(Strings::default())), ..Default::default() })
-            }
+            XPathResult::Strings | XPathResult::Nodes => Some(crate::builder::ListBuilder {
+                child: Box::new(Builder::Str(Strings::default())),
+                ..Default::default()
+            }),
             _ => None,
         };
         let mut numbers: Vec<Option<f64>> = Vec::new();
@@ -136,7 +137,8 @@ impl ScalarFunctionCallbacks for XPathFunction {
                 Some(expression) => expression,
                 None => {
                     if local.cached.as_ref().map(|(p, _)| p.as_slice()) != Some(path) {
-                        let text = std::str::from_utf8(path).map_err(|_| invalid(format!("{}: the path is not UTF-8", self.name)))?;
+                        let text = std::str::from_utf8(path)
+                            .map_err(|_| invalid(format!("{}: the path is not UTF-8", self.name)))?;
                         local.cached = Some((path.to_vec(), compile(text, self.name)?));
                     }
                     &local.cached.as_ref().unwrap().1
@@ -227,7 +229,9 @@ impl ScalarFunctionCallbacks for XPathFunction {
             XPathResult::BigInt => {
                 let mut writer = result.flat_writer::<i64>(count)?;
                 for value in numbers {
-                    writer.write_option(value.and_then(|v| (v.trunc() >= i64::MIN as f64 && v.trunc() <= i64::MAX as f64).then_some(v as i64)))?;
+                    writer.write_option(value.and_then(|v| {
+                        (v.trunc() >= i64::MIN as f64 && v.trunc() <= i64::MAX as f64).then_some(v as i64)
+                    }))?;
                 }
                 Ok(())
             }
@@ -387,7 +391,14 @@ impl ScalarFunctionCallbacks for UnaryFunction {
         Ok(UnaryLocal { doc: Document::default(), out: String::new() })
     }
 
-    fn exec(&self, _bind: &(), local: &mut UnaryLocal, context: &Context, input: ScalarInput<'_>, mut result: Vector<'_>) -> Result<()> {
+    fn exec(
+        &self,
+        _bind: &(),
+        local: &mut UnaryLocal,
+        context: &Context,
+        input: ScalarInput<'_>,
+        mut result: Vector<'_>,
+    ) -> Result<()> {
         let count = input.row_count()?;
         let argument = input.arg(0)?;
         let texts = argument.values::<StringT>()?;
@@ -499,7 +510,14 @@ impl ScalarFunctionCallbacks for FromXml {
         Ok(FromXmlLocal { builder: StructBuilder::new(&bind.spec) })
     }
 
-    fn exec(&self, bind: &FromXmlBind, local: &mut FromXmlLocal, context: &Context, input: ScalarInput<'_>, mut result: Vector<'_>) -> Result<()> {
+    fn exec(
+        &self,
+        bind: &FromXmlBind,
+        local: &mut FromXmlLocal,
+        context: &Context,
+        input: ScalarInput<'_>,
+        mut result: Vector<'_>,
+    ) -> Result<()> {
         let count = input.row_count()?;
         let argument = input.arg(0)?;
         let texts = argument.values::<StringT>()?;
@@ -535,7 +553,13 @@ pub struct ToXmlBind {
 }
 
 /// Writes `value` as the content of an element named `name` (or as repeated elements for a list).
-pub(crate) fn value_xml(factory: Factory, name: &str, value: &Value, options: &MappingOptions, out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn value_xml(
+    factory: Factory,
+    name: &str,
+    value: &Value,
+    options: &MappingOptions,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if value.is_null() {
         return Ok(());
     }
@@ -563,7 +587,10 @@ pub(crate) fn value_xml(factory: Factory, name: &str, value: &Value, options: &M
             out.push(b'<');
             out.extend_from_slice(name.as_bytes());
             for ((field, _), field_value) in fields.iter().zip(&values) {
-                if let Some(attribute) = field.strip_prefix(options.attribute_prefix.as_str()).filter(|a| !options.attribute_prefix.is_empty() && !a.is_empty() && field != &options.value_tag) {
+                if let Some(attribute) = field
+                    .strip_prefix(options.attribute_prefix.as_str())
+                    .filter(|a| !options.attribute_prefix.is_empty() && !a.is_empty() && field != &options.value_tag)
+                {
                     if field_value.is_null() {
                         continue;
                     }
@@ -632,7 +659,9 @@ impl ScalarFunctionCallbacks for ToXml {
             },
             None => "ROW".to_string(),
         };
-        if row_tag.is_empty() || row_tag.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&')) {
+        if row_tag.is_empty()
+            || row_tag.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&'))
+        {
             return Err(invalid(format!("to_xml: '{row_tag}' is not an element name")));
         }
         Ok(ToXmlBind { row_tag, options: MappingOptions::default() })
@@ -642,7 +671,14 @@ impl ScalarFunctionCallbacks for ToXml {
         Ok(())
     }
 
-    fn exec(&self, bind: &ToXmlBind, _local: &mut (), context: &Context, input: ScalarInput<'_>, mut result: Vector<'_>) -> Result<()> {
+    fn exec(
+        &self,
+        bind: &ToXmlBind,
+        _local: &mut (),
+        context: &Context,
+        input: ScalarInput<'_>,
+        mut result: Vector<'_>,
+    ) -> Result<()> {
         let count = input.row_count()?;
         let argument = input.arg(0)?;
         let factory = context.factory();
@@ -706,7 +742,9 @@ pub fn register(ext: &Extension, factory: Factory) -> Result<()> {
         ("xml_unescape", TextFunction::Unescape, |f| f.varchar()),
     ];
     for (name, kind, return_type) in unary {
-        let signature = SignatureBuilder::new().param(FunctionParameter::with_type("xml", varchar()?)).return_type(return_type(factory)?);
+        let signature = SignatureBuilder::new()
+            .param(FunctionParameter::with_type("xml", varchar()?))
+            .return_type(return_type(factory)?);
         ScalarFunctionBuilder::new(name, signature, UnaryFunction { name, kind: *kind }).register(ext)?;
     }
     let signature = SignatureBuilder::new()

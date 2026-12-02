@@ -134,11 +134,8 @@ fn unescape_depth(raw: &[u8], entities: Option<&EntityMap>, out: &mut Vec<u8>, d
             b"apos" => out.push(b'\''),
             b"quot" => out.push(b'"'),
             [b'#', reference @ ..] => {
-                let code = if let [b'x', hex @ ..] = reference {
-                    parse_radix(hex, 16)
-                } else {
-                    parse_radix(reference, 10)
-                };
+                let code =
+                    if let [b'x', hex @ ..] = reference { parse_radix(hex, 16) } else { parse_radix(reference, 10) };
                 let Some(ch) = code.and_then(char::from_u32) else {
                     return Err(XmlError::new(at, "invalid character reference"));
                 };
@@ -154,10 +151,7 @@ fn unescape_depth(raw: &[u8], entities: Option<&EntityMap>, out: &mut Vec<u8>, d
                 }
                 Some(_) => return Err(XmlError::new(at, "entities are nested too deeply")),
                 None => {
-                    return Err(XmlError::new(
-                        at,
-                        format!("undefined entity '&{};'", String::from_utf8_lossy(name)),
-                    ))
+                    return Err(XmlError::new(at, format!("undefined entity '&{};'", String::from_utf8_lossy(name))))
                 }
             },
         }
@@ -267,7 +261,8 @@ mod tests {
 
     #[test]
     fn declared_entities() {
-        let map = EntityMap::from_doctype(br#"r [ <!ENTITY co "ACME &amp; Co"> <!ENTITY % p "x"> <!ENTITY n "&co;!"> ]"#);
+        let map =
+            EntityMap::from_doctype(br#"r [ <!ENTITY co "ACME &amp; Co"> <!ENTITY % p "x"> <!ENTITY n "&co;!"> ]"#);
         assert_eq!(&*unescape(b"&n;", Some(&map)).unwrap(), b"ACME & Co!");
         let bomb = EntityMap::from_doctype(br#"r [ <!ENTITY a "&a;&a;"> ]"#);
         assert!(unescape(b"&a;", Some(&bomb)).is_err());

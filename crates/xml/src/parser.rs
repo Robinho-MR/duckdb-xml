@@ -10,7 +10,7 @@ use xml_format::infer::{MappingOptions, MAX_DEPTH};
 use xml_format::tokenizer::{is_all_whitespace, trim_whitespace, Attributes, Token, Tokenizer};
 use xml_format::XmlError;
 
-use crate::builder::{ListBuilder, append_text, Builder, ConvertContext, StructBuilder};
+use crate::builder::{append_text, Builder, ConvertContext, ListBuilder, StructBuilder};
 use crate::schema::{Kind, Spec, StructSpec};
 
 /// Why a record could not be read.
@@ -233,7 +233,16 @@ impl<'a> RecordParser<'a> {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
                         let key = options.element_name(child);
                         self.convert_text(field_name, key_spec, &mut entries.fields[0], key)?;
-                        self.element(tokenizer, field_name, child, attributes, self_closing, value_spec, &mut entries.fields[1], depth + 1)?;
+                        self.element(
+                            tokenizer,
+                            field_name,
+                            child,
+                            attributes,
+                            self_closing,
+                            value_spec,
+                            &mut entries.fields[1],
+                            depth + 1,
+                        )?;
                         entries.len += 1;
                         count += 1;
                     }
@@ -253,8 +262,12 @@ impl<'a> RecordParser<'a> {
                     }
                     Some(Token::CData(text)) => self.text.extend_from_slice(text),
                     Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
-                    Some(Token::Doctype(_)) => return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element")),
-                    None => return Err(self.error_at(tokenizer, position, "unexpected end of input inside an element")),
+                    Some(Token::Doctype(_)) => {
+                        return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element"))
+                    }
+                    None => {
+                        return Err(self.error_at(tokenizer, position, "unexpected end of input inside an element"))
+                    }
                 }
             }
         }
@@ -340,7 +353,16 @@ impl<'a> RecordParser<'a> {
                                         depth + 1,
                                     )?;
                                 } else {
-                                    self.items(tokenizer, &field.name, child, self_closing, item, &mut list.child, depth + 1, false)?;
+                                    self.items(
+                                        tokenizer,
+                                        &field.name,
+                                        child,
+                                        self_closing,
+                                        item,
+                                        &mut list.child,
+                                        depth + 1,
+                                        false,
+                                    )?;
                                 }
                                 builder.filled[index] = true;
                             }
@@ -377,9 +399,8 @@ impl<'a> RecordParser<'a> {
                     }
                     Some(Token::Text(text)) => {
                         if spec.value_field.is_some() {
-                            unescape_into(text, Some(self.entities), &mut self.text).map_err(|e| {
-                                self.error_at(tokenizer, position + e.offset, e.message)
-                            })?;
+                            unescape_into(text, Some(self.entities), &mut self.text)
+                                .map_err(|e| self.error_at(tokenizer, position + e.offset, e.message))?;
                         }
                     }
                     Some(Token::CData(text)) => {
@@ -388,7 +409,9 @@ impl<'a> RecordParser<'a> {
                         }
                     }
                     Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
-                    Some(Token::Doctype(_)) => return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element")),
+                    Some(Token::Doctype(_)) => {
+                        return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element"))
+                    }
                     None => {
                         return Err(self.error_at(
                             tokenizer,
@@ -400,7 +423,10 @@ impl<'a> RecordParser<'a> {
             }
         }
         if let Some(value_index) = spec.value_field {
-            if !builder.filled[value_index] && self.text.len() > text_start && !is_all_whitespace(&self.text[text_start..]) {
+            if !builder.filled[value_index]
+                && self.text.len() > text_start
+                && !is_all_whitespace(&self.text[text_start..])
+            {
                 let text = std::mem::take(&mut self.text);
                 let field = &spec.fields[value_index];
                 let result =
@@ -506,7 +532,13 @@ impl<'a> RecordParser<'a> {
         Ok(())
     }
 
-    fn convert_text_or_null(&mut self, field_name: &str, spec: &Spec, builder: &mut Builder, text: &[u8]) -> ParseResult<()> {
+    fn convert_text_or_null(
+        &mut self,
+        field_name: &str,
+        spec: &Spec,
+        builder: &mut Builder,
+        text: &[u8],
+    ) -> ParseResult<()> {
         let trimmed = if self.options.trim_whitespace { trim_whitespace(text) } else { text };
         if self.options.is_null(trimmed) && !matches!(spec.kind, Kind::List(_)) {
             builder.push_null();

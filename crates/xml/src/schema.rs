@@ -123,15 +123,27 @@ impl NameLookup {
             Some(map) => map.get(name).copied(),
             None => self.names.iter().find(|(n, _)| n == name).map(|(_, i)| *i),
         };
-        found.or_else(
-            || {
-                if self.folded.is_empty() {
-                    None
-                } else {
-                    self.folded.get(&name.to_ascii_lowercase()).copied()
-                }
-            },
-        )
+        found.or_else(|| self.get_folded(name))
+    }
+
+    /// The case-insensitive fallback, without allocating for the names of elements that match no field.
+    #[cold]
+    fn get_folded(&self, name: &[u8]) -> Option<usize> {
+        if self.folded.is_empty() {
+            return None;
+        }
+        if self.map.is_none() {
+            return self.names.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, i)| *i);
+        }
+        let mut buffer = [0u8; 64];
+        if name.len() <= buffer.len() {
+            let folded = &mut buffer[..name.len()];
+            folded.copy_from_slice(name);
+            folded.make_ascii_lowercase();
+            self.folded.get(&*folded).copied()
+        } else {
+            self.folded.get(&name.to_ascii_lowercase()).copied()
+        }
     }
 
     /// Position in `names` of a field index, for the next hint.

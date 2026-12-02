@@ -138,6 +138,24 @@ impl<'a> RecordParser<'a> {
         match &spec.kind {
             Kind::Struct(fields) => {
                 let Builder::Struct(b) = builder else { unreachable!() };
+                if attributes.is_empty() {
+                    // An empty element is NULL, as for the other types
+                    if self_closing {
+                        b.push_null();
+                        return Ok(());
+                    }
+                    let input = tokenizer.input();
+                    let after = tokenizer.position();
+                    if input.get(after..after + 2) == Some(b"</") {
+                        if let Ok(Some(Token::EndTag { name: end })) = tokenizer.next_token() {
+                            if end == name {
+                                b.push_null();
+                                return Ok(());
+                            }
+                        }
+                        tokenizer.set_position(after);
+                    }
+                }
                 self.struct_element(tokenizer, name, attributes, self_closing, fields, b, depth)
             }
             Kind::List(child) => {

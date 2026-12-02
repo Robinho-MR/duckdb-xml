@@ -144,3 +144,15 @@ query I
 SELECT max(file_row_number) FROM read_xml('data/xml/books.xml')
 ----
 2
+
+# an empty element of a STRUCT column is NULL, unless it has attributes
+statement ok
+COPY (SELECT '<rows><r><a><x>1</x></a></r><r><a/></r><r><a></a></r><r><a y="2"/></r></rows>') TO '__TEST_DIR__/empty_struct.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/empty_struct.xml')
+----
+{'x': 1, '_y': NULL}
+NULL
+NULL
+{'x': NULL, '_y': 2}

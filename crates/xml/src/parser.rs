@@ -329,7 +329,14 @@ impl<'a> RecordParser<'a> {
         let wildcard_start = self.wildcard.len();
         if !self_closing {
             let mut hint = usize::MAX;
+            // Fields still without a value; once there are none, the rest of the element is only skipped
+            let mut unfilled =
+                if spec.stops_early { builder.filled.iter().filter(|f| !**f).count() } else { usize::MAX };
             loop {
+                if unfilled == 0 {
+                    tokenizer.skip_element()?;
+                    break;
+                }
                 let position = tokenizer.position();
                 match tokenizer.next_token()? {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
@@ -405,6 +412,7 @@ impl<'a> RecordParser<'a> {
                                     depth + 1,
                                 )?;
                                 builder.filled[index] = true;
+                                unfilled = unfilled.wrapping_sub(1);
                             }
                         }
                     }

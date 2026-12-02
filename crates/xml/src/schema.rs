@@ -83,6 +83,8 @@ pub struct StructSpec {
     pub wildcard_field: Option<usize>,
     /// Elements of columns that are not read, which the wildcard field must not collect either.
     known: NameLookup,
+    /// Whether the rest of an element can be skipped once every field has a value: no field collects more of it.
+    pub stops_early: bool,
 }
 
 /// Name to field index. Most elements have few children, for which a linear scan beats hashing.
@@ -164,6 +166,9 @@ impl StructSpec {
         }
         spec.elements.finish();
         spec.attributes.finish();
+        spec.stops_early = spec.value_field.is_none()
+            && spec.wildcard_field.is_none()
+            && !spec.fields.iter().any(|f| matches!(f.spec.kind, Kind::List(_)));
         spec
     }
 

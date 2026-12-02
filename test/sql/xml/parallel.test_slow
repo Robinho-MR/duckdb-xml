@@ -115,6 +115,25 @@ SELECT count(*) FROM read_xml('__TEST_DIR__/nested_rows.xml', columns={'a': 'BIG
 ----
 200000
 
+# also when a record read from inside another one does not convert: the split is what is wrong
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i > 50000 AND i % 500 = 0 THEN '<row><a>' || i || '</a><p>' || repeat('x', 5000) || '</p><row><a>inner</a></row></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/nested_text.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+foreach buffer_size 4096 65536
+
+statement error
+SELECT count(a) FROM read_xml('__TEST_DIR__/nested_text.xml', columns={'a': 'BIGINT'}, buffer_size=${buffer_size})
+----
+could not be split in parallel
+
+endloop
+
 # records that are malformed or do not convert, in ranges split in parallel
 statement ok
 COPY (

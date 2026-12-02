@@ -410,66 +410,76 @@ impl TableFunctionCallbacks for XmlScan {
             let mut parser = RecordParser::new(&options.mapping, &entities, convert);
             let source = |error| fail(global_state, source_error(&bind_data.path, error).raw_message);
             let was_done = lazy.is_done();
-            while rows.builder.len < capacity {
-                let Some(start) = lazy.next_start().map_err(source)? else { break };
-                let offset = lazy.base + start as u64;
-                loop {
-                    let rows_before = rows.builder.len;
-                    let parsed = if self.objects {
-                        element_end(&lazy.data, start).map_err(RecordError::Malformed).map(|end| end.map(|e| e - start))
-                    } else {
-                        parser.parse_record(&lazy.data[start..], 0, spec, rows.builder).map(Some)
-                    };
-                    match parsed {
-                        Ok(Some(len)) => {
-                            let end = start + len;
-                            let record = &lazy.data[start..end];
-                            let result = check_utf8(record, offset);
-                            if result.is_ok() && self.objects {
-                                if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
-                                    strings.push(record);
+            let parsed = (|| -> Result<()> {
+                while rows.builder.len < capacity {
+                    let Some(start) = lazy.next_start().map_err(source)? else { break };
+                    let offset = lazy.base + start as u64;
+                    loop {
+                        let rows_before = rows.builder.len;
+                        let parsed = if self.objects {
+                            element_end(&lazy.data, start)
+                                .map_err(RecordError::Malformed)
+                                .map(|end| end.map(|e| e - start))
+                        } else {
+                            parser.parse_record(&lazy.data[start..], 0, spec, rows.builder).map(Some)
+                        };
+                        match parsed {
+                            Ok(Some(len)) => {
+                                let end = start + len;
+                                let record = &lazy.data[start..end];
+                                let result = check_utf8(record, offset);
+                                if result.is_ok() && self.objects {
+                                    if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
+                                        strings.push(record);
+                                    }
+                                    rows.builder.len += 1;
                                 }
-                                rows.builder.len += 1;
+                                rows.finish(bind_data, result, rows_before, start, end, offset, None)?;
+                                lazy.pos = end;
+                                break;
                             }
-                            rows.finish(bind_data, result, rows_before, start, end, offset, None)?;
-                            lazy.pos = end;
-                            break;
-                        }
-                        Ok(None) | Err(_) => {
-                            rows.builder.truncate(rows_before);
-                            // The end of the record, to skip it, or more of the file when it is cut off
-                            match element_end(&lazy.data, start) {
-                                Ok(Some(end)) => {
-                                    let error = match parsed {
-                                        Err(error) => error,
-                                        Ok(_) => unreachable!("an element with an end was cut off"),
-                                    };
-                                    rows.finish(bind_data, Err(error), rows_before, start, end, offset, None)?;
-                                    lazy.pos = end;
-                                    break;
-                                }
-                                Ok(None) if lazy.grow().map_err(source)? => continue,
-                                Ok(None) => {
-                                    let error = xml_format::XmlError::new(0, "unexpected end of input inside a record");
-                                    return Err(record_error(
-                                        &bind_data.path,
-                                        offset,
-                                        None,
-                                        RecordError::Malformed(error),
-                                    ));
-                                }
-                                Err(error) => {
-                                    return Err(record_error(
-                                        &bind_data.path,
-                                        offset,
-                                        None,
-                                        RecordError::Malformed(error),
-                                    ))
+                            Ok(None) | Err(_) => {
+                                rows.builder.truncate(rows_before);
+                                // The end of the record, to skip it, or more of the file when it is cut off
+                                match element_end(&lazy.data, start) {
+                                    Ok(Some(end)) => {
+                                        let error = match parsed {
+                                            Err(error) => error,
+                                            Ok(_) => unreachable!("an element with an end was cut off"),
+                                        };
+                                        rows.finish(bind_data, Err(error), rows_before, start, end, offset, None)?;
+                                        lazy.pos = end;
+                                        break;
+                                    }
+                                    Ok(None) if lazy.grow().map_err(source)? => continue,
+                                    Ok(None) => {
+                                        let error =
+                                            xml_format::XmlError::new(0, "unexpected end of input inside a record");
+                                        return Err(record_error(
+                                            &bind_data.path,
+                                            offset,
+                                            None,
+                                            RecordError::Malformed(error),
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        return Err(record_error(
+                                            &bind_data.path,
+                                            offset,
+                                            None,
+                                            RecordError::Malformed(error),
+                                        ))
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                Ok(())
+            })();
+            if let Err(error) = parsed {
+                let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
+                return Err(confirm_range_error(bind_data, global_state, parallel, *range, lazy, error));
             }
             if lazy.is_done() && !was_done {
                 let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
@@ -588,6 +598,47 @@ fn open_parallel_range(
             Ok(None)
         }
         Err(error) => Err(fail(global_state, source_error(&bind_data.path, error).raw_message)),
+    }
+}
+
+/// An error reading a record of a parallel range may come from the range having started inside a record: finds the
+/// rest of the record starts of the range, and waits for the ranges before to be checked, to report that instead.
+fn confirm_range_error(
+    bind_data: &BindData,
+    global_state: &GlobalState,
+    parallel: &ParallelScan,
+    range: u64,
+    lazy: &mut LazyRange,
+    error: Error,
+) -> Error {
+    if lock(&global_state.failed).is_some() || error.is_interrupt() {
+        return error;
+    }
+    if !lazy.is_done() {
+        loop {
+            match lazy.next_start() {
+                Ok(Some(start)) => match element_end(&lazy.data, start) {
+                    Ok(Some(end)) => lazy.pos = end,
+                    Ok(None) if matches!(lazy.grow(), Ok(true)) => lazy.pos = start,
+                    _ => return error,
+                },
+                Ok(None) => break,
+                Err(_) => return error,
+            }
+        }
+        if let Err(split_error) = check_range(bind_data, global_state, parallel, range, lazy.outcome()) {
+            return split_error;
+        }
+    }
+    while lock(&parallel.validator).frontier() <= range {
+        if lock(&global_state.failed).is_some() || parallel.abandoned.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    match lock(&global_state.failed).as_ref() {
+        Some(message) => Error::invalid_input(message.clone()),
+        None => error,
     }
 }
 

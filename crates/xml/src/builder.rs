@@ -274,6 +274,10 @@ impl Builder {
             Kind::List(child) => {
                 Builder::List(ListBuilder { child: Box::new(Builder::new(child)), ..Default::default() })
             }
+            Kind::Map(entry) => Builder::List(ListBuilder {
+                child: Box::new(Builder::Struct(StructBuilder::new(entry))),
+                ..Default::default()
+            }),
         }
     }
 
@@ -622,7 +626,7 @@ pub fn append_text(
                 Err(e) => return Err(e),
             }
         }
-        Kind::Struct(_) | Kind::List(_) => unreachable!("nested values are not converted from text"),
+        Kind::Struct(_) | Kind::List(_) | Kind::Map(_) => unreachable!("nested values are not converted from text"),
     }
     Ok(())
 }

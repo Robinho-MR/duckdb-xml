@@ -39,6 +39,8 @@ pub enum Kind {
     Other(LogicalType),
     Struct(Box<StructSpec>),
     List(Box<Spec>),
+    /// A MAP: the attributes and child elements of an element, by name; the key spec is first.
+    Map(Box<StructSpec>),
 }
 
 /// A column or field, with the DuckDB type it has.
@@ -229,7 +231,22 @@ pub fn spec_for_type(logical_type: &LogicalType, options: &MappingOptions) -> Re
             Kind::Struct(Box::new(StructSpec::new(fields, options)))
         }
         LogicalTypeId::List => Kind::List(Box::new(spec_for_type(&logical_type.list_child()?, options)?)),
-        LogicalTypeId::Map | LogicalTypeId::Union | LogicalTypeId::Array => {
+        LogicalTypeId::Map => {
+            let key = spec_for_type(&logical_type.map_key()?, options)?;
+            if matches!(key.kind, Kind::Struct(_) | Kind::List(_) | Kind::Map(_)) {
+                return Err(Error::invalid_input(format!(
+                    "XML: the keys of {} are names, which cannot be nested",
+                    logical_type.to_text()
+                )));
+            }
+            let value = spec_for_type(&logical_type.map_value()?, options)?;
+            let fields = vec![
+                FieldSpec { name: "key".into(), source: field_source("key", options), spec: key },
+                FieldSpec { name: "value".into(), source: field_source("value", options), spec: value },
+            ];
+            Kind::Map(Box::new(StructSpec::new(fields, options)))
+        }
+        LogicalTypeId::Union | LogicalTypeId::Array => {
             return Err(Error::invalid_input(format!(
                 "XML: columns of type {} are not supported; read them as VARCHAR, LIST or STRUCT and convert",
                 logical_type.to_text()

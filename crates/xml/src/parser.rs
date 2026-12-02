@@ -10,7 +10,7 @@ use xml_format::infer::{MappingOptions, MAX_DEPTH};
 use xml_format::tokenizer::{is_all_whitespace, trim_whitespace, Attributes, Token, Tokenizer};
 use xml_format::XmlError;
 
-use crate::builder::{append_text, Builder, ConvertContext, StructBuilder};
+use crate::builder::{ListBuilder, append_text, Builder, ConvertContext, StructBuilder};
 use crate::schema::{Kind, Spec, StructSpec};
 
 /// Why a record could not be read.
@@ -107,6 +107,22 @@ impl<'a> RecordParser<'a> {
                 b.len += 1;
                 Ok(())
             }
+            Kind::Map(entry) => {
+                // Text for a MAP is the entry of the value tag
+                let Builder::List(list) = builder else { unreachable!() };
+                if options.is_null(text) {
+                    list.push_null();
+                    return Ok(());
+                }
+                let Builder::Struct(entries) = list.child.as_mut() else { unreachable!() };
+                let key = options.value_tag.clone();
+                self.convert_text(field_name, &entry.fields[0].spec, &mut entries.fields[0], key.as_bytes())?;
+                self.convert_text(field_name, &entry.fields[1].spec, &mut entries.fields[1], text)?;
+                entries.len += 1;
+                list.open = Some((entries.len - 1) as u64);
+                list.close();
+                Ok(())
+            }
             kind => {
                 if options.is_null(text) {
                     builder.push_null();
@@ -158,6 +174,10 @@ impl<'a> RecordParser<'a> {
                 }
                 self.struct_element(tokenizer, name, attributes, self_closing, fields, b, depth)
             }
+            Kind::Map(entry) => {
+                let Builder::List(list) = builder else { unreachable!() };
+                self.map_element(tokenizer, field_name, name, attributes, self_closing, entry, list, depth)
+            }
             Kind::List(child) => {
                 // An element whose type is a list itself: its child elements are the items
                 let Builder::List(list) = builder else { unreachable!() };
@@ -171,6 +191,93 @@ impl<'a> RecordParser<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Reads the attributes and child elements of an element into a MAP, by name. Text next to them is the value tag.
+    #[allow(clippy::too_many_arguments)]
+    fn map_element(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        field_name: &str,
+        name: &[u8],
+        attributes: Attributes<'_>,
+        self_closing: bool,
+        entry: &StructSpec,
+        list: &mut ListBuilder,
+        depth: usize,
+    ) -> ParseResult<()> {
+        if depth > MAX_DEPTH {
+            return Err(self.error_at(tokenizer, tokenizer.position(), "elements are nested too deeply"));
+        }
+        let options = self.options;
+        let (key_spec, value_spec) = (&entry.fields[0].spec, &entry.fields[1].spec);
+        let Builder::Struct(entries) = list.child.as_mut() else { unreachable!() };
+        let mut count = 0usize;
+        if !options.exclude_attributes {
+            for attribute in attributes.iter() {
+                let attribute = attribute?;
+                if options.is_dropped_attribute(attribute.name) {
+                    continue;
+                }
+                let key = [options.attribute_prefix.as_bytes(), options.element_name(attribute.name)].concat();
+                let value = unescape_attribute(attribute.value, Some(self.entities))?;
+                self.convert_text(field_name, key_spec, &mut entries.fields[0], &key)?;
+                self.convert_text(field_name, value_spec, &mut entries.fields[1], &value)?;
+                entries.len += 1;
+                count += 1;
+            }
+        }
+        let text_start = self.text.len();
+        if !self_closing {
+            loop {
+                let position = tokenizer.position();
+                match tokenizer.next_token()? {
+                    Some(Token::StartTag { name: child, attributes, self_closing }) => {
+                        let key = options.element_name(child);
+                        self.convert_text(field_name, key_spec, &mut entries.fields[0], key)?;
+                        self.element(tokenizer, field_name, child, attributes, self_closing, value_spec, &mut entries.fields[1], depth + 1)?;
+                        entries.len += 1;
+                        count += 1;
+                    }
+                    Some(Token::EndTag { name: end }) => {
+                        if end != name {
+                            return Err(self.error_at(
+                                tokenizer,
+                                position,
+                                format!("end tag </{}> does not match <{}>", lossy(end), lossy(name)),
+                            ));
+                        }
+                        break;
+                    }
+                    Some(Token::Text(text)) => {
+                        unescape_into(text, Some(self.entities), &mut self.text)
+                            .map_err(|e| self.error_at(tokenizer, position + e.offset, e.message))?;
+                    }
+                    Some(Token::CData(text)) => self.text.extend_from_slice(text),
+                    Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                    Some(Token::Doctype(_)) => return Err(self.error_at(tokenizer, position, "DOCTYPE inside an element")),
+                    None => return Err(self.error_at(tokenizer, position, "unexpected end of input inside an element")),
+                }
+            }
+        }
+        let text = std::mem::take(&mut self.text);
+        let value = trim_whitespace(&text[text_start..]);
+        if !value.is_empty() {
+            let key = options.value_tag.clone();
+            self.convert_text(field_name, key_spec, &mut entries.fields[0], key.as_bytes())?;
+            self.convert_text(field_name, value_spec, &mut entries.fields[1], value)?;
+            entries.len += 1;
+            count += 1;
+        }
+        self.text = text;
+        self.text.truncate(text_start);
+        if count == 0 {
+            list.push_null();
+        } else {
+            list.open = Some((entries.len - count) as u64);
+            list.close();
+        }
+        Ok(())
+    }
+
     fn struct_element(
         &mut self,
         tokenizer: &mut Tokenizer<'_>,
@@ -221,7 +328,7 @@ impl<'a> RecordParser<'a> {
                             Kind::List(item) => {
                                 let Builder::List(list) = &mut builder.fields[index] else { unreachable!() };
                                 list.open();
-                                if matches!(item.kind, Kind::Struct(_) | Kind::List(_)) {
+                                if matches!(item.kind, Kind::Struct(_) | Kind::List(_) | Kind::Map(_)) {
                                     self.element(
                                         tokenizer,
                                         &field.name,
@@ -306,7 +413,8 @@ impl<'a> RecordParser<'a> {
         self.text.truncate(text_start);
         for (index, field) in builder.fields.iter_mut().enumerate() {
             match field {
-                Builder::List(list) => list.close(),
+                // A LIST field collects its items in place; a MAP field is read as a whole
+                Builder::List(list) if matches!(spec.fields[index].spec.kind, Kind::List(_)) => list.close(),
                 _ if builder.filled[index] => {}
                 _ => field.push_null(),
             }

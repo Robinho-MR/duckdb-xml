@@ -156,3 +156,24 @@ SELECT a FROM read_xml('__TEST_DIR__/empty_struct.xml')
 NULL
 NULL
 {'x': NULL, '_y': 2}
+
+# MAP columns read the attributes and child elements of an element by name
+statement ok
+COPY (SELECT '<rows><r id="1"><props a="x"><color>red</color><size>10</size></props><m><k1>1</k1><k2>2</k2></m></r><r id="2"><props/><m><k3>3</k3></m><n><a><x>1</x></a><b><x>2</x></b></n></r></rows>') TO '__TEST_DIR__/map.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query IIII
+FROM read_xml('__TEST_DIR__/map.xml', columns={'_id': 'INT', 'props': 'MAP(VARCHAR, VARCHAR)', 'm': 'MAP(VARCHAR, INT)', 'n': 'MAP(VARCHAR, STRUCT(x INT))'})
+----
+1	{_a=x, color=red, size=10}	{k1=1, k2=2}	NULL
+2	NULL	{k3=3}	{a={'x': 1}, b={'x': 2}}
+
+query II
+SELECT m['k3'], props['color'] FROM read_xml('__TEST_DIR__/map.xml', columns={'props': 'MAP(VARCHAR, VARCHAR)', 'm': 'MAP(VARCHAR, INT)'})
+----
+NULL	red
+3	NULL
+
+statement error
+FROM read_xml('__TEST_DIR__/map.xml', columns={'m': 'MAP(INT[], INT)'})
+----
+cannot be nested

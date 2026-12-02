@@ -6,6 +6,7 @@
 //! prefix) and child elements, simple content the value tag next to the attributes, and extensions of complex types
 //! the fields of their base followed by their own. Types defined in terms of themselves are read as VARCHAR, their
 //! XML as text.
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::dom::{Document, NodeId, NodeKind, ParseOptions};
@@ -54,7 +55,13 @@ struct Schema<'d> {
     groups: HashMap<&'d str, NodeId>,
     attribute_groups: HashMap<&'d str, NodeId>,
     attributes: HashMap<&'d str, NodeId>,
+    /// How deeply the declarations being read nest, and whether they went past [`MAX_NESTING`].
+    depth: Cell<usize>,
+    too_deep: Cell<bool>,
 }
+
+/// Bounds the nesting of declarations, which are read recursively.
+const MAX_NESTING: usize = 128;
 
 /// Local part of a QName (`xs:string` is `string`).
 fn local(name: &str) -> &str {
@@ -111,6 +118,8 @@ impl<'d> Schema<'d> {
             groups: HashMap::new(),
             attribute_groups: HashMap::new(),
             attributes: HashMap::new(),
+            depth: Cell::new(0),
+            too_deep: Cell::new(false),
         };
         for child in schema.elements_of(root) {
             let Some(name) = doc.attribute(child, "name") else { continue };
@@ -152,8 +161,24 @@ impl<'d> Schema<'d> {
         })
     }
 
+    /// Runs `read` one level deeper, or gives VARCHAR (and notes it) past the nesting bound.
+    fn nested(&self, read: impl FnOnce() -> SchemaType) -> SchemaType {
+        if self.depth.get() >= MAX_NESTING {
+            self.too_deep.set(true);
+            return SchemaType::varchar();
+        }
+        self.depth.set(self.depth.get() + 1);
+        let ty = read();
+        self.depth.set(self.depth.get() - 1);
+        ty
+    }
+
     /// The type of the content of an element declaration.
     fn element_type(&self, id: NodeId, stack: &mut Vec<NodeId>) -> SchemaType {
+        self.nested(|| self.element_type_of(id, stack))
+    }
+
+    fn element_type_of(&self, id: NodeId, stack: &mut Vec<NodeId>) -> SchemaType {
         let doc = self.doc;
         if let Some(target) = doc.attribute(id, "ref").and_then(|r| self.elements.get(local(r))) {
             return self.element_type(*target, stack);
@@ -183,6 +208,10 @@ impl<'d> Schema<'d> {
     }
 
     fn simple_type(&self, id: NodeId, stack: &mut Vec<NodeId>) -> SchemaType {
+        self.nested(|| self.simple_type_of(id, stack))
+    }
+
+    fn simple_type_of(&self, id: NodeId, stack: &mut Vec<NodeId>) -> SchemaType {
         let doc = self.doc;
         if stack.contains(&id) {
             return SchemaType::varchar();
@@ -427,6 +456,9 @@ pub fn schema_columns(
             other => vec![(options.value_tag.clone(), other)],
         })
     })();
+    if schema.too_deep.get() {
+        return Err(format!("the XSD nests declarations more than {MAX_NESTING} deep"));
+    }
     result
 }
 

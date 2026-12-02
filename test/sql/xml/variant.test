@@ -94,3 +94,14 @@ query I
 SELECT from_xml('<a q="&quot;\"><b>x\y&#10;</b></a>', 'VARIANT')::JSON
 ----
 {"_q":"\"\\","b":"x\\y"}
+
+# DuckDB bounds how deeply a VARIANT nests: deeper elements are an error of the record
+query I
+SELECT length(from_xml('<r>' || repeat('<a><b/>', 62) || 'x' || repeat('<b/></a><a/>', 62) || '</r>', 'VARIANT')::VARCHAR) > 0
+----
+true
+
+query I
+SELECT from_xml('<r>' || repeat('<a>', 100) || 'x' || repeat('</a>', 100) || '</r>', 'VARIANT')
+----
+NULL

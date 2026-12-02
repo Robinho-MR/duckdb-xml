@@ -44,6 +44,9 @@ pub struct RecordParser<'a> {
     json_fields: Vec<JsonField>,
 }
 
+/// How deeply the elements of a VARIANT nest at most.
+const MAX_VARIANT_DEPTH: usize = 63;
+
 /// A key and value an element of a VARIANT has written to `RecordParser::json`.
 #[derive(Clone, Copy)]
 struct JsonField {
@@ -239,7 +242,9 @@ impl<'a> RecordParser<'a> {
                 // The JSON goes straight into the column's buffer
                 std::mem::swap(&mut self.json, &mut strings.data);
                 let (start, fields, text) = (self.json.len(), self.json_fields.len(), self.text.len());
-                let result = self.variant_element(tokenizer, name, attributes, self_closing, depth);
+                // DuckDB bounds how deeply a VARIANT nests; each element can be an object in an array
+                let result =
+                    self.variant_element(tokenizer, name, attributes, self_closing, MAX_DEPTH - MAX_VARIANT_DEPTH);
                 std::mem::swap(&mut self.json, &mut strings.data);
                 if result.is_err() || &strings.data[start..] == b"null" {
                     strings.data.truncate(start);

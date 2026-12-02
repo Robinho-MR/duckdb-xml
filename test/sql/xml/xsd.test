@@ -75,3 +75,8 @@ statement error
 SELECT schema_of_xsd('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="a"/><xs:element name="b"/></xs:schema>')
 ----
 several global elements
+
+statement error
+SELECT schema_of_xsd('<xs:schema xmlns:xs="x"><xs:element name="r">' || repeat('<xs:complexType><xs:sequence><xs:element name="e">', 5000) || repeat('</xs:element></xs:sequence></xs:complexType>', 5000) || '</xs:element></xs:schema>', 'r')
+----
+nests declarations more than 128 deep

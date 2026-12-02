@@ -7,13 +7,17 @@ use xml_format::escape::EntityMap;
 use xml_format::infer::{Inferrer, MappingOptions};
 use xml_format::records::{RecordSelector, RecordSplitter, Split};
 use xml_format::tokenizer::Tokenizer;
+use xml_format::values::{InferTypes, StrpFormat};
 use xml_format::xpath::XPath;
+use xml_format::{escape, values, xsd};
 
 const SEEDS: &[&str] = &[
     r#"<?xml version="1.0"?><r><a x="1" y='2'>t<b/>&amp;&#65;</a><!-- c --><a><![CDATA[<x>]]></a></r>"#,
     r#"<!DOCTYPE r [<!ENTITY e "v&amp;"><!ENTITY f "&e;&e;">]><r><row id="1"><v>&f;</v></row><row><v>2</v></row></r>"#,
     r#"<ns:r xmlns:ns="u"><ns:row ns:a="1"><ns:v>1.5</ns:v><w>2020-01-01</w></ns:row><?pi x?><ns:row/></ns:r>"#,
     "<r>\n  <row><l>1</l><l>2</l><s><t>x</t></s></row>\n  <row><l>3</l></row>\n</r>",
+    r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="row" type="T" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element><xs:complexType name="T"><xs:complexContent><xs:extension base="B"><xs:choice maxOccurs="2"><xs:element name="a" type="xs:int"/><xs:group ref="G"/></xs:choice><xs:attributeGroup ref="AG"/></xs:extension></xs:complexContent></xs:complexType><xs:complexType name="B"><xs:simpleContent><xs:extension base="D"><xs:attribute name="k"/></xs:extension></xs:simpleContent></xs:complexType><xs:simpleType name="D"><xs:restriction base="xs:decimal"><xs:totalDigits value="5"/><xs:fractionDigits value="2"/></xs:restriction></xs:simpleType><xs:group name="G"><xs:sequence><xs:element ref="r"/><xs:element name="t" type="T"/></xs:sequence></xs:group><xs:attributeGroup name="AG"><xs:attribute ref="k"/></xs:attributeGroup></xs:schema>"#,
+    "<r><v>-12.50</v><v>+1e3</v><v>2024-02-29T23:59:60.5+14:00</v><v>12:00:00</v><v>NaN</v><v>0x1F</v></r>",
 ];
 
 const PATHS: &[&str] =
@@ -129,7 +133,39 @@ fn split_pieces(doc: &[u8], selector: &RecordSelector, step: usize) -> Result<Ve
     }
 }
 
+/// The text parsers, on any bytes.
+fn exercise_values(text: &[u8]) {
+    let _ = InferTypes::default().classify(text);
+    let _ = InferTypes { prefer_decimal: true, ..InferTypes::default() }.classify(text);
+    let _ = values::parse_f64(text);
+    let _ = values::parse_i128(text);
+    let _ = values::parse_u128(text);
+    let _ = values::parse_date(text);
+    let _ = values::parse_time(text);
+    let _ = values::parse_timestamp(text);
+    for scale in [0, 2, 37] {
+        let _ = values::parse_decimal(text, 38, scale);
+    }
+    let _ = escape::unescape(text, None);
+    let _ = escape::unescape_attribute(text, None);
+    let _ = EntityMap::from_doctype(text);
+    if let Ok(text) = std::str::from_utf8(text) {
+        if let Ok(format) = StrpFormat::parse_format(text) {
+            let _ = format.parse(b"2024-01-31 12:34:56");
+        }
+        let _ = XPath::compile(text);
+        let _ = RecordSelector::parse(text);
+    }
+    let _ = StrpFormat::parse_format("%Y-%m-%d %H:%M:%S%z").map(|f| f.parse(text));
+}
+
 fn exercise(doc: &[u8], rng: &mut Rng) {
+    for tag in [None, Some("row"), Some("t")] {
+        let _ = xsd::schema_columns(doc, tag, &MappingOptions::default()).map(|c| xsd::SchemaType::Struct(c).to_sql());
+    }
+    let start = rng.below(doc.len());
+    let end = start + rng.below(doc.len().saturating_sub(start) + 1).min(doc.len() - start);
+    exercise_values(&doc[start..end]);
     let mut tokenizer = Tokenizer::new(doc);
     while let Ok(Some(_)) = tokenizer.next_token() {}
     for selector in

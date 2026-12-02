@@ -1,0 +1,125 @@
+# DuckDB XML extension
+
+Reads and writes XML from DuckDB, written in Rust against DuckDB's C extension API. Records are mapped to rows the way
+Spark's XML data source maps them, schemas are inferred, and large files are split and parsed by all threads.
+
+```sql
+LOAD xml;
+
+-- every child of the document element is a row; its attributes and children are columns
+FROM 'books.xml';
+FROM read_xml('feeds/*.xml.gz', row_tag = 'entry', union_by_name = true, filename = true);
+
+-- the XPath functions of Spark and Hive
+SELECT xpath_string(doc, '/order/customer/name'), xpath_int(doc, 'sum(//item/@qty)') FROM orders;
+
+COPY (FROM books) TO 'books.xml' (FORMAT xml, root_tag 'catalog', row_tag 'book');
+```
+
+## Reading
+
+`read_xml(files, ...)` reads one row per record, `read_xml_objects(files, ...)` the text of each record. Both take
+a file, a list of files or a glob, and the options of DuckDB's multi-file readers (`filename`, `union_by_name`,
+`hive_partitioning`, the `file_row_number` virtual column, ...). Files ending in `.xml`, `.xml.gz`, `.xml.zst` and
+`.xml.bz2` can be queried by name.
+
+How a record maps onto a row:
+
+| XML                                            | Column                                         |
+|------------------------------------------------|------------------------------------------------|
+| `<price>5.95</price>`                          | `price DOUBLE`                                 |
+| `<book id="bk101">`                            | `_id VARCHAR` (attributes get `attribute_prefix`) |
+| `<title lang="en">Rain</title>`                | `title STRUCT(_lang VARCHAR, _VALUE VARCHAR)`  |
+| `<tag>a</tag><tag>b</tag>`                     | `tag VARCHAR[]` (repeated elements are lists)  |
+| `<address><city>Paris</city></address>`        | `address STRUCT(city VARCHAR)`                 |
+| `<note/>`, `<note></note>`                     | NULL                                           |
+| `<![CDATA[...]]>`, `&amp;`, `&#65;`, DTD entities | text                                        |
+
+Types are inferred from a sample of records: BIGINT, HUGEINT, DOUBLE, BOOLEAN, DATE, TIMESTAMP and TIMESTAMPTZ, else
+VARCHAR. Numbers with leading zeros (`00100`) stay VARCHAR. Declared types can be any DuckDB type, including DECIMAL,
+UUID, the TIME types, BLOB, nested STRUCTs and LISTs; a VARCHAR column for an element with children holds its inner XML.
+
+| Option | Default | |
+|---|---|---|
+| `row_tag` | children of the root | The records: a tag name (`'book'`), or a path (`'/catalog/book'`, `'//book'`) |
+| `columns` | | `{'name': 'TYPE', ...}`: the columns to read, instead of inferring them |
+| `column_types` | | `{'name': 'TYPE', ...}`: types for some of the inferred columns |
+| `auto_detect` | true | Infer the schema; without it, `columns` is required |
+| `sample_size` | 20480 | Records inference reads, -1 for all |
+| `all_varchar` | false | Infer every value as VARCHAR |
+| `attribute_prefix` | `_` | Prefix of attribute columns |
+| `value_tag` | `_VALUE` | Column for the text of an element that also has attributes or children |
+| `exclude_attributes` | false | Leave attributes out |
+| `ignore_namespaces` | false | Match and name elements by their local names |
+| `trim_whitespace` | true | Trim the text of elements |
+| `null_value` | | A string (or list of strings) read as NULL |
+| `date_format`, `timestamp_format` | ISO 8601 | strptime formats for dates and timestamps |
+| `ignore_errors` | false | Skip records that are malformed or do not convert |
+| `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
+| `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
+| `maximum_record_size` | 256 MiB | Bound of a record |
+| `buffer_size` | 4 MiB | Size of the reads, and of the pieces of a file the threads take |
+| `parallel` | true | Let threads split an uncompressed file themselves (see below) |
+
+Errors name the file, the record and the byte offset:
+
+```
+Conversion Error: XML: record 2 of "rows.xml" (at byte 39): could not convert "oops" in field "a" to INTEGER.
+```
+
+### Parallel reading
+
+An uncompressed UTF-8 file is cut into `buffer_size` pieces, and each thread finds the records of its piece itself,
+starting at the first `<row_tag` in it, like Spark's and Hadoop's XML input formats do. Unlike those, every piece is
+checked against the one before it: when a piece started at a `<row_tag` that is inside a comment, a CDATA section or
+another record, the records it missed are read again, and when it produced records it should not have, the query fails
+rather than return them. That only happens when the row tag is nested in itself, where `parallel = false` reads the file
+sequentially. Compressed files, other encodings and scans of `file_row_number` are split by one thread and parsed by
+all of them.
+
+## Functions
+
+| Function | |
+|---|---|
+| `xpath(xml, path)` | The string values of the nodes an XPath 1.0 expression selects, `VARCHAR[]` |
+| `xpath_string`, `xpath_boolean`, `xpath_double`/`xpath_number`, `xpath_float`, `xpath_long`/`xpath_bigint`, `xpath_int`, `xpath_short` | The value of an expression, as in Spark and Hive (no match is 0 for the numeric ones, a non-number NULL) |
+| `xpath_exists(xml, path)`, `xpath_count(xml, path)` | Whether an expression selects anything, and how many nodes |
+| `xml_extract(xml, path)` | The selected nodes as XML, `VARCHAR[]` |
+| `xml_valid(xml)` | Whether text is a well-formed document |
+| `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`; NULL if it does not fit |
+| `schema_of_xml(xml)` | The type `read_xml` would infer for a document |
+| `to_xml(value [, row_tag])` | A value as XML, the inverse of `from_xml` |
+| `xml_to_json(xml)` | A document as JSON (`@` attributes, `#text`) |
+| `xml_escape(text)`, `xml_unescape(text)` | |
+
+XPath supports all axes but `namespace`, predicates, the operators and the XPath 1.0 function library except `id()`.
+
+## Writing
+
+`COPY ... TO 'file.xml' (FORMAT xml)` writes a row per element. Columns named with the attribute prefix are attributes,
+the value tag column is the text, the others are child elements; STRUCTs are elements, LISTs repeated elements, NULLs
+are left out. What `read_xml` reads, it writes back.
+
+| Option | Default | |
+|---|---|---|
+| `root_tag` | `ROWS` | |
+| `row_tag` | `ROW` | |
+| `attribute_prefix`, `value_tag` | `_`, `_VALUE` | |
+| `declaration` | true | Write `<?xml version="1.0" encoding="UTF-8"?>` |
+| `pretty` | true | One element per line, indented |
+| `null_value` | | Write NULLs as elements holding this text |
+| `compression` | from the file name | `none`, `gzip`, `zstd`, `bzip2` |
+| `batch_size` | 100000 | Rows rendered (and compressed) per thread at a time |
+
+## Security
+
+External entities are never resolved, and expanding the entities a document declares is bounded in depth and size
+(no "billion laughs").
+
+## Building
+
+```sh
+make release                        # DuckDB and the test runner
+cargo build --release -p xml        # the extension
+build/release/test/unittest --test-dir . "test/sql/xml/*"
+```

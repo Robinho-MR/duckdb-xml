@@ -208,8 +208,25 @@ fn exercise(doc: &[u8], rng: &mut Rng) {
         }
         if let Ok(records) = whole {
             let mut inferrer = Inferrer::new(MappingOptions::default());
-            for record in records {
-                let _ = inferrer.add_record(&record, &EntityMap::default(), 0);
+            let mut reference = Inferrer::new(MappingOptions::default());
+            let mut all_ok = true;
+            for record in &records {
+                let fast = inferrer.add_record(record, &EntityMap::default(), 0);
+                let slow = reference.add_record_reference(record, &EntityMap::default(), 0);
+                assert_eq!(fast.is_ok(), slow.is_ok(), "inference of {:?}", String::from_utf8_lossy(record));
+                all_ok &= slow.is_ok();
+            }
+            if all_ok {
+                if inferrer.record_type != reference.record_type {
+                    let _ = std::fs::write(std::env::temp_dir().join("infer_fail.xml"), doc);
+                }
+                assert!(
+                    inferrer.record_type == reference.record_type,
+                    "inference differs for {:?}: {:?} vs {:?}",
+                    String::from_utf8_lossy(doc),
+                    inferrer.record_type,
+                    reference.record_type
+                );
             }
         }
     }

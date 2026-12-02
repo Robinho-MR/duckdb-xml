@@ -576,7 +576,7 @@ impl TableFunctionCallbacks for XmlScan {
             })();
             if let Err(error) = parsed {
                 let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
-                return Err(confirm_range_error(bind_data, global_state, parallel, *range, lazy, error));
+                return Err(confirm_range_error(bind_data, global_state, parallel, *range, lazy, was_done, error));
             }
             if lazy.is_done() && !was_done {
                 let parallel = required(global_state.parallel.as_ref(), "parallel split")?;
@@ -769,13 +769,15 @@ fn confirm_range_error(
     parallel: &ParallelScan,
     range: u64,
     lazy: &mut LazyRange,
+    checked: bool,
     error: Error,
 ) -> Error {
     if lock(&global_state.failed).is_some() || error.is_interrupt() {
         return error;
     }
-    if !lazy.is_done() {
-        loop {
+    // A range is checked once it is cut into records, which the error may have stopped before, or come right after
+    if !checked {
+        while !lazy.is_done() {
             match lazy.next_start() {
                 Ok(Some(start)) => match element_end(&lazy.data, start) {
                     Ok(Some(end)) => lazy.pos = end,

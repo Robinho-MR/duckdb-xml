@@ -148,7 +148,9 @@ pub fn merge(a: XmlType, b: XmlType, value_tag: &str) -> XmlType {
     match (a, b) {
         (XmlType::Null, other) | (other, XmlType::Null) => other,
         (XmlType::List(a), XmlType::List(b)) => XmlType::List(Box::new(merge(*a, *b, value_tag))),
-        (XmlType::List(a), other) | (other, XmlType::List(a)) => XmlType::List(Box::new(merge(*a, other, value_tag))),
+        // Fields keep the order they were first seen in: `a`'s first
+        (XmlType::List(a), other) => XmlType::List(Box::new(merge(*a, other, value_tag))),
+        (other, XmlType::List(b)) => XmlType::List(Box::new(merge(other, *b, value_tag))),
         (XmlType::Struct(mut a), XmlType::Struct(b)) => {
             for (name, ty) in b.fields {
                 a.add(&name, ty, value_tag);
@@ -171,15 +173,208 @@ pub struct Inferrer {
     pub record_type: XmlType,
     pub records: usize,
     text: Vec<u8>,
+    /// How often each field occurred in the elements being read, for all of them (each from an offset).
+    counts: Vec<u32>,
+    name: String,
 }
 
 impl Inferrer {
     pub fn new(options: MappingOptions) -> Self {
-        Inferrer { options, record_type: XmlType::Null, records: 0, text: Vec::new() }
+        Inferrer {
+            options,
+            record_type: XmlType::Null,
+            records: 0,
+            text: Vec::new(),
+            counts: Vec::new(),
+            name: String::new(),
+        }
     }
 
-    /// Adds one record (the bytes of its element) to the sample.
+    /// Adds one record (the bytes of its element) to the sample. The types of a record are merged into the sample's
+    /// as they are read, so a record that turns out not to be well-formed may have added the fields before the error.
     pub fn add_record(&mut self, record: &[u8], entities: &EntityMap, base_offset: usize) -> XmlResult<()> {
+        let mut tokenizer = Tokenizer::with_offset(record, base_offset);
+        loop {
+            match tokenizer.next_token()? {
+                Some(Token::StartTag { name, attributes, self_closing }) => {
+                    let mut record_type = std::mem::replace(&mut self.record_type, XmlType::Null);
+                    let result = self.element_into(
+                        &mut record_type,
+                        &mut tokenizer,
+                        name,
+                        attributes,
+                        self_closing,
+                        entities,
+                        0,
+                    );
+                    self.record_type = record_type;
+                    self.counts.clear();
+                    self.text.clear();
+                    result?;
+                    self.records += 1;
+                    return Ok(());
+                }
+                Some(Token::Text(text)) if is_all_whitespace(text) => {}
+                Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                Some(_) => {
+                    return Err(XmlError::new(base_offset + tokenizer.position(), "a record must be an element"))
+                }
+                None => return Err(XmlError::new(base_offset, "empty record")),
+            }
+        }
+    }
+
+    /// Merges the type of an element into `target`, the type of the field it is (or of the record): what
+    /// `merge(target, type of the element)` gives, without building that type.
+    #[allow(clippy::too_many_arguments)]
+    fn element_into(
+        &mut self,
+        mut target: &mut XmlType,
+        tokenizer: &mut Tokenizer<'_>,
+        name: &[u8],
+        attributes: crate::tokenizer::Attributes<'_>,
+        self_closing: bool,
+        entities: &EntityMap,
+        depth: usize,
+    ) -> XmlResult<()> {
+        if depth > MAX_DEPTH {
+            return Err(XmlError::new(
+                tokenizer.base_offset() + tokenizer.position(),
+                "elements are nested too deeply",
+            ));
+        }
+        // Merging into a list merges into its element type
+        while let XmlType::List(inner) = target {
+            target = inner;
+        }
+        // A primitive merged with a STRUCT becomes its value tag field, after the fields of the element
+        let mut pending: Option<XmlType> = None;
+        let mut has_fields = false;
+        let counts_start = self.counts.len();
+        if !self.options.exclude_attributes && !attributes.is_empty() {
+            for attribute in attributes.iter() {
+                let attribute = attribute?;
+                if self.options.is_dropped_attribute(attribute.name) {
+                    continue;
+                }
+                let value = unescape_attribute(attribute.value, Some(entities))?;
+                let ty = self.options.classify(&value);
+                let fields = promote(target, &mut pending);
+                has_fields = true;
+                self.name.clear();
+                self.name.push_str(&self.options.attribute_prefix);
+                push_lossy(&mut self.name, self.options.element_name(attribute.name));
+                fields.add(&self.name, ty, &self.options.value_tag);
+            }
+        }
+        let mut has_text = false;
+        let text_start = self.text.len();
+        if !self_closing {
+            loop {
+                let position = tokenizer.position();
+                match tokenizer.next_token()? {
+                    Some(Token::StartTag { name: child, attributes, self_closing }) => {
+                        let fields = promote(target, &mut pending);
+                        has_fields = true;
+                        self.name.clear();
+                        push_lossy(&mut self.name, self.options.element_name(child));
+                        let index = match fields.position(&self.name) {
+                            Some(index) => index,
+                            None => {
+                                fields.add(&self.name, XmlType::Null, &self.options.value_tag);
+                                fields.fields.len() - 1
+                            }
+                        };
+                        let slot = counts_start + index;
+                        if self.counts.len() <= slot {
+                            self.counts.resize(slot + 1, 0);
+                        }
+                        self.counts[slot] += 1;
+                        let field = &mut fields.fields[index].1;
+                        let mut child_type = std::mem::replace(field, XmlType::Null);
+                        let result = self.element_into(
+                            &mut child_type,
+                            tokenizer,
+                            child,
+                            attributes,
+                            self_closing,
+                            entities,
+                            depth + 1,
+                        );
+                        if let XmlType::Struct(fields) = target {
+                            fields.fields[index].1 = child_type;
+                        }
+                        result?;
+                    }
+                    Some(Token::EndTag { name: end }) => {
+                        if end != name {
+                            return Err(XmlError::new(
+                                tokenizer.base_offset() + position,
+                                format!("end tag </{}> does not match <{}>", lossy(end), lossy(name)),
+                            ));
+                        }
+                        break;
+                    }
+                    Some(Token::Text(text)) => {
+                        if !has_text && is_all_whitespace(text) && self.options.trim_whitespace {
+                            continue;
+                        }
+                        has_text = true;
+                        unescape_into(text, Some(entities), &mut self.text)
+                            .map_err(|e| XmlError::new(tokenizer.base_offset() + position + e.offset, e.message))?;
+                    }
+                    Some(Token::CData(text)) => {
+                        has_text = true;
+                        self.text.extend_from_slice(text);
+                    }
+                    Some(Token::Comment(_) | Token::ProcessingInstruction { .. }) => {}
+                    Some(Token::Doctype(_)) => {
+                        return Err(XmlError::new(tokenizer.base_offset() + position, "DOCTYPE inside an element"))
+                    }
+                    None => {
+                        return Err(XmlError::new(
+                            tokenizer.base_offset() + position,
+                            format!("unexpected end of input inside <{}>", lossy(name)),
+                        ))
+                    }
+                }
+            }
+        }
+        let options = &self.options;
+        let text = &self.text[text_start..];
+        // Whitespace between child elements is formatting, not a value
+        let text_type =
+            if has_text && !(has_fields && is_all_whitespace(text)) { options.classify(text) } else { XmlType::Null };
+        self.text.truncate(text_start);
+        if !has_fields {
+            // A text-only (or empty) element: a primitive, or NULL
+            let merged = merge(std::mem::replace(target, XmlType::Null), text_type, &options.value_tag);
+            *target = merged;
+            return Ok(());
+        }
+        let XmlType::Struct(fields) = target else { unreachable!("an element with fields is a STRUCT") };
+        if text_type != XmlType::Null {
+            fields.add(&options.value_tag, text_type, &options.value_tag);
+        }
+        // Children repeated within the element are lists
+        for (offset, &count) in self.counts[counts_start..].iter().enumerate() {
+            if count > 1 {
+                let ty = &mut fields.fields[offset].1;
+                if !matches!(ty, XmlType::List(_)) {
+                    *ty = XmlType::List(Box::new(std::mem::replace(ty, XmlType::Null)));
+                }
+            }
+        }
+        self.counts.truncate(counts_start);
+        if let Some(primitive) = pending {
+            fields.add(&options.value_tag, primitive, &options.value_tag);
+        }
+        Ok(())
+    }
+
+    /// [`Inferrer::add_record`] as it was first written: each record's type built, then merged. For testing.
+    #[doc(hidden)]
+    pub fn add_record_reference(&mut self, record: &[u8], entities: &EntityMap, base_offset: usize) -> XmlResult<()> {
         let mut tokenizer = Tokenizer::with_offset(record, base_offset);
         loop {
             match tokenizer.next_token()? {
@@ -311,6 +506,28 @@ impl Inferrer {
             }
         }
         Ok(XmlType::Struct(fields))
+    }
+}
+
+/// Makes `target` a STRUCT, if it is not one, to add the fields of an element to: a primitive it was is added back
+/// as the value tag field once the element is read.
+fn promote<'t>(target: &'t mut XmlType, pending: &mut Option<XmlType>) -> &'t mut StructType {
+    if !matches!(target, XmlType::Struct(_)) {
+        match std::mem::replace(target, XmlType::Struct(StructType::new())) {
+            XmlType::Null => {}
+            primitive => *pending = Some(primitive),
+        }
+    }
+    match target {
+        XmlType::Struct(fields) => fields,
+        _ => unreachable!("just made a STRUCT"),
+    }
+}
+
+fn push_lossy(out: &mut String, bytes: &[u8]) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => out.push_str(text),
+        Err(_) => out.push_str(&String::from_utf8_lossy(bytes)),
     }
 }
 

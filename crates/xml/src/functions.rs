@@ -535,7 +535,7 @@ pub struct ToXmlBind {
 }
 
 /// Writes `value` as the content of an element named `name` (or as repeated elements for a list).
-fn value_xml(factory: Factory, name: &str, value: &Value, options: &MappingOptions, out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn value_xml(factory: Factory, name: &str, value: &Value, options: &MappingOptions, out: &mut Vec<u8>) -> Result<()> {
     if value.is_null() {
         return Ok(());
     }

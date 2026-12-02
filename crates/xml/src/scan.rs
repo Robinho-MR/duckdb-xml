@@ -297,7 +297,7 @@ impl TableFunctionCallbacks for XmlScan {
                     if options.ignore_errors {
                         continue;
                     }
-                    return Err(record_error(&bind_data.path, offset, batch.first_record + index as u64, error));
+                    return Err(record_error(&bind_data.path, offset, batch.first_record + index as u64 + 1, error));
                 }
             }
         }

@@ -1,0 +1,73 @@
+# name: test/sql/xml/write.test
+# description: COPY TO (FORMAT xml)
+# group: [xml]
+
+require xml
+
+statement ok
+CREATE TABLE t AS SELECT i AS _id, i * 1.5 AS v, 'a<b' || i AS s, [i, i + 1] AS l, NULL::INT AS n, DATE '2024-01-01' + i::INT AS d, {'k': i} AS st FROM range(3) t(i)
+
+statement ok
+COPY t TO '__TEST_DIR__/t.xml' (FORMAT xml, root_tag 'data', row_tag 'rec')
+
+query IIIIII
+FROM read_xml('__TEST_DIR__/t.xml')
+----
+0	0.0	a<b0	[0, 1]	2024-01-01	{'k': 0}
+1	1.5	a<b1	[1, 2]	2024-01-02	{'k': 1}
+2	3.0	a<b2	[2, 3]	2024-01-03	{'k': 2}
+
+query I
+SELECT xpath_string(content, '/data/rec[2]/@id') FROM read_text('__TEST_DIR__/t.xml')
+----
+1
+
+# NULL is left out, unless null_value is set
+query I
+SELECT xpath_count(content, '//n') FROM read_text('__TEST_DIR__/t.xml')
+----
+0
+
+statement ok
+COPY t TO '__TEST_DIR__/t_null.xml' (FORMAT xml, null_value 'NULL', pretty false, declaration false)
+
+query I
+SELECT xpath_count(content, '//n[. = "NULL"]') FROM read_text('__TEST_DIR__/t_null.xml')
+----
+3
+
+foreach ext gz zst bz2
+
+statement ok
+COPY (SELECT i, 'x' || i AS s FROM range(250000) t(i)) TO '__TEST_DIR__/big.xml.${ext}' (FORMAT xml, batch_size 10000)
+
+query III
+SELECT count(*), sum(i), max(s) FROM read_xml('__TEST_DIR__/big.xml.${ext}')
+----
+250000	31249875000	x99999
+
+endloop
+
+# a round trip of a nested file
+statement ok
+COPY (FROM read_xml('data/xml/nested.xml')) TO '__TEST_DIR__/nested.xml' (FORMAT xml)
+
+query I
+SELECT count(*) FROM (FROM read_xml('data/xml/nested.xml') EXCEPT FROM read_xml('__TEST_DIR__/nested.xml'))
+----
+0
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, row_tag 'a b')
+----
+is not an element name
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, nope 1)
+----
+unknown option
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, encoding 'latin1')
+----
+only UTF-8

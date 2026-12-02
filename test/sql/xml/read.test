@@ -1,0 +1,146 @@
+# name: test/sql/xml/read.test
+# description: read_xml schema inference, options and formats
+# group: [xml]
+
+require xml
+
+query IIIIIIIII
+FROM read_xml('data/xml/books.xml')
+----
+bk101	true	Gambardella, Matthew	XML Developer's Guide	Computer	44.95	2000-10-01	An in-depth look at creating applications with XML.	{'tag': [xml, programming]}
+bk102	false	Ralls, Kim	Midnight Rain	Fantasy	5.95	2000-12-16	A former architect battles corporate zombies & more.	{'tag': [fantasy]}
+bk103	NULL	Corets, Eva	Maeve <Ascendant>	Fantasy	5.0	2000-11-17	NULL	NULL
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('data/xml/books.xml'))
+----
+_id	VARCHAR
+_available	BOOLEAN
+author	VARCHAR
+title	VARCHAR
+genre	VARCHAR
+price	DOUBLE
+publish_date	DATE
+description	VARCHAR
+tags	STRUCT(tag VARCHAR[])
+
+# the replacement scan
+query I
+SELECT count(*) FROM 'data/xml/books.xml'
+----
+3
+
+# declared columns replace inference
+query III
+FROM read_xml('data/xml/books.xml', columns={'_id': 'VARCHAR', 'title': 'VARCHAR', 'price': 'DECIMAL(10,2)'})
+----
+bk101	XML Developer's Guide	44.95
+bk102	Midnight Rain	5.95
+bk103	Maeve <Ascendant>	5.00
+
+query I
+SELECT typeof(price) FROM read_xml('data/xml/books.xml', column_types={'price': 'DECIMAL(6,2)'}) LIMIT 1
+----
+DECIMAL(6,2)
+
+query I
+SELECT typeof(price) FROM read_xml('data/xml/books.xml', all_varchar=true) LIMIT 1
+----
+VARCHAR
+
+query I
+SELECT tag FROM read_xml('data/xml/books.xml', row_tag='tag')
+----
+xml
+programming
+fantasy
+
+query II
+SELECT "@id", author FROM read_xml('data/xml/books.xml', attribute_prefix='@') LIMIT 1
+----
+bk101	Gambardella, Matthew
+
+query I
+SELECT count(*) FROM (DESCRIBE FROM read_xml('data/xml/books.xml', exclude_attributes=true)) WHERE column_name LIKE '\_%' ESCAPE '\'
+----
+0
+
+# encodings
+query II
+SELECT _id, author FROM read_xml('data/xml/books_latin1.xml') LIMIT 1
+----
+bk101	Gambardella, Matthew
+
+query I
+SELECT count(*) FROM read_xml('data/xml/books_utf16.xml')
+----
+3
+
+# compression, detected and declared
+foreach ext gz zst bz2
+
+query II
+SELECT _id, customer.address.city FROM read_xml('data/xml/nested.xml.${ext}')
+----
+1	Paris
+2	Rome
+
+endloop
+
+query I
+SELECT count(*) FROM read_xml('data/xml/nested.xml.gz', compression='gzip')
+----
+2
+
+# row tags as paths
+query II
+FROM read_xml('data/xml/nested.xml', row_tag='/orders/order/customer/address')
+----
+Paris	75001
+Rome	00100
+
+query II
+FROM read_xml('data/xml/nested.xml', row_tag='//price')
+----
+EUR	10.5
+EUR	3.0
+USD	1.25
+
+# CDATA, timestamps and lists of structs
+query IIII
+SELECT _id, _date, note, len(items.item) FROM read_xml('data/xml/nested.xml')
+----
+1	2024-01-05 10:00:00	Leave at <door>	2
+2	2024-01-06 11:30:00	NULL	1
+
+# namespaces
+query IIII
+SELECT id, title._type, "geo:lat", "geo:long" FROM read_xml('data/xml/namespaces.xml')
+----
+1	text	52.37	4.89
+2	html	40.71	-74.0
+
+query II
+SELECT lat, long FROM read_xml('data/xml/namespaces.xml', ignore_namespaces=true)
+----
+52.37	4.89
+40.71	-74.0
+
+# mixed content and declared entities
+query III
+FROM read_xml('data/xml/mixed.xml')
+----
+en	world	Hello  from ACME Corp
+nl	NULL	Hallo
+NULL	NULL	NULL
+
+# multiple files
+query II
+SELECT count(*), count(DISTINCT filename) FROM read_xml(['data/xml/books.xml', 'data/xml/books_latin1.xml'], filename=true)
+----
+6	2
+
+query I
+SELECT max(file_row_number) FROM read_xml('data/xml/books.xml')
+----
+2

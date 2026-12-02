@@ -1,0 +1,60 @@
+# name: test/sql/xml/errors.test
+# description: malformed documents and values that do not convert
+# group: [xml]
+
+require xml
+
+statement error
+FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'})
+----
+<REGEX>:.*record 2 of.*could not convert "oops" in field "a" to INTEGER.*
+
+query II
+FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, ignore_errors=true)
+----
+1	x
+3	z
+
+# inference falls back to VARCHAR
+query I
+SELECT a FROM read_xml('data/xml/malformed.xml')
+----
+1
+oops
+3
+
+statement error
+FROM read_xml('data/xml/broken.xml')
+----
+<REGEX>:.*not well-formed.*end tag </b> does not match <a>.*
+
+query I
+FROM read_xml('data/xml/broken.xml', ignore_errors=true)
+----
+1
+3
+
+statement error
+FROM read_xml('data/xml/books.xml', sample_size=0)
+----
+sample_size must be positive
+
+statement error
+FROM read_xml('data/xml/books.xml', columns={'a': 'INT'}, column_types={'a': 'INT'})
+----
+columns and column_types cannot be combined
+
+statement error
+FROM read_xml('data/xml/books.xml', columns={'a': 'NOT_A_TYPE'})
+----
+<REGEX>:.*column "a" in columns.*
+
+statement error
+FROM read_xml('data/xml/books.xml', compression='lzma')
+----
+<REGEX>:.*compression.*
+
+statement error
+FROM read_xml('data/xml/does_not_exist.xml')
+----
+<REGEX>:.*No files found.*

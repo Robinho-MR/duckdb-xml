@@ -7,6 +7,7 @@ pub mod escape;
 pub mod infer;
 pub mod records;
 pub mod tokenizer;
+pub mod validate;
 pub mod values;
 pub mod xpath;
 pub mod xsd;

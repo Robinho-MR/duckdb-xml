@@ -50,6 +50,7 @@ const PARAMETERS: &[(&str, ParamType)] = &[
     ("wildcard_column", ParamType::Varchar),
     ("single_variant_column", ParamType::Varchar),
     ("xsd", ParamType::Varchar),
+    ("row_validation_xsd", ParamType::Varchar),
     ("encoding", ParamType::Varchar),
     ("compression", ParamType::Varchar),
     ("maximum_record_size", ParamType::BigInt),
@@ -62,6 +63,7 @@ const OBJECT_PARAMETERS: &[&str] = &[
     "row_tag",
     "ignore_namespaces",
     "ignore_errors",
+    "row_validation_xsd",
     "encoding",
     "compression",
     "maximum_record_size",
@@ -110,6 +112,8 @@ pub struct ReadOptions {
     pub column_types: Vec<(String, LogicalType)>,
     /// An XML Schema file the columns are derived from.
     pub xsd: Option<String>,
+    /// An XML Schema file records are validated against; invalid ones are bad records.
+    pub row_validation_xsd: Option<String>,
     pub auto_detect: bool,
     /// Records inference reads; `None` for all of them.
     pub sample_size: Option<usize>,
@@ -197,6 +201,7 @@ impl ReadOptions {
             columns: None,
             column_types: Vec::new(),
             xsd: None,
+            row_validation_xsd: None,
             auto_detect: true,
             sample_size: Some(DEFAULT_SAMPLE_SIZE as usize),
             ignore_errors: false,
@@ -302,6 +307,7 @@ impl ReadOptions {
                     options.mapping.single_variant_column = Some(column);
                 }
                 "xsd" => options.xsd = Some(varchar(value)?),
+                "row_validation_xsd" => options.row_validation_xsd = Some(varchar(value)?),
                 "encoding" => options.encoding = Some(varchar(value)?),
                 "compression" => options.compression = Compression::parse(&varchar(value)?)?,
                 "maximum_record_size" => options.max_record_size = non_negative(name, value.as_i64()?)?.max(1024),

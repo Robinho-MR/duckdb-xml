@@ -4,7 +4,8 @@
 //!   `xpath_long`/`xpath_bigint`, `xpath_int`, `xpath_short`, `xpath_exists`, `xpath_count`, as Spark and Hive have
 //!   them: an XPath 1.0 expression evaluated against a document;
 //! * `xml_extract(xml, path)`: the nodes an expression selects, as XML (what PostgreSQL's `xpath` returns);
-//! * `xml_valid(xml)`: whether text is a well-formed document;
+//! * `xml_valid(xml)`: whether text is a well-formed document; `xml_valid(xml, xsd)` whether it is valid against an
+//!   XML Schema, and `xml_validate(xml, xsd)` why it is not (NULL when it is);
 //! * `from_xml(xml, schema)`: parses a document into a STRUCT of the given type, as `read_xml` reads a record;
 //! * `schema_of_xml(xml)`: the type `read_xml` would infer for a document;
 //! * `xml_to_json(xml)`: a document as JSON;
@@ -465,6 +466,86 @@ impl ScalarFunctionCallbacks for UnaryFunction {
 }
 
 //===--------------------------------------------------------------------===//
+// xml_valid(xml, xsd), xml_validate(xml, xsd)
+//===--------------------------------------------------------------------===//
+
+/// Validation of documents against an XML Schema: whether they are valid, or why they are not.
+struct XsdValidation {
+    name: &'static str,
+    /// `xml_validate`: the reason a document is invalid (NULL when it is valid), rather than a boolean.
+    reason: bool,
+}
+
+struct XsdValidationLocal {
+    doc: Document,
+    /// The last schema compiled, which is usually the schema of every row.
+    xsd: Vec<u8>,
+    validator: Option<xml_format::validate::Validator>,
+}
+
+impl ScalarFunctionCallbacks for XsdValidation {
+    type BindData = ();
+    type LocalState = XsdValidationLocal;
+
+    fn bind(&self, _context: &Context, _arguments: Vec<BindArgument>) -> Result<()> {
+        Ok(())
+    }
+
+    fn init(&self, _bind: &(), _context: &Context) -> Result<XsdValidationLocal> {
+        Ok(XsdValidationLocal { doc: Document::default(), xsd: Vec::new(), validator: None })
+    }
+
+    fn exec(
+        &self,
+        _bind: &(),
+        local: &mut XsdValidationLocal,
+        _context: &Context,
+        input: ScalarInput<'_>,
+        mut result: Vector<'_>,
+    ) -> Result<()> {
+        let count = input.row_count()?;
+        let (xml_argument, xsd_argument) = (input.arg(0)?, input.arg(1)?);
+        let (texts, xsds) = (xml_argument.values::<StringT>()?, xsd_argument.values::<StringT>()?);
+        let mut outcomes = Vec::with_capacity(count);
+        for row in 0..count {
+            let (Some(text), Some(xsd)) = (texts.get(row), xsds.get(row)) else {
+                outcomes.push(None);
+                continue;
+            };
+            let validator = match &local.validator {
+                Some(validator) if local.xsd == xsd => validator,
+                _ => {
+                    let validator = xml_format::validate::Validator::new(xsd, None)
+                        .map_err(|e| invalid(format!("{}: {e}", self.name)))?;
+                    local.xsd = xsd.to_vec();
+                    local.validator.insert(validator)
+                }
+            };
+            let outcome: std::result::Result<(), String> = validator.validate(text, &mut local.doc);
+            outcomes.push(Some(outcome));
+        }
+        if self.reason {
+            let mut writer = result.string_writer(count)?;
+            for outcome in outcomes {
+                match outcome {
+                    Some(Err(reason)) => writer.write_str(&reason)?,
+                    _ => writer.write_null()?,
+                }
+            }
+        } else {
+            let mut writer = result.flat_writer::<bool>(count)?;
+            for outcome in outcomes {
+                match outcome {
+                    Some(outcome) => writer.write_value(outcome.is_ok()),
+                    None => writer.write_null()?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+//===--------------------------------------------------------------------===//
 // schema_of_xsd
 //===--------------------------------------------------------------------===//
 
@@ -829,6 +910,13 @@ pub fn register(ext: &Extension, factory: Factory) -> Result<()> {
             .param(FunctionParameter::with_type("xml", varchar()?))
             .return_type(return_type(factory)?);
         ScalarFunctionBuilder::new(name, signature, UnaryFunction { name, kind: *kind }).register(ext)?;
+    }
+    for (name, reason, return_type) in [("xml_valid", false, factory.boolean()?), ("xml_validate", true, varchar()?)] {
+        let signature = SignatureBuilder::new()
+            .param(FunctionParameter::with_type("xml", varchar()?))
+            .param(FunctionParameter::with_type("xsd", varchar()?))
+            .return_type(return_type);
+        ScalarFunctionBuilder::new(name, signature, XsdValidation { name, reason }).register(ext)?;
     }
     for with_tag in [false, true] {
         let mut signature = SignatureBuilder::new().param(FunctionParameter::with_type("xsd", varchar()?));

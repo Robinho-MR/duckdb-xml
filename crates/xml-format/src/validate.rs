@@ -1,0 +1,1471 @@
+//! Validation of elements against an XML Schema (XSD), as Spark's `rowValidationXSDPath` does for records.
+//!
+//! Supported: element and attribute declarations (by name, `type`, inline or `ref`), `minOccurs`/`maxOccurs`,
+//! `sequence`, `choice`, `all`, `group` and `any`, `attributeGroup`, `anyAttribute`, required and fixed attributes,
+//! `nillable`, mixed, empty and simple content, extensions and restrictions, the built-in simple types and the facets
+//! `enumeration`, `length`, `minLength`, `maxLength`, `minInclusive`, `maxInclusive`, `minExclusive`, `maxExclusive`,
+//! `totalDigits` and `fractionDigits`, lists and unions. Names are matched by their local part; `pattern` facets,
+//! identity constraints and `processContents` of wildcards (whose content is not checked) are not.
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use crate::dom::{Document, NodeId, NodeKind, ParseOptions};
+
+/// Bounds the nesting of declarations, which are compiled recursively, and of validated elements.
+const MAX_NESTING: usize = 128;
+/// Bounds `minOccurs` and finite `maxOccurs`, which matching repeats up to.
+const MAX_OCCURS: u32 = 1 << 20;
+/// Children beyond which content that the greedy match rejects is not matched exactly.
+const MAX_EXACT_MATCH: usize = 2048;
+const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+fn local(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+    AnySimple,
+    String,
+    NormalizedString,
+    Token,
+    /// A name or token without spaces (`NCName`, `ID`, `language`, ...).
+    NoSpace,
+    Boolean,
+    Decimal,
+    /// An integer within `[min, max]`, `None` unbounded.
+    Integer(Option<i128>, Option<i128>),
+    Float,
+    Date,
+    DateTime,
+    Time,
+    Duration,
+    GYear,
+    GYearMonth,
+    GMonth,
+    GMonthDay,
+    GDay,
+    HexBinary,
+    Base64Binary,
+}
+
+impl Builtin {
+    fn from_name(name: &str) -> Option<Builtin> {
+        use Builtin::*;
+        let int = |min: i128, max: i128| Integer(Some(min), Some(max));
+        Some(match name {
+            "anySimpleType" | "anyAtomicType" | "anyURI" | "QName" | "NOTATION" => AnySimple,
+            "string" => String,
+            "normalizedString" => NormalizedString,
+            "token" | "NMTOKENS" | "IDREFS" | "ENTITIES" => Token,
+            "Name" | "NCName" | "ID" | "IDREF" | "ENTITY" | "NMTOKEN" | "language" => NoSpace,
+            "boolean" => Boolean,
+            "decimal" => Decimal,
+            "integer" => Integer(None, None),
+            "nonNegativeInteger" => Integer(Some(0), None),
+            "positiveInteger" => Integer(Some(1), None),
+            "nonPositiveInteger" => Integer(None, Some(0)),
+            "negativeInteger" => Integer(None, Some(-1)),
+            "byte" => int(i8::MIN.into(), i8::MAX.into()),
+            "short" => int(i16::MIN.into(), i16::MAX.into()),
+            "int" => int(i32::MIN.into(), i32::MAX.into()),
+            "long" => int(i64::MIN.into(), i64::MAX.into()),
+            "unsignedByte" => int(0, u8::MAX.into()),
+            "unsignedShort" => int(0, u16::MAX.into()),
+            "unsignedInt" => int(0, u32::MAX.into()),
+            "unsignedLong" => int(0, u64::MAX.into()),
+            "float" | "double" => Float,
+            "date" => Date,
+            "dateTime" | "dateTimeStamp" => DateTime,
+            "time" => Time,
+            "duration" | "dayTimeDuration" | "yearMonthDuration" => Duration,
+            "gYear" => GYear,
+            "gYearMonth" => GYearMonth,
+            "gMonth" => GMonth,
+            "gMonthDay" => GMonthDay,
+            "gDay" => GDay,
+            "hexBinary" => HexBinary,
+            "base64Binary" => Base64Binary,
+            _ => return None,
+        })
+    }
+
+    fn is_numeric(self) -> bool {
+        matches!(self, Builtin::Decimal | Builtin::Integer(..) | Builtin::Float)
+    }
+
+    /// Whether (whitespace-normalized) `value` is in the lexical space of the type.
+    fn accepts(self, value: &str) -> bool {
+        use Builtin::*;
+        match self {
+            AnySimple | String | NormalizedString | Token => true,
+            NoSpace => !value.is_empty() && !value.contains(' '),
+            Boolean => matches!(value, "true" | "false" | "1" | "0"),
+            Decimal => is_decimal(value),
+            Integer(min, max) => {
+                let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                match value.parse::<i128>() {
+                    Ok(v) => min.is_none_or(|m| v >= m) && max.is_none_or(|m| v <= m),
+                    // Beyond 128 bits: only the unbounded sides
+                    Err(_) => {
+                        let negative = value.starts_with('-') && digits.bytes().any(|b| b != b'0');
+                        if negative {
+                            min.is_none()
+                        } else {
+                            max.is_none()
+                        }
+                    }
+                }
+            }
+            Float => matches!(value, "INF" | "+INF" | "-INF" | "NaN") || is_float(value),
+            Date => date_part(value).is_some_and(timezone),
+            DateTime => {
+                date_part(value).and_then(|rest| rest.strip_prefix('T')).and_then(time_part).is_some_and(timezone)
+            }
+            Time => time_part(value).is_some_and(timezone),
+            Duration => is_duration(value),
+            GYear => year(value).is_some_and(timezone),
+            GYearMonth => {
+                year(value).and_then(|r| r.strip_prefix('-')).and_then(|r| two(r, 1, 12)).is_some_and(timezone)
+            }
+            GMonth => value.strip_prefix("--").and_then(|r| two(r, 1, 12)).is_some_and(timezone),
+            GMonthDay => value
+                .strip_prefix("--")
+                .and_then(|r| two(r, 1, 12))
+                .and_then(|r| r.strip_prefix('-'))
+                .and_then(|r| two(r, 1, 31))
+                .is_some_and(timezone),
+            GDay => value.strip_prefix("---").and_then(|r| two(r, 1, 31)).is_some_and(timezone),
+            HexBinary => value.len().is_multiple_of(2) && value.bytes().all(|b| b.is_ascii_hexdigit()),
+            Base64Binary => is_base64(value),
+        }
+    }
+}
+
+fn is_decimal(value: &str) -> bool {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (integer, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    (!integer.is_empty() || !fraction.is_empty())
+        && integer.bytes().all(|b| b.is_ascii_digit())
+        && fraction.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_float(value: &str) -> bool {
+    let (mantissa, exponent) = match value.find(['e', 'E']) {
+        Some(e) => (&value[..e], Some(&value[e + 1..])),
+        None => (value, None),
+    };
+    is_decimal(mantissa)
+        && exponent.is_none_or(|e| {
+            let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Two digits in `[min, max]`, then the rest.
+fn two(text: &str, min: u32, max: u32) -> Option<&str> {
+    let digits = text.get(..2)?;
+    let value: u32 = digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())??;
+    (min..=max).contains(&value).then(|| &text[2..])
+}
+
+/// A year: an optional `-`, then four or more digits (no leading zero beyond four).
+fn year(text: &str) -> Option<&str> {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let length = unsigned.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (length >= 4 && (length == 4 || !unsigned.starts_with('0'))).then(|| &unsigned[length..])
+}
+
+fn date_part(text: &str) -> Option<&str> {
+    let rest = year(text)?.strip_prefix('-')?;
+    let rest = two(rest, 1, 12)?.strip_prefix('-')?;
+    two(rest, 1, 31)
+}
+
+fn time_part(text: &str) -> Option<&str> {
+    let rest = two(text, 0, 24)?.strip_prefix(':')?;
+    let rest = two(rest, 0, 59)?.strip_prefix(':')?;
+    let rest = two(rest, 0, 60)?;
+    match rest.strip_prefix('.') {
+        Some(fraction) => {
+            let length = fraction.bytes().take_while(|b| b.is_ascii_digit()).count();
+            (length > 0).then(|| &fraction[length..])
+        }
+        None => Some(rest),
+    }
+}
+
+/// Nothing, `Z`, or `±hh:mm`.
+fn timezone(text: &str) -> bool {
+    match text.as_bytes().first() {
+        None => true,
+        Some(b'Z') => text.len() == 1,
+        Some(b'+' | b'-') => two(&text[1..], 0, 14)
+            .and_then(|r| r.strip_prefix(':'))
+            .and_then(|r| two(r, 0, 59))
+            .is_some_and(str::is_empty),
+        _ => false,
+    }
+}
+
+/// `-?P(nY)?(nM)?(nD)?(T(nH)?(nM)?(n(.n)?S)?)?`, with at least one part.
+fn is_duration(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('-').unwrap_or(value).strip_prefix('P') else { return false };
+    let (date, time) = match rest.split_once('T') {
+        Some((date, time)) => (date, Some(time)),
+        None => (rest, None),
+    };
+    let parts = |mut text: &str, units: &[u8], seconds: bool| -> Option<usize> {
+        let mut count = 0;
+        let mut next_unit = 0;
+        while !text.is_empty() {
+            let length = text.bytes().take_while(|b| b.is_ascii_digit() || (seconds && *b == b'.')).count();
+            let unit = *text.as_bytes().get(length)?;
+            let position = units[next_unit..].iter().position(|&u| u == unit)? + next_unit;
+            let number = &text[..length];
+            if number.is_empty() || (number.contains('.') && unit != b'S') || !is_decimal(number) {
+                return None;
+            }
+            next_unit = position + 1;
+            count += 1;
+            text = &text[length + 1..];
+        }
+        Some(count)
+    };
+    let Some(date_parts) = parts(date, b"YMD", false) else { return false };
+    match time {
+        Some(time) => parts(time, b"HMS", true).is_some_and(|n| n > 0),
+        None => date_parts > 0,
+    }
+}
+
+fn is_base64(value: &str) -> bool {
+    let bytes: Vec<u8> = value.bytes().filter(|b| *b != b' ').collect();
+    let data = bytes.iter().rposition(|&b| b != b'=').map_or(0, |p| p + 1);
+    bytes.len().is_multiple_of(4)
+        && bytes.len() - data <= 2
+        && bytes[..data].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+}
+
+/// The facets of one restriction step.
+#[derive(Debug, Clone, Default)]
+struct Facets {
+    enumeration: Vec<String>,
+    length: Option<usize>,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    min_inclusive: Option<String>,
+    max_inclusive: Option<String>,
+    min_exclusive: Option<String>,
+    max_exclusive: Option<String>,
+    total_digits: Option<usize>,
+    fraction_digits: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum SimpleKind {
+    Atomic(Builtin),
+    List(Box<SimpleType>),
+    Union(Vec<SimpleType>),
+}
+
+#[derive(Debug, Clone)]
+struct SimpleType {
+    kind: SimpleKind,
+    /// The facets of every restriction, from the base down; a value must satisfy all.
+    facets: Vec<Facets>,
+}
+
+impl SimpleType {
+    fn any() -> SimpleType {
+        SimpleType { kind: SimpleKind::Atomic(Builtin::AnySimple), facets: Vec::new() }
+    }
+
+    fn primitive(&self) -> Option<Builtin> {
+        match &self.kind {
+            SimpleKind::Atomic(builtin) => Some(*builtin),
+            _ => None,
+        }
+    }
+
+    /// The value of text after the whitespace handling of the type: kept, replaced by spaces, or collapsed.
+    fn normalized<'t>(&self, raw: &'t str) -> Cow<'t, str> {
+        let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+        match self.primitive() {
+            Some(Builtin::String) | Some(Builtin::AnySimple) => Cow::Borrowed(raw),
+            Some(Builtin::NormalizedString) if raw.contains(['\t', '\n', '\r']) => {
+                Cow::Owned(raw.replace(['\t', '\n', '\r'], " "))
+            }
+            Some(Builtin::NormalizedString) => Cow::Borrowed(raw),
+            _ => {
+                let trimmed = raw.trim_matches(is_space);
+                if trimmed.contains(['\t', '\n', '\r']) || trimmed.contains("  ") {
+                    Cow::Owned(trimmed.split(is_space).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "))
+                } else {
+                    Cow::Borrowed(trimmed)
+                }
+            }
+        }
+    }
+
+    /// Checks `raw` text; the error says why it does not fit.
+    fn check(&self, raw: &str) -> Result<(), String> {
+        let value = self.normalized(raw);
+        let value = value.as_ref();
+        match &self.kind {
+            SimpleKind::Atomic(builtin) => {
+                if !builtin.accepts(value) {
+                    return Err("is not a valid value of its type".into());
+                }
+            }
+            SimpleKind::List(item) => {
+                for part in value.split(' ').filter(|p| !p.is_empty()) {
+                    item.check(part)?;
+                }
+            }
+            SimpleKind::Union(members) => {
+                if !members.iter().any(|m| m.check(value).is_ok()) {
+                    return Err("is not a valid value of any type of its union".into());
+                }
+            }
+        }
+        for facets in &self.facets {
+            self.check_facets(facets, value)?;
+        }
+        Ok(())
+    }
+
+    fn check_facets(&self, facets: &Facets, value: &str) -> Result<(), String> {
+        if !facets.enumeration.is_empty() && !facets.enumeration.iter().any(|e| self.equal(e, value)) {
+            return Err("is not one of the values its type enumerates".into());
+        }
+        let length = match &self.kind {
+            SimpleKind::List(_) => value.split(' ').filter(|p| !p.is_empty()).count(),
+            SimpleKind::Atomic(Builtin::HexBinary) => value.len() / 2,
+            SimpleKind::Atomic(Builtin::Base64Binary) => {
+                let data: Vec<u8> = value.bytes().filter(|b| *b != b' ').collect();
+                data.len() / 4 * 3 - data.iter().rev().take_while(|b| **b == b'=').count()
+            }
+            _ => value.chars().count(),
+        };
+        if facets.length.is_some_and(|l| length != l) {
+            return Err(format!("does not have length {}", facets.length.unwrap_or_default()));
+        }
+        if facets.min_length.is_some_and(|l| length < l) {
+            return Err(format!("is shorter than {}", facets.min_length.unwrap_or_default()));
+        }
+        if facets.max_length.is_some_and(|l| length > l) {
+            return Err(format!("is longer than {}", facets.max_length.unwrap_or_default()));
+        }
+        use std::cmp::Ordering::*;
+        let bounds = [
+            (&facets.min_inclusive, [Greater, Equal], "is below the minimum"),
+            (&facets.max_inclusive, [Less, Equal], "is above the maximum"),
+            (&facets.min_exclusive, [Greater, Greater], "is not above the exclusive minimum"),
+            (&facets.max_exclusive, [Less, Less], "is not below the exclusive maximum"),
+        ];
+        for (bound, allowed, message) in bounds {
+            if let Some(bound) = bound {
+                match self.compare(value, bound) {
+                    Some(order) if allowed.contains(&order) => {}
+                    _ => return Err(format!("{message} {bound}")),
+                }
+            }
+        }
+        if facets.total_digits.is_some() || facets.fraction_digits.is_some() {
+            let digits = value.trim_start_matches(['+', '-']);
+            let (integer, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+            let integer = integer.trim_start_matches('0');
+            let fraction = fraction.trim_end_matches('0');
+            if facets.total_digits.is_some_and(|t| integer.len() + fraction.len() > t) {
+                return Err(format!("has more than {} digits", facets.total_digits.unwrap_or_default()));
+            }
+            if facets.fraction_digits.is_some_and(|f| fraction.len() > f) {
+                return Err(format!("has more than {} fraction digits", facets.fraction_digits.unwrap_or_default()));
+            }
+        }
+        Ok(())
+    }
+
+    fn equal(&self, a: &str, b: &str) -> bool {
+        a == b
+            || (self.primitive().is_some_and(Builtin::is_numeric)
+                && self.compare(a, b) == Some(std::cmp::Ordering::Equal))
+    }
+
+    /// Orders values: numbers by value, dates and times by their text (as ISO 8601 orders them).
+    fn compare(&self, a: &str, b: &str) -> Option<std::cmp::Ordering> {
+        match self.primitive() {
+            Some(builtin) if builtin.is_numeric() => {
+                let parse = |text: &str| match text {
+                    "INF" | "+INF" => Some(f64::INFINITY),
+                    "-INF" => Some(f64::NEG_INFINITY),
+                    _ => text.parse::<f64>().ok(),
+                };
+                if let (Builtin::Integer(..), Ok(x), Ok(y)) = (builtin, a.parse::<i128>(), b.trim().parse::<i128>()) {
+                    return Some(x.cmp(&y));
+                }
+                parse(a)?.partial_cmp(&parse(b.trim())?)
+            }
+            _ => Some(a.cmp(b.trim())),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AttributeDecl {
+    name: String,
+    ty: SimpleType,
+    required: bool,
+    fixed: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Content {
+    Empty,
+    Simple(SimpleType),
+    Elements(Particle),
+}
+
+#[derive(Debug, Clone)]
+struct ComplexType {
+    attributes: Vec<AttributeDecl>,
+    any_attribute: bool,
+    content: Content,
+    mixed: bool,
+}
+
+#[derive(Debug, Clone)]
+enum TypeDef {
+    /// `anyType`, or no type: any content.
+    Any,
+    Simple(SimpleType),
+    Complex(ComplexType),
+}
+
+type TypeId = usize;
+
+#[derive(Debug, Clone)]
+struct ElementDecl {
+    name: String,
+    ty: TypeId,
+    nillable: bool,
+    fixed: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Term {
+    Element(Box<ElementDecl>),
+    Sequence(Vec<Particle>),
+    Choice(Vec<Particle>),
+    All(Vec<Particle>),
+    Any,
+}
+
+#[derive(Debug, Clone)]
+struct Particle {
+    term: Term,
+    min: u32,
+    max: u32,
+}
+
+/// A compiled schema, for validating elements.
+#[derive(Debug, Clone)]
+pub struct Validator {
+    types: Vec<TypeDef>,
+    /// The declarations elements are validated against, by local name.
+    roots: HashMap<String, ElementDecl>,
+    /// The declaration of the row tag, which records are validated against.
+    row: Option<ElementDecl>,
+}
+
+/// The schema document, while it is compiled.
+struct Compiler<'d> {
+    doc: &'d Document,
+    elements: HashMap<&'d str, NodeId>,
+    complex_types: HashMap<&'d str, NodeId>,
+    simple_types: HashMap<&'d str, NodeId>,
+    groups: HashMap<&'d str, NodeId>,
+    attribute_groups: HashMap<&'d str, NodeId>,
+    attributes: HashMap<&'d str, NodeId>,
+    types: Vec<TypeDef>,
+    /// Compiled complex types (and element declarations with inline ones), by their node.
+    compiled: HashMap<NodeId, TypeId>,
+    /// The types still being compiled: a base that is one of them is a circular definition.
+    pending: Vec<NodeId>,
+    depth: usize,
+}
+
+fn occurs(doc: &Document, id: NodeId) -> (u32, u32) {
+    let parse =
+        |name: &str| doc.attribute(id, name).map(|v| v.trim().parse::<u64>().map(|n| n.min(MAX_OCCURS.into()) as u32));
+    let min = match parse("minOccurs") {
+        Some(Ok(n)) => n,
+        _ => 1,
+    };
+    let max = match doc.attribute(id, "maxOccurs").map(str::trim) {
+        Some("unbounded") => u32::MAX,
+        _ => match parse("maxOccurs") {
+            Some(Ok(n)) => n,
+            _ => 1,
+        },
+    };
+    (min, max.max(min))
+}
+
+impl<'d> Compiler<'d> {
+    fn elements_of(&self, id: NodeId) -> impl Iterator<Item = NodeId> + 'd {
+        let doc = self.doc;
+        doc.children(id).filter(move |&c| doc.kind(c) == NodeKind::Element)
+    }
+
+    fn child(&self, id: NodeId, name: &str) -> Option<NodeId> {
+        self.elements_of(id).find(|&c| self.doc.local_name(c) == name)
+    }
+
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err(format!("the XSD nests declarations more than {MAX_NESTING} deep"));
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, ty: TypeDef) -> TypeId {
+        self.types.push(ty);
+        self.types.len() - 1
+    }
+
+    fn element_decl(&mut self, id: NodeId) -> Result<ElementDecl, String> {
+        let doc = self.doc;
+        let declaration = match doc.attribute(id, "ref").and_then(|r| self.elements.get(local(r))) {
+            Some(&target) => target,
+            None => id,
+        };
+        let name = doc.attribute(declaration, "name").or(doc.attribute(id, "ref").map(local)).unwrap_or("");
+        let ty = self.element_type(declaration)?;
+        Ok(ElementDecl {
+            name: local(name).to_string(),
+            ty,
+            nillable: doc.attribute(declaration, "nillable").map(str::trim) == Some("true"),
+            fixed: doc.attribute(declaration, "fixed").map(str::to_string),
+        })
+    }
+
+    fn element_type(&mut self, id: NodeId) -> Result<TypeId, String> {
+        if let Some(&ty) = self.compiled.get(&id) {
+            return Ok(ty);
+        }
+        let doc = self.doc;
+        if let Some(type_name) = doc.attribute(id, "type") {
+            return self.named_type(type_name);
+        }
+        if let Some(complex) = self.child(id, "complexType") {
+            let ty = self.complex_type(complex)?;
+            self.compiled.insert(id, ty);
+            return Ok(ty);
+        }
+        if let Some(simple) = self.child(id, "simpleType") {
+            let simple = self.simple_type(simple)?;
+            let ty = self.add(TypeDef::Simple(simple));
+            self.compiled.insert(id, ty);
+            return Ok(ty);
+        }
+        let ty = self.add(TypeDef::Any);
+        self.compiled.insert(id, ty);
+        Ok(ty)
+    }
+
+    fn named_type(&mut self, type_name: &str) -> Result<TypeId, String> {
+        let name = local(type_name);
+        if let Some(&complex) = self.complex_types.get(name) {
+            return self.complex_type(complex);
+        }
+        if let Some(&simple) = self.simple_types.get(name) {
+            if let Some(&ty) = self.compiled.get(&simple) {
+                return Ok(ty);
+            }
+            let simple_type = self.simple_type(simple)?;
+            let ty = self.add(TypeDef::Simple(simple_type));
+            self.compiled.insert(simple, ty);
+            return Ok(ty);
+        }
+        if name == "anyType" {
+            return Ok(self.add(TypeDef::Any));
+        }
+        let builtin =
+            Builtin::from_name(name).ok_or_else(|| format!("the XSD refers to an unknown type {type_name}"))?;
+        Ok(self.add(TypeDef::Simple(SimpleType { kind: SimpleKind::Atomic(builtin), facets: Vec::new() })))
+    }
+
+    /// The simple type a `type` or `base` names; complex types with simple content give that content's type.
+    fn named_simple_type(&mut self, type_name: &str) -> Result<SimpleType, String> {
+        let ty = self.named_type(type_name)?;
+        Ok(match &self.types[ty] {
+            TypeDef::Simple(simple) => simple.clone(),
+            TypeDef::Complex(ComplexType { content: Content::Simple(simple), .. }) => simple.clone(),
+            _ => SimpleType::any(),
+        })
+    }
+
+    fn simple_type(&mut self, id: NodeId) -> Result<SimpleType, String> {
+        self.enter()?;
+        let result = self.simple_type_of(id);
+        self.depth -= 1;
+        result
+    }
+
+    fn simple_type_of(&mut self, id: NodeId) -> Result<SimpleType, String> {
+        let doc = self.doc;
+        if self.pending.contains(&id) {
+            return Err("the XSD defines a simple type in terms of itself".into());
+        }
+        self.pending.push(id);
+        let result = (|| {
+            for child in self.elements_of(id) {
+                match doc.local_name(child) {
+                    "restriction" => return self.restriction(child),
+                    "list" => {
+                        let item = match doc.attribute(child, "itemType") {
+                            Some(item) => self.named_simple_type(item)?,
+                            None => match self.child(child, "simpleType") {
+                                Some(inline) => self.simple_type(inline)?,
+                                None => SimpleType::any(),
+                            },
+                        };
+                        return Ok(SimpleType { kind: SimpleKind::List(Box::new(item)), facets: Vec::new() });
+                    }
+                    "union" => {
+                        let mut members = Vec::new();
+                        for name in doc.attribute(child, "memberTypes").unwrap_or("").split_ascii_whitespace() {
+                            members.push(self.named_simple_type(name)?);
+                        }
+                        for inline in self.elements_of(child).filter(|&c| doc.local_name(c) == "simpleType") {
+                            members.push(self.simple_type(inline)?);
+                        }
+                        return Ok(SimpleType { kind: SimpleKind::Union(members), facets: Vec::new() });
+                    }
+                    _ => {}
+                }
+            }
+            Ok(SimpleType::any())
+        })();
+        self.pending.pop();
+        result
+    }
+
+    /// A restriction of a simple type: its base, with the facets of the restriction.
+    fn restriction(&mut self, id: NodeId) -> Result<SimpleType, String> {
+        let doc = self.doc;
+        let mut base = match doc.attribute(id, "base") {
+            Some(base) => self.named_simple_type(base)?,
+            None => match self.child(id, "simpleType") {
+                Some(inline) => self.simple_type(inline)?,
+                None => SimpleType::any(),
+            },
+        };
+        let mut facets = Facets::default();
+        let mut any = false;
+        for facet in self.elements_of(id) {
+            let Some(value) = doc.attribute(facet, "value") else { continue };
+            let number = || value.trim().parse::<usize>().ok();
+            let text = || Some(value.trim().to_string());
+            any = true;
+            match doc.local_name(facet) {
+                "enumeration" => facets.enumeration.push(value.split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
+                "length" => facets.length = number(),
+                "minLength" => facets.min_length = number(),
+                "maxLength" => facets.max_length = number(),
+                "minInclusive" => facets.min_inclusive = text(),
+                "maxInclusive" => facets.max_inclusive = text(),
+                "minExclusive" => facets.min_exclusive = text(),
+                "maxExclusive" => facets.max_exclusive = text(),
+                "totalDigits" => facets.total_digits = number(),
+                "fractionDigits" => facets.fraction_digits = number(),
+                _ => any = !facets.enumeration.is_empty(),
+            }
+        }
+        if any {
+            base.facets.push(facets);
+        }
+        Ok(base)
+    }
+
+    fn complex_type(&mut self, id: NodeId) -> Result<TypeId, String> {
+        if let Some(&ty) = self.compiled.get(&id) {
+            return Ok(ty);
+        }
+        self.enter()?;
+        // Registered before its content is compiled, so that elements of their own type refer to it
+        let ty = self.add(TypeDef::Any);
+        self.compiled.insert(id, ty);
+        self.pending.push(id);
+        let result = self.complex_type_of(id);
+        self.pending.pop();
+        self.depth -= 1;
+        self.types[ty] = TypeDef::Complex(result?);
+        Ok(ty)
+    }
+
+    /// The complex type a `base` names, when it is one that is fully compiled.
+    fn complex_base(&mut self, base: &str) -> Result<Option<ComplexType>, String> {
+        if let Some(&node) = self.complex_types.get(local(base)) {
+            if self.pending.contains(&node) {
+                return Err("the XSD derives a complex type from itself".into());
+            }
+        }
+        let ty = self.named_type(base)?;
+        Ok(match &self.types[ty] {
+            TypeDef::Complex(complex) => Some(complex.clone()),
+            _ => None,
+        })
+    }
+
+    fn complex_type_of(&mut self, id: NodeId) -> Result<ComplexType, String> {
+        let doc = self.doc;
+        let is_true = |node: NodeId| doc.attribute(node, "mixed").map(str::trim) == Some("true");
+        let mut complex =
+            ComplexType { attributes: Vec::new(), any_attribute: false, content: Content::Empty, mixed: is_true(id) };
+        let mut particle = None;
+        for child in self.elements_of(id) {
+            match doc.local_name(child) {
+                "simpleContent" => {
+                    for derivation in self.elements_of(child) {
+                        let kind = doc.local_name(derivation);
+                        if kind != "extension" && kind != "restriction" {
+                            continue;
+                        }
+                        let base = doc.attribute(derivation, "base").unwrap_or("anySimpleType");
+                        if let Some(base_type) = self.complex_base(base)? {
+                            complex.attributes = base_type.attributes;
+                            complex.any_attribute = base_type.any_attribute;
+                        }
+                        let simple = if kind == "restriction" {
+                            self.restriction(derivation)?
+                        } else {
+                            self.named_simple_type(base)?
+                        };
+                        complex.content = Content::Simple(simple);
+                        self.attributes_of(derivation, &mut complex)?;
+                    }
+                }
+                "complexContent" => {
+                    complex.mixed |= is_true(child);
+                    for derivation in self.elements_of(child) {
+                        let kind = doc.local_name(derivation);
+                        if kind != "extension" && kind != "restriction" {
+                            continue;
+                        }
+                        let base = doc.attribute(derivation, "base").unwrap_or("anyType");
+                        let base_type = self.complex_base(base)?;
+                        if let Some(base_type) = &base_type {
+                            complex.attributes = base_type.attributes.clone();
+                            complex.any_attribute = base_type.any_attribute;
+                        }
+                        self.attributes_of(derivation, &mut complex)?;
+                        let own = self.particle_of(derivation)?;
+                        particle = match (kind, base_type.map(|b| b.content)) {
+                            ("extension", Some(Content::Elements(base))) => Some(match own {
+                                Some(own) => Particle { term: Term::Sequence(vec![base, own]), min: 1, max: 1 },
+                                None => base,
+                            }),
+                            ("extension", None) if local(base) == "anyType" && own.is_none() => {
+                                return Ok(ComplexType {
+                                    content: Content::Elements(any_content()),
+                                    mixed: true,
+                                    any_attribute: true,
+                                    ..complex
+                                });
+                            }
+                            _ => own,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.attributes_of(id, &mut complex)?;
+        if let Some(own) = self.particle_of(id)? {
+            particle = Some(own);
+        }
+        if let Some(particle) = particle {
+            complex.content = Content::Elements(particle);
+        }
+        Ok(complex)
+    }
+
+    /// The model group of a complex type or derivation, if it has one.
+    fn particle_of(&mut self, id: NodeId) -> Result<Option<Particle>, String> {
+        let groups: Vec<NodeId> = self
+            .elements_of(id)
+            .filter(|&c| matches!(self.doc.local_name(c), "sequence" | "choice" | "all" | "group"))
+            .collect();
+        match groups.first() {
+            Some(&group) => Ok(Some(self.particle(group)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn particle(&mut self, id: NodeId) -> Result<Particle, String> {
+        self.enter()?;
+        let result = self.particle_inner(id);
+        self.depth -= 1;
+        result
+    }
+
+    fn particle_inner(&mut self, id: NodeId) -> Result<Particle, String> {
+        let doc = self.doc;
+        let (min, max) = occurs(doc, id);
+        let term = match doc.local_name(id) {
+            "element" => Term::Element(Box::new(self.element_decl(id)?)),
+            "any" => Term::Any,
+            "group" => {
+                let group = match doc.attribute(id, "ref") {
+                    Some(r) => {
+                        *self.groups.get(local(r)).ok_or_else(|| format!("the XSD refers to an unknown group {r}"))?
+                    }
+                    None => id,
+                };
+                if self.pending.contains(&group) {
+                    return Err("the XSD defines a group in terms of itself".into());
+                }
+                self.pending.push(group);
+                let inner = self.particle_of(group);
+                self.pending.pop();
+                let Some(inner) = inner? else { return Ok(Particle { term: Term::Sequence(Vec::new()), min, max }) };
+                return Ok(Particle { term: Term::Sequence(vec![inner]), min, max });
+            }
+            kind => {
+                let mut particles = Vec::new();
+                for child in self.elements_of(id) {
+                    if matches!(doc.local_name(child), "element" | "any" | "group" | "sequence" | "choice" | "all") {
+                        particles.push(self.particle(child)?);
+                    }
+                }
+                match kind {
+                    "choice" => Term::Choice(particles),
+                    "all" => Term::All(particles),
+                    _ => Term::Sequence(particles),
+                }
+            }
+        };
+        Ok(Particle { term, min, max })
+    }
+
+    fn attributes_of(&mut self, id: NodeId, complex: &mut ComplexType) -> Result<(), String> {
+        let doc = self.doc;
+        for child in self.elements_of(id) {
+            match doc.local_name(child) {
+                "attribute" => {
+                    let declaration = match doc.attribute(child, "ref") {
+                        Some(r) => self.attributes.get(local(r)).copied().unwrap_or(child),
+                        None => child,
+                    };
+                    let Some(name) = doc.attribute(declaration, "name").or(doc.attribute(child, "ref").map(local))
+                    else {
+                        continue;
+                    };
+                    let name = local(name).to_string();
+                    complex.attributes.retain(|a| a.name != name);
+                    let usage = doc.attribute(child, "use").map(str::trim);
+                    if usage == Some("prohibited") {
+                        continue;
+                    }
+                    let ty = match doc.attribute(declaration, "type") {
+                        Some(t) => self.named_simple_type(t)?,
+                        None => match self.child(declaration, "simpleType") {
+                            Some(simple) => self.simple_type(simple)?,
+                            None => SimpleType::any(),
+                        },
+                    };
+                    let fixed =
+                        doc.attribute(child, "fixed").or(doc.attribute(declaration, "fixed")).map(str::to_string);
+                    complex.attributes.push(AttributeDecl { name, ty, required: usage == Some("required"), fixed });
+                }
+                "attributeGroup" => {
+                    let Some(&group) = doc.attribute(child, "ref").and_then(|r| self.attribute_groups.get(local(r)))
+                    else {
+                        continue;
+                    };
+                    if self.pending.contains(&group) {
+                        return Err("the XSD defines an attribute group in terms of itself".into());
+                    }
+                    self.pending.push(group);
+                    self.enter()?;
+                    let result = self.attributes_of(group, complex);
+                    self.depth -= 1;
+                    self.pending.pop();
+                    result?;
+                }
+                "anyAttribute" => complex.any_attribute = true,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Any number of any elements.
+fn any_content() -> Particle {
+    Particle { term: Term::Any, min: 0, max: u32::MAX }
+}
+
+/// A child element being matched against a content model.
+struct Child<'a> {
+    name: &'a str,
+    /// The declaration it matched, once it did; `None` after matching for a wildcard.
+    decl: Option<&'a ElementDecl>,
+}
+
+/// Matches child elements against a content model, as sets of the positions a particle may end at.
+struct Matcher<'a, 'c> {
+    children: &'c mut [Child<'a>],
+    /// The furthest position some element matched to, for the error.
+    furthest: usize,
+}
+
+impl<'a> Matcher<'a, '_> {
+    /// Matches as many children as possible at every step, the end position if that consumes some children and
+    /// satisfies the model. Content models are deterministic, so this mostly is the match; when it fails, the
+    /// position sets decide.
+    fn greedy(&mut self, particle: &'a Particle, mut position: usize) -> Option<usize> {
+        let mut count = 0;
+        while count < particle.max {
+            match self.greedy_term(&particle.term, position) {
+                Some(end) if end > position => {
+                    position = end;
+                    count += 1;
+                }
+                // Matching nothing satisfies any number of further occurrences
+                Some(_) => return Some(position),
+                None => break,
+            }
+        }
+        (count >= particle.min).then_some(position)
+    }
+
+    fn greedy_term(&mut self, term: &'a Term, position: usize) -> Option<usize> {
+        match term {
+            Term::Element(decl) => {
+                let child = self.children.get_mut(position)?;
+                if child.name != decl.name {
+                    return None;
+                }
+                child.decl = Some(decl);
+                self.furthest = self.furthest.max(position + 1);
+                Some(position + 1)
+            }
+            Term::Any => (position < self.children.len()).then_some(position + 1),
+            Term::Sequence(particles) => {
+                particles.iter().try_fold(position, |position, particle| self.greedy(particle, position))
+            }
+            Term::Choice(particles) => {
+                let mut empty = None;
+                for particle in particles {
+                    match self.greedy(particle, position) {
+                        Some(end) if end > position => return Some(end),
+                        Some(end) => empty = Some(end),
+                        None => {}
+                    }
+                }
+                empty
+            }
+            Term::All(_) => None,
+        }
+    }
+
+    fn particle(&mut self, particle: &'a Particle, from: &[bool]) -> Vec<bool> {
+        let n = from.len();
+        let mut result = vec![false; n];
+        if particle.min == 0 {
+            result.copy_from_slice(from);
+        }
+        let mut current = from.to_vec();
+        let mut count = 0u32;
+        while count < particle.max {
+            let next = self.term(&particle.term, &current);
+            count += 1;
+            if next.iter().all(|b| !b) {
+                break;
+            }
+            let fixpoint = next == current;
+            let mut grew = false;
+            if count >= particle.min || fixpoint {
+                for (r, &x) in result.iter_mut().zip(&next) {
+                    grew |= x && !*r;
+                    *r |= x;
+                }
+                if !grew || fixpoint {
+                    break;
+                }
+            }
+            current = next;
+        }
+        result
+    }
+
+    fn term(&mut self, term: &'a Term, from: &[bool]) -> Vec<bool> {
+        let n = from.len();
+        let mut result = vec![false; n];
+        match term {
+            Term::Element(decl) => {
+                for position in (0..n - 1).filter(|&p| from[p]) {
+                    if self.children[position].name == decl.name {
+                        result[position + 1] = true;
+                        self.furthest = self.furthest.max(position + 1);
+                        self.children[position].decl.get_or_insert(decl);
+                    }
+                }
+            }
+            Term::Any => {
+                for position in (0..n - 1).filter(|&p| from[p]) {
+                    result[position + 1] = true;
+                    self.furthest = self.furthest.max(position + 1);
+                }
+            }
+            Term::Sequence(particles) => {
+                result.copy_from_slice(from);
+                for particle in particles {
+                    result = self.particle(particle, &result);
+                }
+            }
+            Term::Choice(particles) => {
+                for particle in particles {
+                    for (r, x) in result.iter_mut().zip(self.particle(particle, from)) {
+                        *r |= x;
+                    }
+                }
+            }
+            Term::All(particles) => {
+                // Every member once at most (or its maxOccurs), in any order, each its minOccurs at least
+                let start_mins = particles.iter().all(|p| p.min == 0);
+                for start in (0..n).filter(|&p| from[p]) {
+                    let mut counts = vec![0u32; particles.len()];
+                    if start_mins {
+                        result[start] = true;
+                    }
+                    let mut position = start;
+                    while position < n - 1 {
+                        let single = vec_at(n, position);
+                        let found = particles.iter().enumerate().find_map(|(i, p)| {
+                            if counts[i] >= p.max {
+                                return None;
+                            }
+                            let ends = self.term(&p.term, &single);
+                            ends.iter().rposition(|&b| b).map(|end| (i, end))
+                        });
+                        let Some((member, end)) = found else { break };
+                        if end == position {
+                            break;
+                        }
+                        counts[member] += 1;
+                        position = end;
+                        if particles.iter().zip(&counts).all(|(p, &c)| c >= p.min) {
+                            result[position] = true;
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+fn vec_at(n: usize, position: usize) -> Vec<bool> {
+    let mut v = vec![false; n];
+    v[position] = true;
+    v
+}
+
+impl Validator {
+    /// Compiles an XSD. Elements are validated against the declaration of their name, or with a `row_tag`, of that
+    /// name: a global one, else the first local one.
+    pub fn new(xsd: &[u8], row_tag: Option<&str>) -> Result<Validator, String> {
+        let doc = Document::parse(xsd, &ParseOptions { ignore_namespaces: false, keep_whitespace_text: false })
+            .map_err(|e| format!("the XSD is not well-formed: {e}"))?;
+        let root = doc.document_element();
+        if doc.local_name(root) != "schema" {
+            return Err(format!("the document element is <{}>, not <xs:schema>", doc.name(root)));
+        }
+        let mut compiler = Compiler {
+            doc: &doc,
+            elements: HashMap::new(),
+            complex_types: HashMap::new(),
+            simple_types: HashMap::new(),
+            groups: HashMap::new(),
+            attribute_groups: HashMap::new(),
+            attributes: HashMap::new(),
+            types: Vec::new(),
+            compiled: HashMap::new(),
+            pending: Vec::new(),
+            depth: 0,
+        };
+        for child in compiler.elements_of(root).collect::<Vec<_>>() {
+            let Some(name) = doc.attribute(child, "name") else { continue };
+            let map = match doc.local_name(child) {
+                "element" => &mut compiler.elements,
+                "complexType" => &mut compiler.complex_types,
+                "simpleType" => &mut compiler.simple_types,
+                "group" => &mut compiler.groups,
+                "attributeGroup" => &mut compiler.attribute_groups,
+                "attribute" => &mut compiler.attributes,
+                _ => continue,
+            };
+            map.entry(name).or_insert(child);
+        }
+        let mut roots = HashMap::new();
+        let mut row = None;
+        match row_tag.map(local) {
+            Some(tag) => {
+                let element = compiler.elements.get(tag).copied().or_else(|| {
+                    (root.0..doc.subtree_end(root)).map(NodeId).find(|&id| {
+                        doc.kind(id) == NodeKind::Element
+                            && doc.local_name(id) == "element"
+                            && doc.attribute(id, "name") == Some(tag)
+                    })
+                });
+                let element = element.ok_or_else(|| format!("the XSD declares no element <{tag}>"))?;
+                row = Some(compiler.element_decl(element)?);
+            }
+            None => {
+                let mut globals: Vec<(&str, NodeId)> = compiler.elements.iter().map(|(n, id)| (*n, *id)).collect();
+                globals.sort_by_key(|(_, id)| *id);
+                for (name, id) in globals {
+                    let decl = compiler.element_decl(id)?;
+                    roots.insert(name.to_string(), decl);
+                }
+                // Records are usually local elements, of the document element: the first declaration of each name
+                for id in (root.0..doc.subtree_end(root)).map(NodeId) {
+                    if doc.kind(id) != NodeKind::Element || doc.local_name(id) != "element" {
+                        continue;
+                    }
+                    let Some(name) = doc.attribute(id, "name") else { continue };
+                    if !roots.contains_key(name) {
+                        let decl = compiler.element_decl(id)?;
+                        roots.insert(name.to_string(), decl);
+                    }
+                }
+            }
+        }
+        Ok(Validator { types: compiler.types, roots, row })
+    }
+
+    /// Validates an XML document (a record): its document element against the declaration of its name.
+    pub fn validate(&self, xml: &[u8], scratch: &mut Document) -> Result<(), String> {
+        scratch
+            .reparse(xml, &ParseOptions { ignore_namespaces: false, keep_whitespace_text: false })
+            .map_err(|e| format!("not well-formed: {e}"))?;
+        self.validate_document(scratch)
+    }
+
+    pub fn validate_document(&self, doc: &Document) -> Result<(), String> {
+        let element = doc.document_element();
+        let name = doc.local_name(element);
+        let decl = match (&self.row, self.roots.get(name)) {
+            // With a row tag, the record is that element whatever its name
+            (Some(decl), _) | (None, Some(decl)) => decl,
+            (None, None) => return Err(format!("the XSD declares no element <{name}>")),
+        };
+        self.element(doc, element, decl, 0)
+    }
+
+    fn element(&self, doc: &Document, id: NodeId, decl: &ElementDecl, depth: usize) -> Result<(), String> {
+        let name = doc.name(id);
+        if depth > MAX_NESTING {
+            return Err(format!("<{name}> nests elements more than {MAX_NESTING} deep"));
+        }
+        let mut nil = false;
+        for index in doc.attribute_indices(id) {
+            let attribute = doc.attribute_name(index);
+            if is_xsi(doc, index) && local(attribute) == "nil" {
+                nil = doc.attribute_value(index).trim() == "true";
+                if nil && !decl.nillable {
+                    return Err(format!("<{name}> is nil, but not nillable"));
+                }
+            }
+        }
+        let ty = &self.types[decl.ty];
+        let children = || doc.children(id).filter(|&c| doc.kind(c) == NodeKind::Element);
+        if nil && (children().next().is_some() || !doc.string_value(id).trim().is_empty()) {
+            return Err(format!("<{name}> is nil, but has content"));
+        }
+        let attributes = |declared: &[AttributeDecl], any: bool| -> Result<(), String> {
+            for index in doc.attribute_indices(id) {
+                let attribute = doc.attribute_name(index);
+                if is_xsi(doc, index) || attribute.starts_with("xml:") {
+                    continue;
+                }
+                match declared.iter().find(|a| a.name == local(attribute)) {
+                    Some(a) => {
+                        let value = doc.attribute_value(index);
+                        a.ty.check(value).map_err(|e| format!("attribute {attribute} of <{name}>: \"{value}\" {e}"))?;
+                        if a.fixed.as_deref().is_some_and(|f| f.trim() != value.trim()) {
+                            return Err(format!("attribute {attribute} of <{name}> is not its fixed value"));
+                        }
+                    }
+                    None if any => {}
+                    None => return Err(format!("<{name}> has an undeclared attribute {attribute}")),
+                }
+            }
+            for a in declared.iter().filter(|a| a.required) {
+                if !doc.attribute_indices(id).any(|i| local(doc.attribute_name(i)) == a.name) {
+                    return Err(format!("<{name}> lacks the required attribute {}", a.name));
+                }
+            }
+            Ok(())
+        };
+        let simple = |simple: &SimpleType| -> Result<(), String> {
+            if let Some(child) = children().next() {
+                return Err(format!("<{name}> has simple content, but a child element <{}>", doc.name(child)));
+            }
+            if nil {
+                return Ok(());
+            }
+            let text = doc.string_value(id);
+            simple.check(&text).map_err(|e| format!("the text of <{name}> \"{}\" {e}", shorten(&text)))?;
+            if decl.fixed.as_deref().is_some_and(|f| f.trim() != text.trim()) {
+                return Err(format!("<{name}> does not have its fixed value"));
+            }
+            Ok(())
+        };
+        match ty {
+            TypeDef::Any => Ok(()),
+            TypeDef::Simple(simple_type) => {
+                attributes(&[], false)?;
+                simple(simple_type)
+            }
+            TypeDef::Complex(complex) => {
+                attributes(&complex.attributes, complex.any_attribute)?;
+                match &complex.content {
+                    Content::Simple(simple_type) => simple(simple_type),
+                    Content::Empty => {
+                        if let Some(child) = children().next() {
+                            return Err(format!(
+                                "<{name}> must be empty, but has a child element <{}>",
+                                doc.name(child)
+                            ));
+                        }
+                        if !complex.mixed && !doc.string_value(id).trim().is_empty() {
+                            return Err(format!("<{name}> must be empty, but has text"));
+                        }
+                        Ok(())
+                    }
+                    Content::Elements(particle) => {
+                        if !complex.mixed && !nil {
+                            let text = doc.children(id).find(|&c| {
+                                doc.kind(c) == NodeKind::Text
+                                    && !doc.text(c).trim_matches([' ', '\t', '\n', '\r']).is_empty()
+                            });
+                            if text.is_some() {
+                                return Err(format!("<{name}> has element-only content, but text"));
+                            }
+                        }
+                        let nodes: Vec<NodeId> = children().collect();
+                        if nil {
+                            return Ok(());
+                        }
+                        let mut matched: Vec<Child> =
+                            nodes.iter().map(|&c| Child { name: doc.local_name(c), decl: None }).collect();
+                        let n = matched.len() + 1;
+                        let mut matcher = Matcher { children: &mut matched, furthest: 0 };
+                        let ends = if matcher.greedy(particle, 0) == Some(n - 1) {
+                            vec_at(n, n - 1)
+                        } else if n > MAX_EXACT_MATCH {
+                            // Matching position sets is quadratic in the children: the greedy match decides
+                            vec![false; n]
+                        } else {
+                            matcher.children.iter_mut().for_each(|c| c.decl = None);
+                            matcher.particle(particle, &vec_at(n, 0))
+                        };
+                        let furthest = matcher.furthest;
+                        if !ends[n - 1] {
+                            return Err(match nodes.get(furthest) {
+                                Some(&child) if !ends[furthest] || furthest < n - 1 => {
+                                    format!("<{name}> has an unexpected child element <{}>", doc.name(child))
+                                }
+                                _ => format!("<{name}> lacks a required child element"),
+                            });
+                        }
+                        for (child, &node) in matched.iter().zip(&nodes) {
+                            if let Some(decl) = child.decl {
+                                self.element(doc, node, decl, depth + 1)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_xsi(doc: &Document, index: u32) -> bool {
+    let name = doc.attribute_name(index);
+    doc.attribute_namespace_uri(index) == Some(XSI_NAMESPACE) || name.starts_with("xsi:")
+}
+
+fn shorten(text: &str) -> String {
+    if text.len() <= 60 {
+        return text.to_string();
+    }
+    let mut cut = 60;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &text[..cut])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOOKS: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="genre"><xs:restriction base="xs:string">
+        <xs:enumeration value="Fiction"/><xs:enumeration value="Computer"/></xs:restriction></xs:simpleType>
+      <xs:simpleType name="price"><xs:restriction base="xs:decimal">
+        <xs:minInclusive value="0"/><xs:fractionDigits value="2"/></xs:restriction></xs:simpleType>
+      <xs:element name="book">
+        <xs:complexType>
+          <xs:sequence>
+            <xs:element name="author" type="xs:string" maxOccurs="unbounded"/>
+            <xs:element name="title"><xs:complexType><xs:simpleContent><xs:extension base="xs:string">
+              <xs:attribute name="lang" type="xs:language"/></xs:extension></xs:simpleContent></xs:complexType></xs:element>
+            <xs:element name="genre" type="genre" minOccurs="0"/>
+            <xs:choice><xs:element name="price" type="price"/><xs:element name="free" type="xs:boolean"/></xs:choice>
+            <xs:element name="published" type="xs:date" minOccurs="0" nillable="true"/>
+            <xs:element name="tags" minOccurs="0"><xs:simpleType><xs:list itemType="xs:int"/></xs:simpleType></xs:element>
+            <xs:any minOccurs="0" maxOccurs="unbounded" processContents="skip"/>
+          </xs:sequence>
+          <xs:attribute name="id" type="xs:ID" use="required"/>
+          <xs:attribute name="pages" type="xs:positiveInteger"/>
+        </xs:complexType>
+      </xs:element>
+    </xs:schema>"#;
+
+    fn check(xsd: &str, xml: &str) -> Result<(), String> {
+        let validator = Validator::new(xsd.as_bytes(), None)?;
+        validator.validate(xml.as_bytes(), &mut Document::default())
+    }
+
+    #[test]
+    fn books() {
+        let ok = |xml: &str| assert_eq!(check(BOOKS, xml), Ok(()), "{xml}");
+        let bad = |xml: &str, message: &str| {
+            let error = check(BOOKS, xml).expect_err(xml);
+            assert!(error.contains(message), "{xml}: {error}");
+        };
+        ok(r#"<book id="b1"><author>A</author><title lang="en">T</title><price>5.95</price></book>"#);
+        ok(r#"<book id="b1" pages=" 12 "><author>A</author><author>B</author><title>T</title><genre>Fiction</genre>
+              <free>true</free><published xsi:nil="true" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/>
+              <tags>1 2  3</tags><extra><x/></extra><more/></book>"#);
+        bad(r#"<book><author>A</author><title>T</title><price>1</price></book>"#, "required attribute id");
+        bad(r#"<book id="b"><title>T</title><price>1</price></book>"#, "unexpected child element <title>");
+        bad(r#"<book id="b"><author>A</author><title>T</title></book>"#, "lacks a required child");
+        bad(r#"<book id="b"><author>A</author><title>T</title><price>-1</price></book>"#, "below the minimum");
+        bad(r#"<book id="b"><author>A</author><title>T</title><price>1.005</price></book>"#, "fraction digits");
+        bad(
+            r#"<book id="b"><author>A</author><title>T</title><genre>Poetry</genre><free>1</free></book>"#,
+            "enumerates",
+        );
+        bad(r#"<book id="b" pages="0"><author>A</author><title>T</title><free>1</free></book>"#, "attribute pages");
+        bad(r#"<book id="b" x="1"><author>A</author><title>T</title><free>1</free></book>"#, "undeclared attribute x");
+        bad(r#"<book id="b"><author>A</author><title>T<b/></title><free>1</free></book>"#, "simple content");
+        bad(
+            r#"<book id="b"><author>A</author><title>T</title><free>1</free><published>2024-13-01</published></book>"#,
+            "<published>",
+        );
+        bad(r#"<book id="b"><author>A</author><title>T</title><free>1</free><tags>1 x</tags></book>"#, "<tags>");
+        bad(r#"<book id="b">text<author>A</author><title>T</title><free>1</free></book>"#, "element-only");
+        bad(r#"<magazine/>"#, "no element <magazine>");
+    }
+
+    #[test]
+    fn models() {
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:complexType name="base"><xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence>
+            <xs:attribute name="k"/></xs:complexType>
+          <xs:complexType name="node"><xs:complexContent><xs:extension base="base">
+            <xs:sequence><xs:element name="node" type="node" minOccurs="0" maxOccurs="2"/></xs:sequence>
+          </xs:extension></xs:complexContent></xs:complexType>
+          <xs:element name="node" type="node"/>
+          <xs:element name="all"><xs:complexType><xs:all>
+            <xs:element name="x" type="xs:int"/><xs:element name="y" type="xs:int" minOccurs="0"/>
+          </xs:all></xs:complexType></xs:element>
+          <xs:element name="rep"><xs:complexType><xs:sequence minOccurs="2" maxOccurs="3">
+            <xs:element name="p"/><xs:element name="q" minOccurs="0"/></xs:sequence></xs:complexType></xs:element>
+          <xs:element name="empty"><xs:complexType><xs:attribute name="v" type="xs:time" fixed="10:00:00"/></xs:complexType></xs:element>
+        </xs:schema>"#;
+        assert_eq!(
+            check(xsd, "<node k='1'><a>1</a><node><a>2</a></node><node><a>3</a><node><a>4</a></node></node></node>"),
+            Ok(())
+        );
+        assert!(check(xsd, "<node><a>1</a><node><a>x</a></node></node>").unwrap_err().contains("<a>"));
+        assert!(
+            check(xsd, "<node><a>1</a><node><a>1</a></node><node><a>1</a></node><node><a>1</a></node></node>").is_err()
+        );
+        assert_eq!(check(xsd, "<all><y>1</y><x>2</x></all>"), Ok(()));
+        assert_eq!(check(xsd, "<all><x>2</x></all>"), Ok(()));
+        assert!(check(xsd, "<all><y>1</y></all>").is_err());
+        assert!(check(xsd, "<all><x>1</x><x>2</x></all>").is_err());
+        assert_eq!(check(xsd, "<rep><p/><p/><q/></rep>"), Ok(()));
+        assert!(check(xsd, "<rep><p/></rep>").is_err());
+        assert!(check(xsd, "<rep><p/><p/><p/><p/></rep>").is_err());
+        assert_eq!(check(xsd, "<empty v='10:00:00'/>"), Ok(()));
+        assert!(check(xsd, "<empty v='11:00:00'/>").unwrap_err().contains("fixed"));
+        assert!(check(xsd, "<empty>t</empty>").unwrap_err().contains("must be empty"));
+    }
+
+    #[test]
+    fn builtins() {
+        use Builtin::*;
+        let int = Builtin::from_name("int").unwrap();
+        assert!(int.accepts("+2147483647") && !int.accepts("2147483648") && !int.accepts("1.0"));
+        assert!(Integer(None, None).accepts("123456789012345678901234567890123456789012"));
+        assert!(!Builtin::from_name("positiveInteger").unwrap().accepts("-0"));
+        assert!(Decimal.accepts("-.5") && Decimal.accepts("5.") && !Decimal.accepts(".") && !Decimal.accepts("1e3"));
+        assert!(Float.accepts("1e3") && Float.accepts("-INF") && !Float.accepts("inf"));
+        assert!(Date.accepts("2024-02-29") && Date.accepts("2024-02-29Z") && Date.accepts("-0044-03-15+01:00"));
+        assert!(!Date.accepts("2024-2-29") && !Date.accepts("24-02-29"));
+        assert!(DateTime.accepts("2024-01-02T03:04:05.123-05:00") && !DateTime.accepts("2024-01-02 03:04:05"));
+        assert!(
+            Duration.accepts("P1Y2M3DT4H5M6.5S")
+                && Duration.accepts("-PT1H")
+                && !Duration.accepts("P")
+                && !Duration.accepts("PT")
+        );
+        assert!(!Duration.accepts("P1H") && !Duration.accepts("P1M1Y"));
+        assert!(GYearMonth.accepts("2024-05") && GMonthDay.accepts("--12-25") && GDay.accepts("---01"));
+        assert!(HexBinary.accepts("0FaB") && !HexBinary.accepts("0FA"));
+        assert!(Base64Binary.accepts("SGVsbG8=") && !Base64Binary.accepts("SGVsbG8"));
+        assert!(Boolean.accepts("1") && !Boolean.accepts("TRUE"));
+    }
+
+    #[test]
+    fn bounds() {
+        let nested = format!(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r">{}{}</xs:element></xs:schema>"#,
+            "<xs:complexType><xs:sequence><xs:element name='e'>".repeat(200),
+            "</xs:element></xs:sequence></xs:complexType>".repeat(200)
+        );
+        assert!(Validator::new(nested.as_bytes(), None).unwrap_err().contains("deep"));
+        let circular = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:simpleType name="a"><xs:restriction base="b"/></xs:simpleType>
+          <xs:simpleType name="b"><xs:restriction base="a"/></xs:simpleType>
+          <xs:element name="r" type="a"/></xs:schema>"#;
+        assert!(Validator::new(circular.as_bytes(), None).is_err());
+        let any = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"/></xs:schema>"#;
+        let deep = format!("{}{}", "<r>".repeat(1000), "</r>".repeat(1000));
+        assert_eq!(check(any, &deep), Ok(()));
+        // Many children that do not match
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType>
+          <xs:sequence maxOccurs="unbounded"><xs:element name="a" minOccurs="0" maxOccurs="unbounded"/>
+          <xs:element name="b" minOccurs="0"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#;
+        let wide = format!("<r>{}<c/></r>", "<a/><b/>".repeat(50_000));
+        assert!(check(xsd, &wide).unwrap_err().contains("unexpected child element <c>"));
+        let wide = format!("<r>{}<c/></r>", "<a/><b/>".repeat(1000));
+        assert!(check(xsd, &wide).unwrap_err().contains("unexpected child element <c>"));
+    }
+}

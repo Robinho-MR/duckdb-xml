@@ -20,6 +20,8 @@ pub enum RecordError {
     Malformed(XmlError),
     /// A value does not convert to the type of its field.
     Convert { field: String, value: String, type_name: String, message: Option<String> },
+    /// The record does not match the XSD records are validated against.
+    Invalid(String),
 }
 
 impl From<XmlError> for RecordError {

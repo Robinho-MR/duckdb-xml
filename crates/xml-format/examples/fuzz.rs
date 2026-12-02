@@ -7,11 +7,21 @@ use xml_format::escape::EntityMap;
 use xml_format::infer::{Inferrer, MappingOptions};
 use xml_format::records::{RecordSelector, RecordSplitter, Split};
 use xml_format::tokenizer::Tokenizer;
+use xml_format::validate::Validator;
 use xml_format::values::{InferTypes, StrpFormat};
 use xml_format::xpath::XPath;
 use xml_format::{escape, values, xsd};
 
+const FUZZ_XSD: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="row"><xs:complexType mixed="true"><xs:sequence minOccurs="0" maxOccurs="unbounded">
+    <xs:choice><xs:element name="t" type="xs:int" maxOccurs="3"/><xs:element ref="row"/><xs:any minOccurs="0"/></xs:choice>
+    <xs:element name="a" minOccurs="0"><xs:simpleType><xs:list itemType="xs:date"/></xs:simpleType></xs:element>
+  </xs:sequence><xs:attribute name="a" type="xs:decimal"/></xs:complexType></xs:element>
+  <xs:element name="r"><xs:complexType><xs:all><xs:element name="a" minOccurs="0"/><xs:element name="b"/></xs:all></xs:complexType></xs:element>
+</xs:schema>"#;
+
 const SEEDS: &[&str] = &[
+    r#"<row a="1.5">x<t>1</t><t>2</t><row><t>3</t><a>2024-01-01 2024-02-30</a></row><z/><r><b/><a/></r></row>"#,
     r#"<?xml version="1.0"?><r><a x="1" y='2'>t<b/>&amp;&#65;</a><!-- c --><a><![CDATA[<x>]]></a></r>"#,
     r#"<!DOCTYPE r [<!ENTITY e "v&amp;"><!ENTITY f "&e;&e;">]><r><row id="1"><v>&f;</v></row><row><v>2</v></row></r>"#,
     r#"<ns:r xmlns:ns="u"><ns:row ns:a="1"><ns:v>1.5</ns:v><w>2020-01-01</w></ns:row><?pi x?><ns:row/></ns:r>"#,
@@ -170,7 +180,14 @@ fn exercise(doc: &[u8], rng: &mut Rng) {
     }
     for tag in [None, Some("row"), Some("t")] {
         let _ = xsd::schema_columns(doc, tag, &MappingOptions::default()).map(|c| xsd::SchemaType::Struct(c).to_sql());
+        if let Ok(validator) = Validator::new(doc, tag) {
+            let mut scratch = Document::default();
+            let _ = validator.validate(doc, &mut scratch);
+            let _ = validator.validate(b"<row a='1'><t>x</t><t/></row>", &mut scratch);
+        }
     }
+    let schema = Validator::new(FUZZ_XSD.as_bytes(), None).unwrap();
+    let _ = schema.validate(doc, &mut Document::default());
     let start = rng.below(doc.len());
     let end = start + rng.below(doc.len().saturating_sub(start) + 1).min(doc.len() - start);
     exercise_values(&doc[start..end]);

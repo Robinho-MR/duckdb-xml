@@ -24,8 +24,10 @@ use duckdb_ext::table_function::{
 };
 use duckdb_ext::value::Value;
 use duckdb_ext::{Error, Result};
+use xml_format::dom::Document;
 use xml_format::infer::{record_columns, Inferrer};
 use xml_format::records::element_end;
+use xml_format::validate::Validator;
 
 use crate::builder::{Builder, ConvertContext, StructBuilder};
 use crate::options::{parameters, ReadOptions};
@@ -53,6 +55,8 @@ pub struct BindData {
     options: Arc<ReadOptions>,
     /// The declared columns.
     columns: Vec<(String, LogicalType)>,
+    /// The schema of `row_validation_xsd`.
+    validator: Option<Arc<Validator>>,
 }
 
 fn open_file(context: &Context, file: &Value) -> Result<(String, Arc<File>, u64)> {
@@ -87,12 +91,25 @@ fn open_source(bind_data: &BindData, consumed: Arc<AtomicU64>) -> Result<RecordS
     ))
 }
 
+fn read_whole(context: &Context, path: &str) -> Result<Vec<u8>> {
+    let file = context.file_system()?.open_with_flags(path, &[FileFlag::Read])?;
+    let mut data = vec![0u8; file.size()? as usize];
+    file.read_at(&mut data, 0)?;
+    Ok(data)
+}
+
+/// Compiles the schema of `row_validation_xsd`.
+fn row_validator(context: &Context, options: &ReadOptions, path: &str) -> Result<Validator> {
+    let xsd = read_whole(context, path)?;
+    let row_tag = options.selector.record_name().map(|name| String::from_utf8_lossy(name).into_owned());
+    Validator::new(&xsd, row_tag.as_deref())
+        .map_err(|e| Error::invalid_input(format!("XML: row_validation_xsd \"{path}\": {e}")))
+}
+
 /// The columns an XML Schema declares for the records, with `column_types` overriding some.
 fn xsd_columns(context: &Context, bind_data: &BindData, path: &str) -> Result<Vec<(String, LogicalType)>> {
     let options = &bind_data.options;
-    let file = context.file_system()?.open_with_flags(path, &[FileFlag::Read])?;
-    let mut xsd = vec![0u8; file.size()? as usize];
-    file.read_at(&mut xsd, 0)?;
+    let xsd = read_whole(context, path)?;
     let row_tag = options.selector.record_name().map(|name| String::from_utf8_lossy(name).into_owned());
     let declared = xml_format::xsd::schema_columns(&xsd, row_tag.as_deref(), &options.mapping)
         .map_err(|e| Error::invalid_input(format!("XML: xsd \"{path}\": {e}")))?;
@@ -243,6 +260,8 @@ pub struct LocalState {
     lazy: Option<(u64, LazyRange)>,
     next_record: usize,
     builder: StructBuilder,
+    /// Scratch space for validating records.
+    validation: Document,
     /// The file row number of each output row.
     row_numbers: Vec<i64>,
     /// For each output row, the record when it could not be read (with a corrupt record column).
@@ -283,7 +302,11 @@ impl TableFunctionCallbacks for XmlScan {
         let file = required(arguments.first().and_then(|a| a.value.as_ref()), "constant file argument")?;
         let options = ReadOptions::from_arguments(factory, &arguments, self.objects)?;
         let (path, file, size) = open_file(context, file)?;
-        let mut bind_data = BindData { path, file, size, options: Arc::new(options), columns: Vec::new() };
+        let validator = match &options.row_validation_xsd {
+            Some(xsd) => Some(Arc::new(row_validator(context, &options, xsd)?)),
+            None => None,
+        };
+        let mut bind_data = BindData { path, file, size, options: Arc::new(options), columns: Vec::new(), validator };
         bind_data.columns = if self.objects {
             vec![("xml".to_string(), factory.varchar()?)]
         } else if let Some(column) = &bind_data.options.mapping.single_variant_column {
@@ -427,6 +450,7 @@ impl TableFunctionCallbacks for XmlScan {
             lazy: None,
             next_record: 0,
             builder: StructBuilder::new(&global_state.spec),
+            validation: Document::default(),
             row_numbers: Vec::new(),
             corrupt: Vec::new(),
             abandoned: global_state.parallel.as_ref().map(|p| p.abandoned.clone()),
@@ -494,7 +518,8 @@ impl TableFunctionCallbacks for XmlScan {
                             Ok(Some(len)) => {
                                 let end = start + len;
                                 let record = &lazy.data[start..end];
-                                let result = check_utf8(record, offset);
+                                let result = check_utf8(record, offset)
+                                    .and_then(|()| validate(bind_data, record, &mut local.validation));
                                 if result.is_ok() && self.objects {
                                     if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
                                         strings.push(record);
@@ -569,6 +594,7 @@ impl TableFunctionCallbacks for XmlScan {
                 let offset = batch.base_offset + start as u64;
                 let rows_before = rows.builder.len;
                 let result = check_utf8(record, offset).and_then(|()| {
+                    validate(bind_data, record, &mut local.validation)?;
                     if self.objects {
                         if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
                             strings.push(record);
@@ -876,6 +902,14 @@ fn check_utf8(record: &[u8], offset: u64) -> std::result::Result<(), RecordError
     )))
 }
 
+/// Checks a record against `row_validation_xsd`.
+fn validate(bind_data: &BindData, record: &[u8], scratch: &mut Document) -> std::result::Result<(), RecordError> {
+    match &bind_data.validator {
+        Some(validator) => validator.validate(record, scratch).map_err(RecordError::Invalid),
+        None => Ok(()),
+    }
+}
+
 fn is_corrupt_column(bind_data: &BindData, column: usize) -> bool {
     let corrupt = bind_data.options.corrupt_record_column.as_ref();
     corrupt.is_some_and(|c| c.eq_ignore_ascii_case(&bind_data.columns[column].0))
@@ -891,6 +925,10 @@ fn record_error(path: &str, offset: u64, record: Option<u64>, error: RecordError
             "XML: {record} is not well-formed: {} (at byte {}); ignore_errors = true skips such records",
             e.message,
             offset + e.offset as u64
+        )),
+        RecordError::Invalid(message) => Error::invalid_input(format!(
+            "XML: {record} (at byte {offset}) is not valid against the row_validation_xsd: {message}; \
+             ignore_errors = true skips such records"
         )),
         RecordError::Convert { field, value, type_name, message } => {
             let mut value = value;

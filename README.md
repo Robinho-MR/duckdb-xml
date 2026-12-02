@@ -44,11 +44,26 @@ With `xsd`, the columns come from an XML Schema rather than a sample: the declar
 (or, without a row tag, of the only child element of the document element) gives its attributes and child elements
 with their types, from the built-in ones (`xs:int` is INTEGER, `xs:decimal` with `totalDigits` and `fractionDigits`
 a DECIMAL of that precision, `xs:dateTime` TIMESTAMP, ...), named and inline types, `ref`s, groups and extensions.
-Repeated elements are LISTs, and types defined in terms of themselves VARCHAR. The schema is not used to validate the
-records. `column_types` can still change the type of some columns.
+Repeated elements are LISTs, and types defined in terms of themselves VARCHAR. `column_types` can still change the
+type of some columns.
 
 ```sql
 FROM read_xml('books.xml', xsd = 'books.xsd');
+```
+
+With `row_validation_xsd` (Spark's `rowValidationXSDPath`), every record is validated against an XML Schema, and one
+that is not valid is a bad record: an error, skipped with `ignore_errors`, or kept as text in the
+`corrupt_record_column`. The record is checked against the declaration of the row tag (or of its own name): its
+attributes (declared, `required`, `fixed`, of their type), its content model (`sequence`, `choice`, `all`, `group`,
+`any`, `minOccurs`/`maxOccurs`, mixed, empty and simple content, `nillable`, extensions and restrictions), and its
+values (the built-in types, lists, unions, and the facets `enumeration`, `length`, `minLength`, `maxLength`, the
+inclusive and exclusive bounds, `totalDigits` and `fractionDigits`). Names are matched by their local part; `pattern`
+facets, identity constraints and the content of wildcards are not checked. `xml_validate(xml, xsd)` says why a
+document is not valid.
+
+```sql
+SELECT * FROM read_xml('books.xml', row_validation_xsd = 'books.xsd', mode = 'PERMISSIVE');
+SELECT xml_validate(xml, (SELECT content FROM read_text('books.xsd'))) FROM read_xml_objects('books.xml');
 ```
 
 For data without a fixed shape, a VARIANT column (or STRUCT field, or list item) holds an element as a whole, and
@@ -83,6 +98,7 @@ FROM read_xml('books.xml', single_variant_column = 'book');
 | `mode` | `FAILFAST` | Spark's: `PERMISSIVE` is `corrupt_record_column = '_corrupt_record'`, `DROPMALFORMED` is `ignore_errors` |
 | `wildcard_column` | | A VARCHAR (or VARCHAR[]) column, or STRUCT field, of this name collects the child elements no other column reads, as XML (Spark's `wildcardColName`); added as VARCHAR when not declared |
 | `xsd` | | An XML Schema file to take the columns from, as Spark's `XSDToSchema` derives them (see below) |
+| `row_validation_xsd` | | An XML Schema file to validate the records against; invalid ones are bad records (see below) |
 | `single_variant_column` | | Read each record as one VARIANT column of this name, instead of inferring columns |
 | `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
@@ -120,6 +136,7 @@ handle nested row tags).
 | `xml_valid(xml)` | Whether text is a well-formed document |
 | `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`, or as a VARIANT with `'VARIANT'`; NULL if it does not fit |
 | `schema_of_xml(xml)` | The type `read_xml` would infer for a document |
+| `xml_valid(xml, xsd)`, `xml_validate(xml, xsd)` | Whether a document is valid against an XML Schema (the XSD's text), and why not (NULL when it is) |
 | `schema_of_xsd(xsd [, row_tag])` | The STRUCT type an XML Schema declares for the `row_tag` elements, for `from_xml` |
 | `to_xml(value [, row_tag])` | A value as XML, the inverse of `from_xml` |
 | `xml_to_json(xml)` | A document as JSON (`@` attributes, `#text`) |

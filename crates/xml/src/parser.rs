@@ -608,18 +608,16 @@ impl<'a> RecordParser<'a> {
         let input = tokenizer.input();
         // The common case: text, then the end tag
         if let Some(text_end) = xml_format::tokenizer::find_byte(input, content_start, b'<') {
-            if input.get(text_end + 1) == Some(&b'/') {
-                let mut probe = tokenizer.clone();
-                probe.set_position(text_end);
-                if let Ok(Some(Token::EndTag { name: end })) = probe.next_token() {
-                    if end == name {
-                        let raw = &input[content_start..text_end];
-                        let text: Cow<'_, [u8]> = xml_format::escape::unescape(raw, Some(self.entities))
-                            .map_err(|e| self.error_at(tokenizer, content_start + e.offset, e.message))?;
-                        *tokenizer = probe;
-                        return self.convert_text_or_null(field_name, spec, builder, &text);
-                    }
-                }
+            let close = text_end + 2 + name.len();
+            if input.get(text_end + 1) == Some(&b'/')
+                && input.get(text_end + 2..close) == Some(name)
+                && input.get(close) == Some(&b'>')
+            {
+                let raw = &input[content_start..text_end];
+                let text: Cow<'_, [u8]> = xml_format::escape::unescape(raw, Some(self.entities))
+                    .map_err(|e| self.error_at(tokenizer, content_start + e.offset, e.message))?;
+                tokenizer.set_position(close + 1);
+                return self.convert_text_or_null(field_name, spec, builder, &text);
             }
         }
         let text_start = self.text.len();

@@ -31,11 +31,14 @@ pub enum XmlType {
     List(Box<XmlType>),
 }
 
-/// The fields of a STRUCT, in the order they were first seen.
+/// The fields of a STRUCT, in the order they were first seen. Names that differ in case only are one field (named as
+/// first seen), as DuckDB's names are case-insensitive.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StructType {
     pub fields: Vec<(String, XmlType)>,
     index: HashMap<String, usize>,
+    /// By lowercased name.
+    folded: HashMap<String, usize>,
 }
 
 impl StructType {
@@ -45,15 +48,19 @@ impl StructType {
 
     pub fn from_fields(fields: Vec<(String, XmlType)>) -> Self {
         let index = fields.iter().enumerate().map(|(i, (name, _))| (name.clone(), i)).collect();
-        StructType { fields, index }
+        let mut folded = HashMap::new();
+        for (i, (name, _)) in fields.iter().enumerate() {
+            folded.entry(name.to_lowercase()).or_insert(i);
+        }
+        StructType { fields, index, folded }
     }
 
     pub fn get(&self, name: &str) -> Option<&XmlType> {
-        self.index.get(name).map(|&i| &self.fields[i].1)
+        self.position(name).map(|i| &self.fields[i].1)
     }
 
     pub fn position(&self, name: &str) -> Option<usize> {
-        self.index.get(name).copied()
+        self.index.get(name).copied().or_else(|| self.folded.get(&name.to_lowercase()).copied())
     }
 
     /// The position of the field `prefix` + `name`, looked for where `hint` says first (and moved past it), and then
@@ -77,13 +84,14 @@ impl StructType {
 
     /// Adds a field, merging it with an existing one of the same name.
     pub fn add(&mut self, name: &str, ty: XmlType, value_tag: &str) {
-        match self.index.get(name) {
-            Some(&i) => {
+        match self.position(name) {
+            Some(i) => {
                 let existing = std::mem::replace(&mut self.fields[i].1, XmlType::Null);
                 self.fields[i].1 = merge(existing, ty, value_tag);
             }
             None => {
                 self.index.insert(name.to_string(), self.fields.len());
+                self.folded.insert(name.to_lowercase(), self.fields.len());
                 self.fields.push((name.to_string(), ty));
             }
         }

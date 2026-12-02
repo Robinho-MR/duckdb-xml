@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<rows>
+    <row>
+        <s attr1="1">1</s>
+        <list attr2="2">2</list>
+        <list Attr2="3">3</list>
+        <List aTTr2="4">4</List>
+    </row>
+    <row>
+        <S Attr1="5">5</S>
+    </row>
+</rows>

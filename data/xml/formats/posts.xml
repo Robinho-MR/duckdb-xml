@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<posts>
+  <row Id="1" PostTypeId="1" CreationDate="2008-07-31T21:42:52.667" Score="10" Body="&lt;p&gt;How do I?&lt;/p&gt;" Tags="&lt;c#&gt;&lt;winforms&gt;" />
+  <row Id="2" PostTypeId="2" ParentId="1" CreationDate="2008-07-31T22:08:08.620" Score="3" Body="&lt;p&gt;Like this&lt;/p&gt;" />
+</posts>

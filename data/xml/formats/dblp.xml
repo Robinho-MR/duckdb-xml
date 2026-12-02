@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<!DOCTYPE dblp [ <!ENTITY uuml "&#252;"> <!ENTITY eacute "&#233;"> ]>
+<dblp>
+<article mdate="2017-05-28" key="journals/acta/Saxena96"><author>Sanjeev Saxena</author><title>Parallel Integer Sorting.</title><pages>607-619</pages><year>1996</year><volume>33</volume><journal>Acta Inf.</journal></article>
+<inproceedings mdate="2017-05-24" key="conf/x/1"><author>J&uuml;rgen M&eacute;ller</author><author>B. C</author><title>Sub<i>script</i> things</title><year>2001</year><booktitle>X</booktitle></inproceedings>
+</dblp>

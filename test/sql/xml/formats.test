@@ -1,0 +1,73 @@
+# name: test/sql/xml/formats.test
+# description: Real-world XML formats
+# group: [xml]
+
+require xml
+
+# Stack Exchange dumps: a row per element, every column an attribute
+query TTTTTT
+SELECT _Id, _CreationDate, _Score, _Body, _Tags, _ParentId FROM 'data/xml/formats/posts.xml'
+----
+1	2008-07-31 21:42:52.667	10	<p>How do I?</p>	<c#><winforms>	NULL
+2	2008-07-31 22:08:08.62	3	<p>Like this</p>	NULL	1
+
+# OpenStreetMap: records of different kinds under the root share the columns
+query TTTTT
+SELECT _id, _lat, _timestamp, tag, nd FROM 'data/xml/formats/osm.xml' WHERE _id IS NOT NULL
+----
+1	51.5	2020-01-01 00:00:00+00	[{'_k': amenity, '_v': cafe}, {'_k': name, '_v': 'Joe\'s'}]	NULL
+2	51.51	2020-01-02 00:00:00+00	NULL	NULL
+10	NULL	NULL	[{'_k': highway, '_v': residential}]	[{'_ref': 1}, {'_ref': 2}]
+
+query TT
+SELECT _id, [t._v FOR t IN tag IF t._k = 'name'] FROM read_xml('data/xml/formats/osm.xml', row_tag='node')
+----
+1	['Joe\'s']
+2	NULL
+
+# MediaWiki dumps: a default namespace, nested revisions
+query TTTTT
+SELECT title, id, redirect._title, revision.contributor.username, revision.text._VALUE FROM read_xml('data/xml/formats/wiki.xml', row_tag='page')
+----
+AccessibleComputing	10	Computer accessibility	Elli	#REDIRECT [[Computer accessibility]]
+Anarchism	12	NULL	NULL	'''Anarchism''' & more
+
+# Atom feeds: namespaced elements, repeated links
+query TTTTT
+SELECT title._VALUE, link[1]._href, len(link), updated, "media:thumbnail"._url FROM read_xml('data/xml/formats/atom.xml', row_tag='entry')
+----
+A & B	http://a/1	2	2003-12-13 18:30:02+00	t1.jpg
+C	http://a/2	1	2003-12-14 17:30:02+00	NULL
+
+query T
+SELECT thumbnail._url FROM read_xml('data/xml/formats/atom.xml', row_tag='entry', ignore_namespaces=true)
+----
+t1.jpg
+NULL
+
+# DBLP: Latin-1, DTD entities, mixed content, records of several tags
+query TTTT
+SELECT _key, author, title._VALUE, year FROM 'data/xml/formats/dblp.xml'
+----
+journals/acta/Saxena96	[Sanjeev Saxena]	Parallel Integer Sorting.	1996
+conf/x/1	[Jürgen Méller, B. C]	Sub things	2001
+
+# Excel 2003 SpreadsheetML
+query T
+SELECT [c.Data._VALUE FOR c IN Cell] FROM read_xml('data/xml/formats/sheet.xml', row_tag='Row')
+----
+[name, qty]
+[apple, 3]
+
+# SOAP: records selected by a path with prefixes
+query TT
+FROM read_xml('data/xml/formats/soap.xml', row_tag='/soap:Envelope/soap:Body/*')
+----
+1.9	Apple
+2.1	Pear
+
+query TT
+FROM read_xml('data/xml/formats/soap.xml', row_tag='//GetPriceResponse', ignore_namespaces=true)
+----
+1.9	Apple
+2.1	Pear

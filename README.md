@@ -136,6 +136,7 @@ handle nested row tags).
 | `xml_extract(xml, path)` | The selected nodes as XML, `VARCHAR[]` |
 | `xml_valid(xml)` | Whether text is a well-formed document |
 | `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`, or as a VARIANT with `'VARIANT'`; NULL if it does not fit |
+| `xml_table(xml, row_path, columns)` | SQL/XML's `XMLTABLE`: a `LIST` of `STRUCT`s, one per node `row_path` selects, for `unnest` (see below) |
 | `schema_of_xml(xml)` | The type `read_xml` would infer for a document |
 | `xml_valid(xml, xsd)`, `xml_validate(xml, xsd)` | Whether a document is valid against an XML Schema (the XSD's text), and why not (NULL when it is) |
 | `schema_of_xsd(xsd [, row_tag])` | The STRUCT type an XML Schema declares for the `row_tag` elements, for `from_xml` |
@@ -151,6 +152,24 @@ FROM orders;
 ```
 
 XPath supports all axes but `namespace`, predicates, the operators and the XPath 1.0 function library except `id()`.
+
+### xml_table
+
+`xml_table` is `XMLTABLE` as PostgreSQL, Oracle and DB2 have it. The columns are written as in PostgreSQL:
+`name type [PATH 'xpath'] [DEFAULT 'value']`, or `name FOR ORDINALITY`. Each column's XPath is evaluated with the row
+node as the context; without a `PATH` a column reads the child element of its name.
+
+```sql
+SELECT unnest(xml_table(doc, '/catalog/book',
+    'n FOR ORDINALITY, id INTEGER PATH ''@id'', title VARCHAR, tags VARCHAR[] PATH ''tag'',
+     author STRUCT(first VARCHAR, last VARCHAR), ntags INTEGER PATH ''count(tag)'''), recursive := true)
+FROM docs;
+```
+
+A path that selects nothing gives the `DEFAULT`, or NULL. A primitive column takes the string value of the one node
+selected; selecting more than one is an error, as in PostgreSQL, unless the column is a `LIST`, which takes them all.
+`STRUCT`, `MAP` and `VARIANT` columns read the selected element as `from_xml` does. `XMLTABLE` is a keyword in DuckDB's
+grammar, so the function is `xml_table` (or `"xmltable"`, quoted).
 
 ## Writing
 

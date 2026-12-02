@@ -92,7 +92,12 @@ impl EntityMap {
 /// there is nothing to replace, which is the common case.
 #[inline]
 pub fn unescape<'a>(raw: &'a [u8], entities: Option<&EntityMap>) -> XmlResult<Cow<'a, [u8]>> {
-    if memchr2(b'&', b'\r', raw).is_none() {
+    let plain = if raw.len() < 32 {
+        !raw.iter().any(|&b| b == b'&' || b == b'\r')
+    } else {
+        memchr2(b'&', b'\r', raw).is_none()
+    };
+    if plain {
         return Ok(Cow::Borrowed(raw));
     }
     let mut out = Vec::with_capacity(raw.len());

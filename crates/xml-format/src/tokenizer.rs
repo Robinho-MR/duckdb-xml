@@ -151,7 +151,7 @@ pub fn trim_whitespace(bytes: &[u8]) -> &[u8] {
 /// Strips a namespace prefix: `ns:name` is `name`.
 #[inline]
 pub fn local_name(name: &[u8]) -> &[u8] {
-    match memchr(b':', name) {
+    match name.iter().position(|&b| b == b':') {
         Some(colon) => &name[colon + 1..],
         None => name,
     }
@@ -160,7 +160,16 @@ pub fn local_name(name: &[u8]) -> &[u8] {
 /// Finds the `>` that ends a tag starting at `from`, skipping quoted attribute values.
 #[inline]
 pub fn find_tag_end(input: &[u8], from: usize) -> Option<usize> {
+    // Most tags are short: a plain loop finds their end before a vectorised search would have set up
+    let short = input.len().min(from + 32);
     let mut pos = from;
+    while pos < short {
+        match input[pos] {
+            b'>' => return Some(pos),
+            b'"' | b'\'' => break,
+            _ => pos += 1,
+        }
+    }
     loop {
         let found = memchr3(b'>', b'"', b'\'', &input[pos..])?;
         let at = pos + found;
@@ -171,6 +180,20 @@ pub fn find_tag_end(input: &[u8], from: usize) -> Option<usize> {
         let close = memchr(byte, &input[at + 1..])?;
         pos = at + 1 + close + 1;
     }
+}
+
+/// The first `byte` at or after `from`: a plain loop over the first bytes, as the target is usually close.
+#[inline]
+pub fn find_byte(input: &[u8], from: usize, byte: u8) -> Option<usize> {
+    let short = input.len().min(from + 32);
+    let mut pos = from;
+    while pos < short {
+        if input[pos] == byte {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    memchr(byte, &input[pos..]).map(|n| pos + n)
 }
 
 /// Finds the end of a `<!DOCTYPE ...>` starting at `from` (just after `<!DOCTYPE`), including an internal subset in
@@ -254,7 +277,7 @@ impl<'a> Tokenizer<'a> {
             return Ok(None);
         }
         if input[pos] != b'<' {
-            let end = memchr(b'<', &input[pos..]).map_or(input.len(), |n| pos + n);
+            let end = find_byte(input, pos, b'<').unwrap_or(input.len());
             self.pos = end;
             return Ok(Some(Token::Text(&input[pos..end])));
         }
@@ -263,7 +286,7 @@ impl<'a> Tokenizer<'a> {
         };
         match next {
             b'/' => {
-                let Some(end) = memchr(b'>', &input[pos + 2..]).map(|n| pos + 2 + n) else {
+                let Some(end) = find_byte(input, pos + 2, b'>') else {
                     return Err(self.error(pos, "unterminated end tag"));
                 };
                 let name = trim_whitespace(&input[pos + 2..end]);
@@ -364,18 +387,17 @@ impl<'a> Tokenizer<'a> {
         let mut depth = 1usize;
         let mut pos = start;
         let truncated = |this: &Self| this.error(start, "unexpected end of input inside an element");
-        while let Some(found) = memchr(b'<', &input[pos..]) {
-            let at = pos + found;
+        while let Some(at) = find_byte(input, pos, b'<') {
             match input.get(at + 1) {
                 None => break,
                 Some(b'/') => {
-                    let Some(end) = memchr(b'>', &input[at..]) else { break };
+                    let Some(end) = find_byte(input, at, b'>') else { break };
                     depth -= 1;
                     if depth == 0 {
-                        self.pos = at + end + 1;
+                        self.pos = end + 1;
                         return Ok((start, at));
                     }
-                    pos = at + end + 1;
+                    pos = end + 1;
                 }
                 Some(b'!') => {
                     let rest = &input[at..];

@@ -408,8 +408,7 @@ impl<'a> RecordParser<'a> {
         let content_start = tokenizer.position();
         let input = tokenizer.input();
         // The common case: text, then the end tag
-        if let Some(lt) = memchr::memchr(b'<', &input[content_start..]) {
-            let text_end = content_start + lt;
+        if let Some(text_end) = xml_format::tokenizer::find_byte(input, content_start, b'<') {
             if input.get(text_end + 1) == Some(&b'/') {
                 let mut probe = tokenizer.clone();
                 probe.set_position(text_end);

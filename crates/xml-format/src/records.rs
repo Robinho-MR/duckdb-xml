@@ -11,7 +11,7 @@ use memchr::{memchr, memmem};
 
 use crate::error::{XmlError, XmlResult};
 use crate::escape::EntityMap;
-use crate::tokenizer::{find_doctype_end, find_tag_end, is_whitespace, local_name};
+use crate::tokenizer::{find_byte, find_doctype_end, find_tag_end, is_whitespace, local_name};
 
 /// Which elements are records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,19 +183,18 @@ impl RecordSplitter {
             }
         };
         loop {
-            let Some(found) = memchr(b'<', &buf[*pos..]) else {
+            let Some(at) = find_byte(buf, *pos, b'<') else {
                 // Only text left in this buffer: done with it
                 *pos = buf.len();
                 return if eof { self.finish(buf.len()) } else { Ok(Split::NeedMore) };
             };
-            let at = *pos + found;
             let Some(&next) = buf.get(at + 1) else {
                 *pos = at;
                 return need_more("unexpected end of input after '<'", at);
             };
             match next {
                 b'/' => {
-                    let Some(end) = memchr(b'>', &buf[at..]).map(|n| at + n) else {
+                    let Some(end) = find_byte(buf, at, b'>') else {
                         *pos = at;
                         return need_more("unterminated end tag", at);
                     };
@@ -304,12 +303,11 @@ impl RecordSplitter {
     fn find_record_end(&self, buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
         let mut depth = 1usize;
         let mut pos = from;
-        while let Some(found) = memchr(b'<', &buf[pos..]) {
-            let at = pos + found;
+        while let Some(at) = find_byte(buf, pos, b'<') {
             let Some(&next) = buf.get(at + 1) else { return Ok(None) };
             match next {
                 b'/' => {
-                    let Some(end) = memchr(b'>', &buf[at..]).map(|n| at + n) else { return Ok(None) };
+                    let Some(end) = find_byte(buf, at, b'>') else { return Ok(None) };
                     depth -= 1;
                     pos = end + 1;
                     if depth == 0 {

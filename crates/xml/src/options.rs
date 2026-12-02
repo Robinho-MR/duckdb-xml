@@ -44,6 +44,7 @@ const PARAMETERS: &[(&str, ParamType)] = &[
     ("date_format", ParamType::Varchar),
     ("timestamp_format", ParamType::Varchar),
     ("ignore_errors", ParamType::Boolean),
+    ("corrupt_record_column", ParamType::Varchar),
     ("encoding", ParamType::Varchar),
     ("compression", ParamType::Varchar),
     ("maximum_record_size", ParamType::BigInt),
@@ -104,6 +105,8 @@ pub struct ReadOptions {
     /// Records inference reads; `None` for all of them.
     pub sample_size: Option<usize>,
     pub ignore_errors: bool,
+    /// A column for the text of records that are malformed or do not convert, whose other columns are NULL.
+    pub corrupt_record_column: Option<String>,
     pub encoding: Option<String>,
     pub compression: Compression,
     pub max_record_size: usize,
@@ -172,6 +175,11 @@ impl CloneValue for Value {
 }
 
 impl ReadOptions {
+    /// Whether a record that cannot be read is skipped (or kept as text) rather than an error.
+    pub fn skips_bad_records(&self) -> bool {
+        self.ignore_errors || self.corrupt_record_column.is_some()
+    }
+
     /// Reads the options from the arguments of a bind; `arguments[0]` is the file.
     pub fn from_arguments(factory: Factory, arguments: &[BindArgument], objects: bool) -> Result<ReadOptions> {
         let mut options = ReadOptions {
@@ -182,6 +190,7 @@ impl ReadOptions {
             auto_detect: true,
             sample_size: Some(DEFAULT_SAMPLE_SIZE as usize),
             ignore_errors: false,
+            corrupt_record_column: None,
             encoding: None,
             compression: Compression::Auto,
             max_record_size: DEFAULT_MAX_RECORD_SIZE as usize,
@@ -248,6 +257,13 @@ impl ReadOptions {
                     options.timestamp_format = Some(format);
                 }
                 "ignore_errors" => options.ignore_errors = value.as_bool()?,
+                "corrupt_record_column" => {
+                    let column = varchar(value)?;
+                    if column.is_empty() {
+                        return Err(Error::invalid_input("XML: corrupt_record_column must not be empty"));
+                    }
+                    options.corrupt_record_column = Some(column);
+                }
                 "encoding" => options.encoding = Some(varchar(value)?),
                 "compression" => options.compression = Compression::parse(&varchar(value)?)?,
                 "maximum_record_size" => options.max_record_size = non_negative(name, value.as_i64()?)?.max(1024),

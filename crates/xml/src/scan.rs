@@ -14,7 +14,7 @@ use duckdb_ext::chunk::DataChunk;
 use duckdb_ext::context::{Context, Factory};
 use duckdb_ext::extension::Extension;
 use duckdb_ext::file_system::{file_path, File, FileFlag};
-use duckdb_ext::logical_type::LogicalType;
+use duckdb_ext::logical_type::{LogicalType, LogicalTypeId};
 use duckdb_ext::multi_file::MultiFileFunctionBuilder;
 use duckdb_ext::replacement_scan::ReplacementScan;
 use duckdb_ext::signature::{FunctionParameter, SignatureBuilder};
@@ -99,13 +99,13 @@ fn infer_columns(context: &Context, bind_data: &BindData) -> Result<Vec<(String,
             Ok(Some(batch)) => batch,
             Ok(None) => break,
             // A sample that stops at a malformed spot is still a sample, when errors are ignored
-            Err(_) if options.ignore_errors && inferrer.records > 0 => break,
+            Err(_) if options.skips_bad_records() && inferrer.records > 0 => break,
             Err(e) => return Err(source_error(&bind_data.path, e)),
         };
         for &(start, end) in &batch.records {
             let record = &batch.data[start as usize..end as usize];
             if let Err(e) = inferrer.add_record(record, &batch.entities, (batch.base_offset + start as u64) as usize) {
-                if options.ignore_errors {
+                if options.skips_bad_records() {
                     continue;
                 }
                 return Err(Error::invalid_input(format!(
@@ -147,6 +147,8 @@ fn infer_columns(context: &Context, bind_data: &BindData) -> Result<Vec<(String,
 enum Output {
     /// The field of the record builder with this index.
     Field(usize),
+    /// The text of a record that could not be read.
+    CorruptRecord,
     FileRowNumber,
 }
 
@@ -188,6 +190,8 @@ pub struct LocalState {
     builder: StructBuilder,
     /// The file row number of each output row.
     row_numbers: Vec<i64>,
+    /// For each output row, the record when it could not be read (with a corrupt record column).
+    corrupt: Vec<Option<(u32, u32)>>,
 }
 
 struct XmlScan {
@@ -223,6 +227,15 @@ impl TableFunctionCallbacks for XmlScan {
             // No records, or only empty ones: one column for their text
             bind_data.columns.push((bind_data.options.mapping.value_tag.clone(), factory.varchar()?));
         }
+        if let Some(corrupt) = &bind_data.options.corrupt_record_column {
+            match bind_data.columns.iter().find(|(n, _)| n.eq_ignore_ascii_case(corrupt)) {
+                Some((_, ty)) if ty.id() != LogicalTypeId::Varchar => {
+                    return Err(Error::invalid_input(format!("XML: the corrupt record column \"{corrupt}\" must be a VARCHAR")));
+                }
+                Some(_) => {}
+                None => bind_data.columns.push((corrupt.clone(), factory.varchar()?)),
+            }
+        }
         for (name, logical_type) in &bind_data.columns {
             bind_handle.add_result_column(name, logical_type)?;
         }
@@ -239,12 +252,21 @@ impl TableFunctionCallbacks for XmlScan {
         let mut outputs = Vec::new();
         for index in 0..column_data.count()? {
             outputs.push(match column_data.scan_column(index)? {
+                ScanColumn::Declared(column) if is_corrupt_column(bind_data, column) => Output::CorruptRecord,
                 ScanColumn::Declared(column) => {
                     projection.push(column);
                     Output::Field(projection.len() - 1)
                 }
                 ScanColumn::Virtual(VirtualColumn::FileRowNumber) => Output::FileRowNumber,
             });
+        }
+        if outputs.iter().any(|o| matches!(o, Output::CorruptRecord)) {
+            // Whether a record is corrupt depends on all of its columns, read or not
+            for column in 0..bind_data.columns.len() {
+                if !is_corrupt_column(bind_data, column) && !projection.contains(&column) {
+                    projection.push(column);
+                }
+            }
         }
         let spec = record_spec(&bind_data.columns, &projection, &bind_data.options.mapping)?;
         let consumed = Arc::new(AtomicU64::new(0));
@@ -296,6 +318,7 @@ impl TableFunctionCallbacks for XmlScan {
             next_record: 0,
             builder: StructBuilder::new(&global_state.spec),
             row_numbers: Vec::new(),
+            corrupt: Vec::new(),
         }))
     }
 
@@ -320,6 +343,8 @@ impl TableFunctionCallbacks for XmlScan {
         let options = &bind_data.options;
         local.builder.truncate(0);
         local.row_numbers.clear();
+        local.corrupt.clear();
+        let keeps_corrupt = options.corrupt_record_column.is_some();
         let convert = ConvertContext {
             factory: context.factory(),
             date_format: options.date_format.as_ref(),
@@ -347,8 +372,18 @@ impl TableFunctionCallbacks for XmlScan {
             } else {
                 parser.parse_record(record, 0, &global_state.spec, &mut local.builder)
             };
+            let row_number = batch.first_record.map_or(-1, |first| (first + index as u64) as i64);
             match result {
-                Ok(()) => local.row_numbers.push(batch.first_record.map_or(-1, |first| (first + index as u64) as i64)),
+                Ok(()) => {
+                    local.row_numbers.push(row_number);
+                    local.corrupt.push(None);
+                }
+                Err(_) if keeps_corrupt => {
+                    local.builder.truncate(rows_before);
+                    local.builder.push_null();
+                    local.row_numbers.push(row_number);
+                    local.corrupt.push(Some((start, end)));
+                }
                 Err(error) => {
                     local.builder.truncate(rows_before);
                     if options.ignore_errors {
@@ -363,6 +398,15 @@ impl TableFunctionCallbacks for XmlScan {
             let mut vector = output.vector(column)?;
             match out {
                 Output::Field(field) => local.builder.fields[*field].flush(&mut vector)?,
+                Output::CorruptRecord => {
+                    let mut writer = vector.string_writer(rows)?;
+                    for entry in &local.corrupt {
+                        match entry {
+                            Some((start, end)) => writer.write_value(&batch.data[*start as usize..*end as usize])?,
+                            None => writer.write_null()?,
+                        }
+                    }
+                }
                 Output::FileRowNumber => {
                     let mut writer = vector.flat_writer::<i64>(rows)?;
                     for &number in &local.row_numbers {
@@ -452,6 +496,11 @@ fn split_parallel_range(
         checked = validator.resolve(next, ends);
     }
     Ok(batch)
+}
+
+fn is_corrupt_column(bind_data: &BindData, column: usize) -> bool {
+    let corrupt = bind_data.options.corrupt_record_column.as_ref();
+    corrupt.is_some_and(|c| c.eq_ignore_ascii_case(&bind_data.columns[column].0))
 }
 
 fn record_error(path: &str, offset: u64, record: Option<u64>, error: RecordError) -> Error {

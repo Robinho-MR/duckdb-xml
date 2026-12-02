@@ -58,3 +58,22 @@ statement error
 FROM read_xml('data/xml/does_not_exist.xml')
 ----
 <REGEX>:.*No files found.*
+
+# records that cannot be read are kept as text in a corrupt record column, as in Spark's PERMISSIVE mode
+query III
+FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, corrupt_record_column='_corrupt_record')
+----
+1	x	NULL
+NULL	NULL	<row><a>oops</a><b>y</b></row>
+3	z	NULL
+
+# whether a record is corrupt does not depend on the columns a query reads
+query I
+SELECT bad FROM read_xml('data/xml/broken.xml', corrupt_record_column='bad') WHERE bad IS NOT NULL
+----
+<row><a>2</b></row>
+
+statement error
+FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'bad': 'INT'}, corrupt_record_column='bad')
+----
+must be a VARCHAR

@@ -55,6 +55,7 @@ UUID, the TIME types, BLOB, nested STRUCTs and LISTs; a VARCHAR column for an el
 | `null_value` | | A string (or list of strings) read as NULL |
 | `date_format`, `timestamp_format` | ISO 8601 | strptime formats for dates and timestamps |
 | `ignore_errors` | false | Skip records that are malformed or do not convert |
+| `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode) |
 | `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
 | `maximum_record_size` | 256 MiB | Bound of a record |

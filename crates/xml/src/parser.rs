@@ -512,6 +512,11 @@ impl<'a> RecordParser<'a> {
             }
             return Ok(());
         }
+        if !wrapper {
+            if let Some(result) = self.simple_text(tokenizer, field_name, name, item, builder) {
+                return result;
+            }
+        }
         let content_start = tokenizer.position();
         let text_start = self.text.len();
         let mut items = 0usize;
@@ -588,6 +593,36 @@ impl<'a> RecordParser<'a> {
         self.convert_text(field_name, spec, builder, text)
     }
 
+    /// The common case of an element: text, then its end tag. Reads it as a primitive; `None` if the element is not
+    /// like that, without consuming anything.
+    #[inline]
+    fn simple_text(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        field_name: &str,
+        name: &[u8],
+        spec: &Spec,
+        builder: &mut Builder,
+    ) -> Option<ParseResult<()>> {
+        let content_start = tokenizer.position();
+        let input = tokenizer.input();
+        let text_end = xml_format::tokenizer::find_byte(input, content_start, b'<')?;
+        let close = text_end + 2 + name.len();
+        if input.get(text_end + 1) != Some(&b'/')
+            || input.get(text_end + 2..close) != Some(name)
+            || input.get(close) != Some(&b'>')
+        {
+            return None;
+        }
+        let raw = &input[content_start..text_end];
+        let text: Cow<'_, [u8]> = match xml_format::escape::unescape(raw, Some(self.entities)) {
+            Ok(text) => text,
+            Err(e) => return Some(Err(self.error_at(tokenizer, content_start + e.offset, e.message))),
+        };
+        tokenizer.set_position(close + 1);
+        Some(self.convert_text_or_null(field_name, spec, builder, &text))
+    }
+
     /// Reads an element into a primitive: its text, or for VARCHAR an element with child elements as its inner XML.
     #[allow(clippy::too_many_arguments)]
     fn primitive_element(
@@ -606,19 +641,8 @@ impl<'a> RecordParser<'a> {
         }
         let content_start = tokenizer.position();
         let input = tokenizer.input();
-        // The common case: text, then the end tag
-        if let Some(text_end) = xml_format::tokenizer::find_byte(input, content_start, b'<') {
-            let close = text_end + 2 + name.len();
-            if input.get(text_end + 1) == Some(&b'/')
-                && input.get(text_end + 2..close) == Some(name)
-                && input.get(close) == Some(&b'>')
-            {
-                let raw = &input[content_start..text_end];
-                let text: Cow<'_, [u8]> = xml_format::escape::unescape(raw, Some(self.entities))
-                    .map_err(|e| self.error_at(tokenizer, content_start + e.offset, e.message))?;
-                tokenizer.set_position(close + 1);
-                return self.convert_text_or_null(field_name, spec, builder, &text);
-            }
+        if let Some(result) = self.simple_text(tokenizer, field_name, name, spec, builder) {
+            return result;
         }
         let text_start = self.text.len();
         let mut nested = 0usize;

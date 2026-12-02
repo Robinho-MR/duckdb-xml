@@ -860,7 +860,16 @@ impl<'a> RecordParser<'a> {
             builder.push_null();
             return Ok(());
         }
-        self.convert_text(field_name, spec, builder, text)
+        match &spec.kind {
+            Kind::List(_) | Kind::Struct(_) | Kind::Map(_) => self.convert_text(field_name, spec, builder, text),
+            // A primitive, already trimmed and known not to be NULL
+            kind => append_text(kind, builder, trimmed, &self.convert).map_err(|e| RecordError::Convert {
+                field: field_name.to_string(),
+                value: lossy(trimmed),
+                type_name: spec.logical_type.to_text(),
+                message: e.message,
+            }),
+        }
     }
 
     /// The common case of an element: text, then its end tag. Reads it as a primitive; `None` if the element is not

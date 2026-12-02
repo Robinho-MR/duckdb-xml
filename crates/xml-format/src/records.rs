@@ -41,6 +41,14 @@ impl RecordSelector {
         ])
     }
 
+    /// The name of the record elements, when the selector names them.
+    pub fn record_name(&self) -> Option<&[u8]> {
+        match self {
+            RecordSelector::Tag(name) => Some(name),
+            RecordSelector::Path(steps) => steps.last().and_then(|step| step.name.as_deref()),
+        }
+    }
+
     /// Parses a record selector: a bare name is a tag, anything with a `/` a path (`/catalog/book`, `//book`,
     /// `/*/item`). A relative path `a/b` is taken as `//a/b`.
     pub fn parse(text: &str) -> Result<Self, String> {

@@ -87,6 +87,34 @@ fn open_source(bind_data: &BindData, consumed: Arc<AtomicU64>) -> Result<RecordS
     ))
 }
 
+/// The columns an XML Schema declares for the records, with `column_types` overriding some.
+fn xsd_columns(context: &Context, bind_data: &BindData, path: &str) -> Result<Vec<(String, LogicalType)>> {
+    let options = &bind_data.options;
+    let file = context.file_system()?.open_with_flags(path, &[FileFlag::Read])?;
+    let mut xsd = vec![0u8; file.size()? as usize];
+    file.read_at(&mut xsd, 0)?;
+    let row_tag = options.selector.record_name().map(|name| String::from_utf8_lossy(name).into_owned());
+    let declared = xml_format::xsd::schema_columns(&xsd, row_tag.as_deref(), &options.mapping)
+        .map_err(|e| Error::invalid_input(format!("XML: xsd \"{path}\": {e}")))?;
+    let factory = context.factory();
+    let mut columns = Vec::with_capacity(declared.len());
+    for (name, ty) in declared {
+        let logical_type = match options.column_types.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            Some((_, ty)) => ty.try_clone()?,
+            None => factory.parse_type(&ty.to_sql())?,
+        };
+        columns.push((name, logical_type));
+    }
+    for (name, _) in &options.column_types {
+        if !columns.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Err(Error::invalid_input(format!(
+                "XML: column_types names \"{name}\", which the xsd does not declare"
+            )));
+        }
+    }
+    Ok(columns)
+}
+
 /// Infers the columns of a file from a sample of its records.
 fn infer_columns(context: &Context, bind_data: &BindData) -> Result<Vec<(String, LogicalType)>> {
     let options = &bind_data.options;
@@ -267,6 +295,8 @@ impl TableFunctionCallbacks for XmlScan {
             vec![(column.clone(), factory.parse_type("VARIANT")?)]
         } else if let Some(columns) = &bind_data.options.columns {
             columns.iter().map(|(n, t)| Ok((n.clone(), t.try_clone()?))).collect::<Result<_>>()?
+        } else if let Some(xsd) = &bind_data.options.xsd {
+            xsd_columns(context, &bind_data, xsd)?
         } else if !bind_data.options.auto_detect {
             return Err(Error::invalid_input("XML: auto_detect = false needs the columns parameter"));
         } else {

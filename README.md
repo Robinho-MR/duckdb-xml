@@ -40,6 +40,17 @@ VARCHAR. Numbers with leading zeros (`00100`) stay VARCHAR. Declared types can b
 UUID, the TIME types, BLOB, nested STRUCTs and LISTs, and MAPs, which read the attributes and child elements of an
 element by name (for elements whose children vary); a VARCHAR column for an element with children holds its inner XML.
 
+With `xsd`, the columns come from an XML Schema rather than a sample: the declaration of the row tag's elements
+(or, without a row tag, of the only child element of the document element) gives its attributes and child elements
+with their types, from the built-in ones (`xs:int` is INTEGER, `xs:decimal` with `totalDigits` and `fractionDigits`
+a DECIMAL of that precision, `xs:dateTime` TIMESTAMP, ...), named and inline types, `ref`s, groups and extensions.
+Repeated elements are LISTs, and types defined in terms of themselves VARCHAR. The schema is not used to validate the
+records. `column_types` can still change the type of some columns.
+
+```sql
+FROM read_xml('books.xml', xsd = 'books.xsd');
+```
+
 For data without a fixed shape, a VARIANT column (or STRUCT field, or list item) holds an element as a whole, and
 `single_variant_column` reads every record as one VARIANT, as Spark's `singleVariantColumn` does. Attributes and child
 elements become the fields of an object, repeated elements an array, the text of an element with either the
@@ -71,6 +82,7 @@ FROM read_xml('books.xml', single_variant_column = 'book');
 | `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode) |
 | `mode` | `FAILFAST` | Spark's: `PERMISSIVE` is `corrupt_record_column = '_corrupt_record'`, `DROPMALFORMED` is `ignore_errors` |
 | `wildcard_column` | | A VARCHAR (or VARCHAR[]) column, or STRUCT field, of this name collects the child elements no other column reads, as XML (Spark's `wildcardColName`); added as VARCHAR when not declared |
+| `xsd` | | An XML Schema file to take the columns from, as Spark's `XSDToSchema` derives them (see below) |
 | `single_variant_column` | | Read each record as one VARIANT column of this name, instead of inferring columns |
 | `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
@@ -108,6 +120,7 @@ handle nested row tags).
 | `xml_valid(xml)` | Whether text is a well-formed document |
 | `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`, or as a VARIANT with `'VARIANT'`; NULL if it does not fit |
 | `schema_of_xml(xml)` | The type `read_xml` would infer for a document |
+| `schema_of_xsd(xsd [, row_tag])` | The STRUCT type an XML Schema declares for the `row_tag` elements, for `from_xml` |
 | `to_xml(value [, row_tag])` | A value as XML, the inverse of `from_xml` |
 | `xml_to_json(xml)` | A document as JSON (`@` attributes, `#text`) |
 | `xml_escape(text)`, `xml_unescape(text)` | |

@@ -1,0 +1,77 @@
+# name: test/sql/xml/xsd.test
+# description: Columns from an XML Schema: read_xml's xsd option and schema_of_xsd
+# group: [xml]
+
+require xml
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd'))
+----
+_id	VARCHAR
+_available	BOOLEAN
+author	VARCHAR
+title	VARCHAR
+genre	VARCHAR
+price	DECIMAL(8,2)
+publish_date	DATE
+description	VARCHAR
+tags	STRUCT(tag VARCHAR[])
+
+query IIIII
+SELECT _id, _available, price, publish_date, tags FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd')
+----
+bk101	true	44.95	2000-10-01	{'tag': [xml, programming]}
+bk102	false	5.95	2000-12-16	{'tag': [fantasy]}
+bk103	NULL	5.00	2000-11-17	NULL
+
+# The row tag names the declaration; column_types overrides a declared type
+query II
+SELECT typeof(price), typeof(_id) FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', row_tag='book', column_types={price: 'DOUBLE'}) LIMIT 1
+----
+DOUBLE	VARCHAR
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', row_tag='nope')
+----
+the XSD declares no element <nope>
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', column_types={nope: 'INT'})
+----
+which the xsd does not declare
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xml')
+----
+not <xs:schema>
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', columns={a: 'INT'})
+----
+xsd cannot be combined
+
+query I
+SELECT schema_of_xsd(content, 'book') FROM read_text('data/xml/books.xsd')
+----
+STRUCT("_id" VARCHAR, "_available" BOOLEAN, "author" VARCHAR, "title" VARCHAR, "genre" VARCHAR, "price" DECIMAL(8,2), "publish_date" DATE, "description" VARCHAR, "tags" STRUCT("tag" VARCHAR[]))
+
+# Named and inline types, references, groups, extensions, repeated particles and recursion
+query I
+SELECT schema_of_xsd('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="rows"><xs:complexType><xs:sequence><xs:element name="row" type="Derived" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element>
+  <xs:complexType name="Base"><xs:sequence><xs:element name="a" type="xs:long"/><xs:element ref="n"/></xs:sequence><xs:attribute name="k" type="xs:string"/></xs:complexType>
+  <xs:complexType name="Derived"><xs:complexContent><xs:extension base="Base">
+    <xs:choice maxOccurs="unbounded"><xs:element name="b" type="xs:double"/><xs:group ref="G"/></xs:choice>
+    <xs:attributeGroup ref="AG"/>
+  </xs:extension></xs:complexContent></xs:complexType>
+  <xs:element name="n"><xs:complexType><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="unit"/></xs:extension></xs:simpleContent></xs:complexType></xs:element>
+  <xs:group name="G"><xs:sequence><xs:element name="c" type="xs:boolean"/><xs:element name="self" type="Derived"/></xs:sequence></xs:group>
+  <xs:attributeGroup name="AG"><xs:attribute name="when" type="xs:dateTime"/></xs:attributeGroup>
+</xs:schema>')
+----
+STRUCT("_k" VARCHAR, "a" BIGINT, "n" STRUCT("_unit" VARCHAR, "_VALUE" INTEGER), "_when" TIMESTAMP, "b" DOUBLE[], "c" BOOLEAN[], "self" VARCHAR[])
+
+statement error
+SELECT schema_of_xsd('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="a"/><xs:element name="b"/></xs:schema>')
+----
+several global elements

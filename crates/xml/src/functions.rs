@@ -457,6 +457,63 @@ impl ScalarFunctionCallbacks for UnaryFunction {
 }
 
 //===--------------------------------------------------------------------===//
+// schema_of_xsd
+//===--------------------------------------------------------------------===//
+
+/// `schema_of_xsd(xsd [, row_tag])`: the STRUCT type an XML Schema declares for the elements named `row_tag`.
+struct SchemaOfXsd;
+
+impl ScalarFunctionCallbacks for SchemaOfXsd {
+    type BindData = ();
+    type LocalState = ();
+
+    fn bind(&self, _context: &Context, _arguments: Vec<BindArgument>) -> Result<()> {
+        Ok(())
+    }
+
+    fn init(&self, _bind: &(), _context: &Context) -> Result<()> {
+        Ok(())
+    }
+
+    fn exec(
+        &self,
+        _bind: &(),
+        _local: &mut (),
+        _context: &Context,
+        input: ScalarInput<'_>,
+        mut result: Vector<'_>,
+    ) -> Result<()> {
+        let count = input.row_count()?;
+        let xsd_argument = input.arg(0)?;
+        let xsds = xsd_argument.values::<StringT>()?;
+        let tag_argument = if input.arg_count()? > 1 { Some(input.arg(1)?) } else { None };
+        let tags = tag_argument.as_ref().map(|a| a.values::<StringT>()).transpose()?;
+        let options = MappingOptions::default();
+        let mut writer = result.string_writer(count)?;
+        for row in 0..count {
+            let Some(xsd) = xsds.get(row) else {
+                writer.write_null()?;
+                continue;
+            };
+            let tag = match &tags {
+                Some(tags) => match tags.get(row) {
+                    Some(tag) => Some(String::from_utf8_lossy(tag).into_owned()),
+                    None => {
+                        writer.write_null()?;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let columns = xml_format::xsd::schema_columns(xsd, tag.as_deref(), &options)
+                .map_err(|e| invalid(format!("schema_of_xsd: {e}")))?;
+            writer.write_str(&xml_format::xsd::SchemaType::Struct(columns).to_sql())?;
+        }
+        Ok(())
+    }
+}
+
+//===--------------------------------------------------------------------===//
 // from_xml
 //===--------------------------------------------------------------------===//
 
@@ -764,6 +821,13 @@ pub fn register(ext: &Extension, factory: Factory) -> Result<()> {
             .param(FunctionParameter::with_type("xml", varchar()?))
             .return_type(return_type(factory)?);
         ScalarFunctionBuilder::new(name, signature, UnaryFunction { name, kind: *kind }).register(ext)?;
+    }
+    for with_tag in [false, true] {
+        let mut signature = SignatureBuilder::new().param(FunctionParameter::with_type("xsd", varchar()?));
+        if with_tag {
+            signature = signature.param(FunctionParameter::with_type("row_tag", varchar()?));
+        }
+        ScalarFunctionBuilder::new("schema_of_xsd", signature.return_type(varchar()?), SchemaOfXsd).register(ext)?;
     }
     let signature = SignatureBuilder::new()
         .param(FunctionParameter::with_type("xml", varchar()?))

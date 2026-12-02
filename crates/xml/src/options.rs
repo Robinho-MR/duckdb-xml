@@ -49,6 +49,7 @@ const PARAMETERS: &[(&str, ParamType)] = &[
     ("corrupt_record_column", ParamType::Varchar),
     ("wildcard_column", ParamType::Varchar),
     ("single_variant_column", ParamType::Varchar),
+    ("xsd", ParamType::Varchar),
     ("encoding", ParamType::Varchar),
     ("compression", ParamType::Varchar),
     ("maximum_record_size", ParamType::BigInt),
@@ -107,6 +108,8 @@ pub struct ReadOptions {
     pub columns: Option<Vec<(String, LogicalType)>>,
     /// Types overriding inferred ones, by column name.
     pub column_types: Vec<(String, LogicalType)>,
+    /// An XML Schema file the columns are derived from.
+    pub xsd: Option<String>,
     pub auto_detect: bool,
     /// Records inference reads; `None` for all of them.
     pub sample_size: Option<usize>,
@@ -193,6 +196,7 @@ impl ReadOptions {
             mapping: MappingOptions::default(),
             columns: None,
             column_types: Vec::new(),
+            xsd: None,
             auto_detect: true,
             sample_size: Some(DEFAULT_SAMPLE_SIZE as usize),
             ignore_errors: false,
@@ -297,6 +301,7 @@ impl ReadOptions {
                     }
                     options.mapping.single_variant_column = Some(column);
                 }
+                "xsd" => options.xsd = Some(varchar(value)?),
                 "encoding" => options.encoding = Some(varchar(value)?),
                 "compression" => options.compression = Compression::parse(&varchar(value)?)?,
                 "maximum_record_size" => options.max_record_size = non_negative(name, value.as_i64()?)?.max(1024),
@@ -332,6 +337,9 @@ impl ReadOptions {
             return Err(Error::invalid_input(
                 "XML: single_variant_column cannot be combined with columns, column_types or wildcard_column",
             ));
+        }
+        if options.xsd.is_some() && (options.columns.is_some() || options.mapping.single_variant_column.is_some()) {
+            return Err(Error::invalid_input("XML: xsd cannot be combined with columns or single_variant_column"));
         }
         if options.columns.is_some() && !options.column_types.is_empty() {
             return Err(Error::invalid_input("XML: columns and column_types cannot be combined"));

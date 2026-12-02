@@ -707,7 +707,6 @@ fn grow(
 
 /// The records starting in `[start, end)` of the data. `exact` says that `start` is known to be the start of a
 /// record; otherwise the range starts at the first `<tag` in it.
-#[allow(clippy::too_many_arguments)]
 /// With `lenient`, malformed data ends the range after the records before it, instead of failing it.
 #[allow(clippy::too_many_arguments)]
 pub fn split_range(

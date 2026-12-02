@@ -9,5 +9,6 @@ pub mod records;
 pub mod tokenizer;
 pub mod values;
 pub mod xpath;
+pub mod xsd;
 
 pub use error::{XmlError, XmlResult};

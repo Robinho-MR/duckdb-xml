@@ -721,16 +721,30 @@ pub(crate) fn value_xml(
     name: &str,
     value: &Value,
     options: &MappingOptions,
+    null: Option<&str>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if value.is_null() {
+        // A NULL is left out, or an element holding the null text
+        if let Some(null) = null {
+            if !crate::copy::is_xml_name(name) {
+                return Err(invalid(format!("XML: '{name}' is not a valid XML name, for an element")));
+            }
+            out.push(b'<');
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'>');
+            escape_text(null.as_bytes(), out);
+            out.extend_from_slice(b"</");
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'>');
+        }
         return Ok(());
     }
     let ty = value.type_()?;
     if crate::copy::is_json(&ty) {
         // JSON is written as the VARIANT it converts to, as it is read
         let variant = value.cast(factory, &factory.parse_type("VARIANT")?)?;
-        return value_xml(factory, name, &variant, options, out);
+        return value_xml(factory, name, &variant, options, null, out);
     }
     if ty.id() != LogicalTypeId::Variant && !crate::copy::is_xml_name(name) {
         return Err(invalid(format!("XML: '{name}' is not a valid XML name, for an element")));
@@ -739,7 +753,7 @@ pub(crate) fn value_xml(
         LogicalTypeId::Variant => {
             let inner = value.variant_to_value()?;
             if !inner.is_null() {
-                value_xml(factory, name, &inner, options, out)?;
+                value_xml(factory, name, &inner, options, null, out)?;
             }
         }
         LogicalTypeId::List | LogicalTypeId::Array => {
@@ -749,12 +763,12 @@ pub(crate) fn value_xml(
                     out.push(b'<');
                     out.extend_from_slice(name.as_bytes());
                     out.push(b'>');
-                    value_xml(factory, &options.array_element_name, &item, options, out)?;
+                    value_xml(factory, &options.array_element_name, &item, options, null, out)?;
                     out.extend_from_slice(b"</");
                     out.extend_from_slice(name.as_bytes());
                     out.push(b'>');
                 } else {
-                    value_xml(factory, name, &item, options, out)?;
+                    value_xml(factory, name, &item, options, null, out)?;
                 }
             }
         }
@@ -788,7 +802,7 @@ pub(crate) fn value_xml(
                         escape_text(field_value.to_text()?.as_bytes(), &mut content);
                     }
                 } else if options.attribute_prefix.is_empty() || !field.starts_with(options.attribute_prefix.as_str()) {
-                    value_xml(factory, field, field_value, options, &mut content)?;
+                    value_xml(factory, field, field_value, options, null, &mut content)?;
                 }
             }
             if content.is_empty() {
@@ -822,7 +836,7 @@ pub(crate) fn value_xml(
                 }
             }
             for (key, item) in pairs {
-                value_xml(factory, &key.to_text()?, &item, options, out)?;
+                value_xml(factory, &key.to_text()?, &item, options, null, out)?;
             }
             out.extend_from_slice(b"</");
             out.extend_from_slice(name.as_bytes());
@@ -887,10 +901,10 @@ impl ScalarFunctionCallbacks for ToXml {
             if value.type_()?.id() == LogicalTypeId::List {
                 // A list of rows: wrap them, so that the result is one document
                 out.extend_from_slice(b"<ROWS>");
-                value_xml(factory, &bind.row_tag, &value, &bind.options, &mut out)?;
+                value_xml(factory, &bind.row_tag, &value, &bind.options, None, &mut out)?;
                 out.extend_from_slice(b"</ROWS>");
             } else {
-                value_xml(factory, &bind.row_tag, &value, &bind.options, &mut out)?;
+                value_xml(factory, &bind.row_tag, &value, &bind.options, None, &mut out)?;
             }
             strings.push(&out);
         }

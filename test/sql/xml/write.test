@@ -275,3 +275,17 @@ SELECT count(*) FROM read_xml('__TEST_DIR__/extreme_dates.xml', columns={'date':
 WHERE r.date IS NOT DISTINCT FROM o.date AND r.timestamp IS NOT DISTINCT FROM o.timestamp AND r.timestamp_s IS NOT DISTINCT FROM o.timestamp_s AND r.timestamp_ms IS NOT DISTINCT FROM o.timestamp_ms AND r.timestamp_ns IS NOT DISTINCT FROM o.timestamp_ns AND r.time IS NOT DISTINCT FROM o.time
 ----
 3
+
+# with null_value, a NULL list is still omitted (an element holding NIL is a list of one NULL), and MAP NULLs round trip
+statement ok
+COPY (SELECT NULL::INT[] AS l, [NULL]::INT[] AS l1, MAP {'k': NULL::INT} AS m, NULL::MAP(VARCHAR, INT) AS mn) TO '__TEST_DIR__/list_map_nulls.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/list_map_nulls.xml')
+----
+<ROWS><ROW><l1>NIL</l1><m><k>NIL</k></m><mn>NIL</mn></ROW></ROWS>
+
+query IIII
+FROM read_xml('__TEST_DIR__/list_map_nulls.xml', null_value='NIL', columns={'l': 'INT[]', 'l1': 'INT[]', 'm': 'MAP(VARCHAR, INT)', 'mn': 'MAP(VARCHAR, INT)'})
+----
+NULL	[NULL]	{k=NULL}	NULL

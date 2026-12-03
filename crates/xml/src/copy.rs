@@ -570,7 +570,8 @@ impl Node<'_> {
     ) -> Result<()> {
         let start = out.len();
         self.write(factory, name, row, options, null, out)?;
-        if let Some(null) = null.filter(|_| out.len() == start) {
+        // A NULL list stays omitted: an element holding `null` would read back as a list of one NULL
+        if let Some(null) = null.filter(|_| out.len() == start && !matches!(self, Node::List { .. })) {
             if !self.is_valid(row)? {
                 push_tag(out, false, name);
                 escape_text(null.as_bytes(), out);
@@ -653,7 +654,7 @@ impl Node<'_> {
             }
             Node::Generic(vector) => {
                 let value = vector.value_at(row)?;
-                value_xml(factory, name, &value, options, out)?;
+                value_xml(factory, name, &value, options, null, out)?;
             }
         }
         Ok(())

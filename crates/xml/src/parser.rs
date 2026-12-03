@@ -245,6 +245,10 @@ impl<'a> RecordParser<'a> {
             }
             Kind::Map(entry) => {
                 let Builder::List(list) = builder else { unreachable!() };
+                if attributes.is_empty() && !self_closing && self.null_element(tokenizer, name, self_closing, false) {
+                    list.push_null();
+                    return Ok(());
+                }
                 self.map_element(tokenizer, field_name, name, attributes, self_closing, entry, list, depth)
             }
             Kind::List(child) => {

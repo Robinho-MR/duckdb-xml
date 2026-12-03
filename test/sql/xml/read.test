@@ -277,3 +277,15 @@ SELECT s, list FROM read_xml('data/xml/case.xml')
 ----
 {'_attr1': 1, '_VALUE': 1}	[{'_attr2': 2, '_VALUE': 2}, {'_attr2': 3, '_VALUE': 3}, {'_attr2': 4, '_VALUE': 4}]
 {'_attr1': 5, '_VALUE': 5}	NULL
+
+# text converts to integers as DuckDB casts it, rounding a fraction half away from zero
+query IIIIII
+SELECT from_xml('<r><i>1.5</i></r>', 'i INT').i, from_xml('<r><i>-2.5</i></r>', 'i BIGINT').i, from_xml('<r><i>0.4</i></r>', 'i SMALLINT').i, from_xml('<r><i>1.5e0</i></r>', 'i INT').i, from_xml('<r><i>12345678901234567.5</i></r>', 'i BIGINT').i, from_xml('<r><i>1.x</i></r>', 'i INT').i
+----
+2	-3	0	2	12345678901234568	NULL
+
+# TIMESTAMP_NS keeps the nanoseconds
+query I
+SELECT from_xml('<r><t>2024-01-01 10:00:00.1234567</t><u>1969-12-31T23:59:59.999999999Z</u></r>', 't TIMESTAMP_NS, u TIMESTAMP_NS')
+----
+{'t': '2024-01-01 10:00:00.1234567', 'u': '1969-12-31 23:59:59.999999999'}

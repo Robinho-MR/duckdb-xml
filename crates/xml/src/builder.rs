@@ -475,6 +475,7 @@ fn fail<T>() -> std::result::Result<T, ConvertError> {
 
 /// An integer, also accepting an integral number in decimal or scientific notation (`1.0`, `1e3`).
 #[inline]
+/// An integer, or a decimal or float rounded half away from zero, as DuckDB casts text to an integer.
 fn integer(text: &[u8]) -> Option<i128> {
     if let Some(v) = parse_i64(text) {
         return Some(v as i128);
@@ -482,8 +483,34 @@ fn integer(text: &[u8]) -> Option<i128> {
     if let Some(v) = parse_i128(text) {
         return Some(v);
     }
+    // A plain decimal rounds exactly, by its first fraction digit
+    if let Some(dot) = text.iter().position(|&b| b == b'.') {
+        let (whole, fraction) = (&text[..dot], &text[dot + 1..]);
+        if fraction.iter().all(u8::is_ascii_digit) && whole.iter().any(u8::is_ascii_digit) {
+            let value = if matches!(whole, [b'-' | b'+']) { Some(0) } else { parse_i128(whole) };
+            if let Some(value) = value {
+                let negative = whole.first() == Some(&b'-');
+                let up = fraction.first().is_some_and(|&d| d >= b'5');
+                return if !up {
+                    Some(value)
+                } else if negative {
+                    value.checked_sub(1)
+                } else {
+                    value.checked_add(1)
+                };
+            }
+        }
+    }
     let f = parse_f64(text)?;
-    (f.fract() == 0.0 && f.is_finite() && f.abs() < 1.7e38).then_some(f as i128)
+    (f.is_finite() && f.abs() < 1.7e38).then(|| f.round() as i128)
+}
+
+/// The nanoseconds beyond the microseconds of a timestamp's fraction of a second: its 7th to 9th digits.
+fn sub_micro_nanos(text: &[u8]) -> i64 {
+    let Some(colon) = text.iter().rposition(|&b| b == b':') else { return 0 };
+    let Some(dot) = text[colon..].iter().position(|&b| b == b'.').map(|d| colon + d) else { return 0 };
+    let digits: Vec<u8> = text[dot + 1..].iter().take_while(|b| b.is_ascii_digit()).copied().collect();
+    digits.iter().skip(6).chain(std::iter::repeat(&b'0')).take(3).fold(0, |n, &d| n * 10 + i64::from(d - b'0'))
 }
 
 fn uuid(text: &[u8]) -> Option<u128> {
@@ -634,10 +661,13 @@ pub fn append_text(
             b.push(match kind {
                 Kind::TimestampSec => micros.div_euclid(1_000_000),
                 Kind::TimestampMs => micros.div_euclid(1_000),
-                Kind::TimestampNs => match micros.checked_mul(1_000) {
-                    Some(v) => v,
-                    None => return fail(),
-                },
+                Kind::TimestampNs => {
+                    let nanos = if context.timestamp_format.is_none() { sub_micro_nanos(text) } else { 0 };
+                    match micros.checked_mul(1_000).and_then(|v| v.checked_add(nanos)) {
+                        Some(v) => v,
+                        None => return fail(),
+                    }
+                }
                 _ => micros,
             });
         }

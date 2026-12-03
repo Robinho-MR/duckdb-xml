@@ -476,9 +476,20 @@ impl SimpleType {
     }
 
     fn equal(&self, a: &str, b: &str) -> bool {
+        let boolean = |v: &str| match v.trim() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        };
         a == b
             || (self.primitive().is_some_and(Builtin::is_numeric)
                 && self.compare(a, b) == Some(std::cmp::Ordering::Equal))
+            || (self.primitive() == Some(Builtin::Boolean) && boolean(a).is_some() && boolean(a) == boolean(b))
+    }
+
+    /// Whether two texts are the same value of the type, as a fixed value must be.
+    fn same_value(&self, a: &str, b: &str) -> bool {
+        self.equal(&self.normalized(a), &self.normalized(b))
     }
 
     /// Orders values: numbers by value, dates and times by their text (as ISO 8601 orders them).
@@ -1329,7 +1340,7 @@ impl Validator {
                     Some(a) => {
                         let value = doc.attribute_value(index);
                         a.ty.check(value).map_err(|e| format!("attribute {attribute} of <{name}>: \"{value}\" {e}"))?;
-                        if a.fixed.as_deref().is_some_and(|f| f.trim() != value.trim()) {
+                        if a.fixed.as_deref().is_some_and(|f| !a.ty.same_value(f, value)) {
                             return Err(format!("attribute {attribute} of <{name}> is not its fixed value"));
                         }
                     }
@@ -1359,7 +1370,7 @@ impl Validator {
                 }
             }
             simple.check(&text).map_err(|e| format!("the text of <{name}> \"{}\" {e}", shorten(&text)))?;
-            if decl.fixed.as_deref().is_some_and(|f| f.trim() != text.trim()) {
+            if decl.fixed.as_deref().is_some_and(|f| !simple.same_value(f, &text)) {
                 return Err(format!("<{name}> does not have its fixed value"));
             }
             Ok(())
@@ -1564,6 +1575,13 @@ mod tests {
         assert!(check(defaults, "<r><d/><f></f></r>").is_ok());
         assert!(check(defaults, "<r><d>x</d><f/></r>").is_err() && check(defaults, "<r><d/><f>6</f></r>").is_err());
         assert!(check(xsd, "<empty>t</empty>").unwrap_err().contains("must be empty"));
+        // A fixed value is compared as a value of its type
+        let fixed = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence>
+            <xs:element name="n" type="xs:decimal" fixed="1.0"/><xs:element name="s" type="xs:string" fixed="a"/>
+            </xs:sequence><xs:attribute name="b" type="xs:boolean" fixed="true"/></xs:complexType></xs:element></xs:schema>"#;
+        assert!(check(fixed, "<r b='1'><n> 1 </n><s>a</s></r>").is_ok());
+        assert!(check(fixed, "<r b='0'><n>1</n><s>a</s></r>").is_err());
+        assert!(check(fixed, "<r><n>1</n><s> a </s></r>").unwrap_err().contains("fixed"));
     }
 
     #[test]

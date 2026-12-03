@@ -620,7 +620,8 @@ impl TableFunctionCallbacks for XmlScan {
                             Ok(Some(len)) => {
                                 let end = start + len;
                                 let record = &lazy.data[start..end];
-                                let result = check_utf8(record, offset)
+                                let result = check_size(record, offset, options.max_record_size)
+                                    .and_then(|()| check_utf8(record, offset))
                                     .and_then(|()| check_object(self.objects || options.skips_bad_records(), record))
                                     .and_then(|()| validate(bind_data, record, &mut local.validation));
                                 if result.is_ok() && self.objects {
@@ -696,7 +697,8 @@ impl TableFunctionCallbacks for XmlScan {
                 let record = &batch.data[start as usize..end as usize];
                 let offset = batch.base_offset + start as u64;
                 let rows_before = rows.builder.len;
-                let result = check_utf8(record, offset).and_then(|()| {
+                let result = check_size(record, offset, options.max_record_size).and_then(|()| {
+                    check_utf8(record, offset)?;
                     check_object(self.objects || options.skips_bad_records(), record)?;
                     validate(bind_data, record, &mut local.validation)?;
                     if self.objects {
@@ -1002,6 +1004,17 @@ impl Rows<'_> {
         }
         Ok(())
     }
+}
+
+/// Bounds each record, as the parallel scan reads whole ranges and so does not bound them as it reads.
+fn check_size(record: &[u8], offset: u64, max_record_size: usize) -> std::result::Result<(), RecordError> {
+    if record.len() <= max_record_size {
+        return Ok(());
+    }
+    Err(RecordError::Malformed(xml_format::XmlError::new(
+        offset as usize,
+        format!("a record is larger than maximum_record_size ({max_record_size} bytes)"),
+    )))
 }
 
 fn check_utf8(record: &[u8], offset: u64) -> std::result::Result<(), RecordError> {

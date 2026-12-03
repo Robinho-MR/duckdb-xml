@@ -215,3 +215,17 @@ SELECT * FROM read_xml_objects('__TEST_DIR__/skip_unread.xml', ignore_errors=tru
 ----
 <row id="1"><a>1</a></row>
 <row id="3"><a>3</a></row>
+
+# maximum_record_size bounds each record, also in a parallel scan, which reads whole ranges
+statement ok
+COPY (SELECT '<rows>' || string_agg('<row><i>' || i || '</i><t>' || repeat('x', CASE WHEN i % 4 = 3 THEN 1500 ELSE 10 END) || '</t></row>', chr(10) ORDER BY i) || '</rows>' FROM range(4000) t(i)) TO '__TEST_DIR__/record_sizes.xml' (FORMAT csv, header false, quote '')
+
+statement error
+SELECT count(*) FROM read_xml('__TEST_DIR__/record_sizes.xml', columns={'i': 'INT', 't': 'VARCHAR'}, maximum_record_size=1024, parallel=true, buffer_size=4096)
+----
+larger than maximum_record_size (1024 bytes)
+
+query II
+SELECT count(*), sum(i) FROM read_xml('__TEST_DIR__/record_sizes.xml', columns={'i': 'INT', 't': 'VARCHAR'}, maximum_record_size=1024, parallel=true, buffer_size=4096, ignore_errors=true)
+----
+3000	5997000

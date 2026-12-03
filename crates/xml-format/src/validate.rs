@@ -221,6 +221,49 @@ fn date_part(text: &str) -> Option<&str> {
     two(rest, 1, days_in_month(Some(digits), month))
 }
 
+/// Orders decimals exactly, beyond the precision of a double.
+fn compare_decimals(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parts(text: &str) -> (bool, &str, &str) {
+        let negative = text.starts_with('-');
+        let digits = text.trim_start_matches(['+', '-']);
+        let (integer, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let (integer, fraction) = (integer.trim_start_matches('0'), fraction.trim_end_matches('0'));
+        let zero = integer.is_empty() && fraction.is_empty();
+        (negative && !zero, integer, fraction)
+    }
+    let ((a_negative, a_integer, a_fraction), (b_negative, b_integer, b_fraction)) = (parts(a), parts(b));
+    let magnitude = a_integer
+        .len()
+        .cmp(&b_integer.len())
+        .then_with(|| a_integer.cmp(b_integer))
+        .then_with(|| a_fraction.cmp(b_fraction));
+    match (a_negative, b_negative) {
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, false) => std::cmp::Ordering::Less,
+        (false, false) => magnitude,
+        (true, true) => magnitude.reverse(),
+    }
+}
+
+/// Orders values that start with a year by the year's value (longer years are later, negative ones earlier), then by
+/// the text after it.
+fn compare_dated(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parts(text: &str) -> (bool, &str, &str) {
+        let negative = text.starts_with('-');
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        let length = unsigned.bytes().take_while(|b| b.is_ascii_digit()).count();
+        (negative, &unsigned[..length], &unsigned[length..])
+    }
+    let ((a_negative, a_year, a_rest), (b_negative, b_year, b_rest)) = (parts(a), parts(b));
+    let year = a_year.len().cmp(&b_year.len()).then_with(|| a_year.cmp(b_year));
+    match (a_negative, b_negative) {
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, false) => std::cmp::Ordering::Less,
+        (false, false) => year.then_with(|| a_rest.cmp(b_rest)),
+        (true, true) => year.reverse().then_with(|| a_rest.cmp(b_rest)),
+    }
+}
+
 /// The days of a month, in a year given by its digits (`None`: any year, as for `gMonthDay`).
 fn days_in_month(year: Option<&str>, month: u32) -> u32 {
     match month {
@@ -492,7 +535,8 @@ impl SimpleType {
         self.equal(&self.normalized(a), &self.normalized(b))
     }
 
-    /// Orders values: numbers by value, dates and times by their text (as ISO 8601 orders them).
+    /// Orders values: numbers by value, dates by year and then their text, times by their text (as ISO 8601 orders
+    /// them, timezones aside).
     fn compare(&self, a: &str, b: &str) -> Option<std::cmp::Ordering> {
         match self.primitive() {
             Some(builtin) if builtin.is_numeric() => {
@@ -504,7 +548,13 @@ impl SimpleType {
                 if let (Builtin::Integer(..), Ok(x), Ok(y)) = (builtin, a.parse::<i128>(), b.trim().parse::<i128>()) {
                     return Some(x.cmp(&y));
                 }
+                if builtin != Builtin::Float && is_decimal(a) && is_decimal(b.trim()) {
+                    return Some(compare_decimals(a, b.trim()));
+                }
                 parse(a)?.partial_cmp(&parse(b.trim())?)
+            }
+            Some(Builtin::Date | Builtin::DateTime | Builtin::GYear | Builtin::GYearMonth) => {
+                Some(compare_dated(a, b.trim()))
             }
             _ => Some(a.cmp(b.trim())),
         }
@@ -1582,6 +1632,20 @@ mod tests {
         assert!(check(fixed, "<r b='1'><n> 1 </n><s>a</s></r>").is_ok());
         assert!(check(fixed, "<r b='0'><n>1</n><s>a</s></r>").is_err());
         assert!(check(fixed, "<r><n>1</n><s> a </s></r>").unwrap_err().contains("fixed"));
+    }
+
+    #[test]
+    fn orders() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_decimals("100000000000000000000", "99999999999999999999.9"), Greater);
+        assert_eq!(compare_decimals("-1.50", "-1.5"), Equal);
+        assert_eq!(compare_decimals("-0.0", "+0"), Equal);
+        assert_eq!(compare_decimals("-2", "-1.9"), Less);
+        assert_eq!(compare_decimals("0.01", ".1"), Less);
+        assert_eq!(compare_dated("10000-01-01", "9999-12-31"), Greater);
+        assert_eq!(compare_dated("-0010-01-01", "-0009-01-01"), Less);
+        assert_eq!(compare_dated("-0001-01-01", "0001-01-01"), Less);
+        assert_eq!(compare_dated("2020-01-02", "2020-01-01"), Greater);
     }
 
     #[test]

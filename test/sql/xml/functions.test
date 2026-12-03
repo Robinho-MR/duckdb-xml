@@ -147,3 +147,9 @@ query I
 SELECT xpath_count(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000), '//a')
 ----
 100000
+
+# Only XML whitespace is trimmed: a no-break or line separator space is text
+query I
+SELECT xml_to_json('<r><b>&#x2028;</b><c>&#xA0;y&#xA0;</c><d> z </d></r>') = '{"r":{"b":"' || chr(8232) || '","c":"' || chr(160) || 'y' || chr(160) || '","d":"z"}}'
+----
+true

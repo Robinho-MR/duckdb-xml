@@ -338,7 +338,7 @@ fn element_json(doc: &Document, id: NodeId, out: &mut String, depth: usize) -> R
             _ => {}
         }
     }
-    let text = text.trim();
+    let text = text.trim_matches([' ', '\t', '\n', '\r']);
     if attributes.is_empty() && groups.is_empty() {
         if text.is_empty() {
             out.push_str("null");

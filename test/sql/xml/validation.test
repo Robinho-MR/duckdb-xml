@@ -118,3 +118,16 @@ true	<code>AB123</code>	NULL
 true	<code> x-abc </code>	NULL
 false	<code>AB1234</code>	the text of <code> "AB1234" does not match the pattern of its type
 false	<code>x-Abc</code>	the text of <code> "x-Abc" does not match the pattern of its type
+
+# dates must be days of their month, and times of a day
+query IIIIII
+SELECT xml_valid('<d>2024-02-29</d>', x), xml_valid('<d>2023-02-29</d>', x), xml_valid('<d>2024-04-31</d>', x), xml_valid('<d>1900-02-29</d>', x), xml_valid('<d>2000-02-29</d>', x), xml_valid('<d>2024-02-30Z</d>', x)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="d" type="xs:date"/></xs:schema>' AS x)
+----
+true	false	false	false	true	false
+
+query IIIII
+SELECT xml_valid('<t>24:00:00</t>', x), xml_valid('<t>24:30:00</t>', x), xml_valid('<t>12:00:60</t>', x), xml_valid('<t>12:00:00+14:00</t>', x), xml_valid('<t>12:00:00+14:30</t>', x)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="t" type="xs:time"/></xs:schema>' AS x)
+----
+true	false	false	true	false

@@ -135,9 +135,10 @@ impl Builtin {
             GMonth => value.strip_prefix("--").and_then(|r| two(r, 1, 12)).is_some_and(timezone),
             GMonthDay => value
                 .strip_prefix("--")
-                .and_then(|r| two(r, 1, 12))
-                .and_then(|r| r.strip_prefix('-'))
-                .and_then(|r| two(r, 1, 31))
+                .and_then(|r| {
+                    let month: u32 = r.get(..2)?.parse().ok()?;
+                    two(two(r, 1, 12)?.strip_prefix('-')?, 1, days_in_month(None, month))
+                })
                 .is_some_and(timezone),
             GDay => value.strip_prefix("---").and_then(|r| two(r, 1, 31)).is_some_and(timezone),
             HexBinary => value.len().is_multiple_of(2) && value.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -181,22 +182,54 @@ fn year(text: &str) -> Option<&str> {
 }
 
 fn date_part(text: &str) -> Option<&str> {
-    let rest = year(text)?.strip_prefix('-')?;
+    let after_year = year(text)?;
+    let digits = &text[..text.len() - after_year.len()];
+    let rest = after_year.strip_prefix('-')?;
+    let month: u32 = rest.get(..2)?.parse().ok()?;
     let rest = two(rest, 1, 12)?.strip_prefix('-')?;
-    two(rest, 1, 31)
+    two(rest, 1, days_in_month(Some(digits), month))
+}
+
+/// The days of a month, in a year given by its digits (`None`: any year, as for `gMonthDay`).
+fn days_in_month(year: Option<&str>, month: u32) -> u32 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            // Leap years by the last digits: divisible by 4, and by 400 when a century
+            let leap = year.is_none_or(|y| {
+                let y = y.trim_start_matches('-');
+                let last = |n: usize| y[y.len().saturating_sub(n)..].parse::<u32>().unwrap_or(0);
+                last(2) % 4 == 0 && (last(2) != 0 || last(4) % 400 == 0)
+            });
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 31,
+    }
 }
 
 fn time_part(text: &str) -> Option<&str> {
     let rest = two(text, 0, 24)?.strip_prefix(':')?;
     let rest = two(rest, 0, 59)?.strip_prefix(':')?;
-    let rest = two(rest, 0, 60)?;
-    match rest.strip_prefix('.') {
+    let rest = two(rest, 0, 59)?;
+    let (rest, zero_fraction) = match rest.strip_prefix('.') {
         Some(fraction) => {
             let length = fraction.bytes().take_while(|b| b.is_ascii_digit()).count();
-            (length > 0).then(|| &fraction[length..])
+            if length == 0 {
+                return None;
+            }
+            (&fraction[length..], fraction[..length].bytes().all(|b| b == b'0'))
         }
-        None => Some(rest),
+        None => (rest, true),
+    };
+    // 24:00:00 is the end of a day; no other time in hour 24
+    if text.starts_with("24") && !(text.starts_with("24:00:00") && zero_fraction) {
+        return None;
     }
+    Some(rest)
 }
 
 /// Nothing, `Z`, or `±hh:mm`.
@@ -204,10 +237,13 @@ fn timezone(text: &str) -> bool {
     match text.as_bytes().first() {
         None => true,
         Some(b'Z') => text.len() == 1,
-        Some(b'+' | b'-') => two(&text[1..], 0, 14)
-            .and_then(|r| r.strip_prefix(':'))
-            .and_then(|r| two(r, 0, 59))
-            .is_some_and(str::is_empty),
+        Some(b'+' | b'-') => {
+            two(&text[1..], 0, 14)
+                .and_then(|r| r.strip_prefix(':'))
+                .and_then(|r| two(r, 0, 59))
+                .is_some_and(str::is_empty)
+                && (text[1..3] != *"14" || &text[4..] == "00")
+        }
         _ => false,
     }
 }
@@ -1464,6 +1500,13 @@ mod tests {
         assert!(Float.accepts("1e3") && Float.accepts("-INF") && !Float.accepts("inf"));
         assert!(Date.accepts("2024-02-29") && Date.accepts("2024-02-29Z") && Date.accepts("-0044-03-15+01:00"));
         assert!(!Date.accepts("2024-2-29") && !Date.accepts("24-02-29"));
+        assert!(!Date.accepts("2024-02-30") && !Date.accepts("2023-02-29") && !Date.accepts("2024-04-31"));
+        assert!(Date.accepts("2000-02-29") && !Date.accepts("1900-02-29") && Date.accepts("12000-02-29"));
+        assert!(!Date.accepts("2100-02-29") && Date.accepts("-0004-02-29") && Date.accepts("2024-12-31"));
+        assert!(GMonthDay.accepts("--02-29") && !GMonthDay.accepts("--02-30") && !GMonthDay.accepts("--06-31"));
+        assert!(Time.accepts("24:00:00") && Time.accepts("24:00:00.000") && !Time.accepts("24:00:01"));
+        assert!(!Time.accepts("24:30:00") && !Time.accepts("12:00:60") && Time.accepts("23:59:59.999"));
+        assert!(Time.accepts("12:00:00+14:00") && !Time.accepts("12:00:00+14:30") && Time.accepts("12:00:00-13:59"));
         assert!(DateTime.accepts("2024-01-02T03:04:05.123-05:00") && !DateTime.accepts("2024-01-02 03:04:05"));
         assert!(
             Duration.accepts("P1Y2M3DT4H5M6.5S")

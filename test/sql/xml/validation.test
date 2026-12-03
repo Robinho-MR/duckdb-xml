@@ -144,3 +144,11 @@ SELECT xml_valid('<v>  a   b </v>', x), xml_valid('<v>a  b</v>', x)
 FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:whiteSpace value="collapse"/><xs:length value="3"/></xs:restriction></xs:simpleType></xs:element></xs:schema>' AS x)
 ----
 true	true
+
+# Text that is only whitespace is still text: a string of length one, and what a pattern matches
+query III
+SELECT xml_valid('<r> </r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:string"><xs:minLength value="1"/></xs:restriction></xs:simpleType></xs:element></xs:schema>'),
+    xml_valid('<r>&#10;</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="\n"/></xs:restriction></xs:simpleType></xs:element></xs:schema>'),
+    xml_valid('<r><s>a</s> </r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="s"/></xs:sequence></xs:complexType></xs:element></xs:schema>')
+----
+true	true	true

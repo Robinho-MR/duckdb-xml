@@ -1336,7 +1336,7 @@ impl Validator {
     /// Validates an XML document (a record): its document element against the declaration of its name.
     pub fn validate(&self, xml: &[u8], scratch: &mut Document) -> Result<(), String> {
         scratch
-            .reparse(xml, &ParseOptions { ignore_namespaces: false, keep_whitespace_text: false })
+            .reparse(xml, &ParseOptions { ignore_namespaces: false, keep_whitespace_text: true })
             .map_err(|e| format!("not well-formed: {e}"))?;
         self.validate_document(scratch)
     }

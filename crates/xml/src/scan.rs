@@ -621,6 +621,7 @@ impl TableFunctionCallbacks for XmlScan {
                                 let end = start + len;
                                 let record = &lazy.data[start..end];
                                 let result = check_utf8(record, offset)
+                                    .and_then(|()| check_object(self.objects, record))
                                     .and_then(|()| validate(bind_data, record, &mut local.validation));
                                 if result.is_ok() && self.objects {
                                     if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
@@ -696,6 +697,7 @@ impl TableFunctionCallbacks for XmlScan {
                 let offset = batch.base_offset + start as u64;
                 let rows_before = rows.builder.len;
                 let result = check_utf8(record, offset).and_then(|()| {
+                    check_object(self.objects, record)?;
                     validate(bind_data, record, &mut local.validation)?;
                     if self.objects {
                         if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
@@ -1010,6 +1012,14 @@ fn check_utf8(record: &[u8], offset: u64) -> std::result::Result<(), RecordError
         offset as usize,
         "invalid UTF-8 (set the encoding parameter if the file is not UTF-8)",
     )))
+}
+
+/// Checks that a record read as text is well-formed, as reading it into columns does.
+fn check_object(objects: bool, record: &[u8]) -> std::result::Result<(), RecordError> {
+    if objects {
+        xml_format::tokenizer::check_element(record).map_err(RecordError::Malformed)?;
+    }
+    Ok(())
 }
 
 /// Checks a record against `row_validation_xsd`.

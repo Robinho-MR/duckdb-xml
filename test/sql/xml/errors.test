@@ -168,3 +168,24 @@ SELECT count(*) FROM read_xml('data/xml/truncated.xml.gz', columns={'a': 'BIGINT
 incomplete deflate stream
 
 endloop
+
+# read_xml_objects checks that each record is well-formed, as read_xml does
+foreach parallel true false
+
+query I
+SELECT count(*) FROM read_xml_objects('__TEST_DIR__/unclosed.xml', buffer_size=4096, ignore_errors=true, parallel=${parallel})
+----
+4995
+
+statement error
+SELECT count(*) FROM read_xml_objects('__TEST_DIR__/unclosed.xml', buffer_size=4096, parallel=${parallel})
+----
+<REGEX>:.*not well-formed: end tag </r> does not match <b>.*
+
+endloop
+
+query I
+SELECT xml FROM read_xml_objects('data/xml/broken.xml', ignore_errors=true)
+----
+<row><a>1</a></row>
+<row><a>3</a></row>

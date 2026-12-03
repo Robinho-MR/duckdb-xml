@@ -435,6 +435,45 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
+/// Checks that `input` is one element whose tags nest and match, with well-formed tags and attributes (the text and
+/// its references are not checked, as they may use entities declared elsewhere).
+pub fn check_element(input: &[u8]) -> XmlResult<()> {
+    let mut tokenizer = Tokenizer::new(input);
+    let mut open: Vec<&[u8]> = Vec::new();
+    loop {
+        let position = tokenizer.position();
+        match tokenizer.next_token()? {
+            Some(Token::StartTag { name, attributes, self_closing }) => {
+                for attribute in attributes.iter() {
+                    attribute?;
+                }
+                if !self_closing {
+                    open.push(name);
+                }
+            }
+            Some(Token::EndTag { name }) => match open.pop() {
+                Some(start) if start == name => {}
+                Some(start) => {
+                    let message = format!(
+                        "end tag </{}> does not match <{}>",
+                        String::from_utf8_lossy(name),
+                        String::from_utf8_lossy(start)
+                    );
+                    return Err(XmlError::new(position, message));
+                }
+                None => return Err(XmlError::new(position, "end tag without a start tag")),
+            },
+            Some(Token::Doctype(_)) => return Err(XmlError::new(position, "DOCTYPE inside an element")),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    if !open.is_empty() {
+        return Err(XmlError::new(input.len(), "unexpected end of input inside an element"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

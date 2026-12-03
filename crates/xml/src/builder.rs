@@ -528,9 +528,20 @@ pub fn append_text(
         }};
     }
     match kind {
-        Kind::Varchar | Kind::Blob => {
+        Kind::Varchar => {
             let Builder::Str(b) = builder else { unreachable!() };
             b.push(text);
+        }
+        Kind::Blob => {
+            let Builder::Str(b) = builder else { unreachable!() };
+            if !text.contains(&b'\\') {
+                b.push(text);
+            } else {
+                match unescape_blob(text) {
+                    Some(bytes) => b.push(&bytes),
+                    None => return fail(),
+                }
+            }
         }
         Kind::Boolean => {
             let Builder::Bool(b) = builder else { unreachable!() };
@@ -697,5 +708,37 @@ mod tests {
         assert_eq!(strings.len(), 1);
         assert_eq!(strings.long_bytes, 25);
         assert!(strings.nulls.is_empty());
+    }
+}
+
+/// Decodes DuckDB's text form of a BLOB, as the VARCHAR to BLOB cast does: `\\xHH` is one byte, other bytes stand
+/// for themselves, and any other backslash is an error.
+fn unescape_blob(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] != b'\\' {
+            out.push(text[i]);
+            i += 1;
+            continue;
+        }
+        let digits = text.get(i + 1..i + 4).filter(|d| d[0] == b'x' || d[0] == b'X')?;
+        if !digits[1..].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        out.push(u8::from_str_radix(std::str::from_utf8(&digits[1..]).ok()?, 16).ok()?);
+        i += 4;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod blob_tests {
+    #[test]
+    fn unescape_blob() {
+        assert_eq!(super::unescape_blob(br"a\x00\xFFb").unwrap(), b"a\x00\xffb");
+        assert!(super::unescape_blob(br"\x0").is_none());
+        assert!(super::unescape_blob(br"\n").is_none());
+        assert!(super::unescape_blob(br"\x+1").is_none());
     }
 }

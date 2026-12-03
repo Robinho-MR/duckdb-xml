@@ -183,3 +183,17 @@ statement error
 SELECT to_xml(MAP {'a<b': 1})
 ----
 'a<b' is not a valid XML name
+
+# BLOBs are written in DuckDB's text form and read back from it, as the VARCHAR to BLOB cast does
+statement ok
+COPY (SELECT '\x00\xFFa'::BLOB AS b, 'x'::BLOB AS c) TO '__TEST_DIR__/blob.xml' (FORMAT xml)
+
+query II
+SELECT b = '\x00\xFFa'::BLOB, c FROM read_xml('__TEST_DIR__/blob.xml', columns={'b': 'BLOB', 'c': 'BLOB'})
+----
+true	x
+
+query I
+SELECT from_xml('<r><b>a\b</b></r>', 'b BLOB') IS NULL
+----
+true

@@ -130,3 +130,26 @@ query III
 SELECT from_xml('<r><v>&#0;</v></r>', 'v VARCHAR') IS NULL, xml_valid('<r>&#1;</r>'), xml_valid('<r>&#9;&#x10FFFF;</r>')
 ----
 true	false	true
+
+# a record with a tag that is not closed ends at its own end tag, as in Spark, so the records after it are still read
+statement ok
+COPY (SELECT '<rows>' || string_agg(CASE WHEN i % 1000 = 17 THEN '<r><a>' || i || '</a><b>oops</r>' ELSE '<r><a>' || i || '</a><b>t</b></r>' END, '' ORDER BY i) || '</rows>' AS x FROM range(5000) t(i)) TO '__TEST_DIR__/unclosed.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+foreach parallel true false
+
+query II
+SELECT count(*), sum(a) FROM read_xml('__TEST_DIR__/unclosed.xml', columns={'a': 'BIGINT', 'b': 'VARCHAR'}, buffer_size=4096, ignore_errors=true, parallel=${parallel})
+----
+4995	12487415
+
+query II
+SELECT count(*), list(_corrupt_record ORDER BY _corrupt_record)[1] FROM read_xml('__TEST_DIR__/unclosed.xml', columns={'a': 'BIGINT', 'b': 'VARCHAR', '_corrupt_record': 'VARCHAR'}, buffer_size=4096, mode='PERMISSIVE', parallel=${parallel}) WHERE _corrupt_record IS NOT NULL
+----
+5	<r><a>1017</a><b>oops</r>
+
+statement error
+SELECT sum(a), max(b) FROM read_xml('__TEST_DIR__/unclosed.xml', columns={'a': 'BIGINT', 'b': 'VARCHAR'}, buffer_size=4096, parallel=${parallel})
+----
+<REGEX>:.*not well-formed: end tag </r> does not match <b>.*
+
+endloop

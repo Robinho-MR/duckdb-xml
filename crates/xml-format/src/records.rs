@@ -259,7 +259,7 @@ impl RecordSplitter {
                             *pos = tag_end + 1;
                             return Ok(Split::Record { start: at, end: tag_end + 1 });
                         }
-                        return match self.find_record_end(buf, tag_end + 1)? {
+                        return match self.find_record_end(buf, at, tag_end)? {
                             Some(end) => {
                                 *pos = end;
                                 Ok(Split::Record { start: at, end })
@@ -326,25 +326,29 @@ impl RecordSplitter {
         Err(XmlError::new(at, "unrecognised markup after '<!'"))
     }
 
-    /// Finds the end of the record whose start tag ends just before `from`.
-    fn find_record_end(&self, buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
-        find_element_end(buf, from)
+    /// Finds the end of the record whose start tag spans `start..=tag_end`.
+    fn find_record_end(&self, buf: &[u8], start: usize, tag_end: usize) -> XmlResult<Option<usize>> {
+        record_end(buf, start, tag_end)
     }
 
     /// [`RecordSplitter::find_record_end`] one byte at a time, to check the block-wise scan against.
     #[doc(hidden)]
-    pub fn find_record_end_reference(&self, buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
+    pub fn find_record_end_reference(&self, buf: &[u8], from: usize, name: &[u8]) -> XmlResult<(Option<usize>, bool)> {
+        let mut named = false;
         let mut depth = 1usize;
         let mut pos = from;
         while let Some(at) = find_byte(buf, pos, b'<') {
-            let Some(&next) = buf.get(at + 1) else { return Ok(None) };
+            let Some(&next) = buf.get(at + 1) else { return Ok((None, named)) };
             match next {
                 b'/' => {
-                    let Some(end) = find_byte(buf, at, b'>') else { return Ok(None) };
+                    let Some(end) = find_byte(buf, at, b'>') else { return Ok((None, named)) };
                     depth -= 1;
                     pos = end + 1;
                     if depth == 0 {
-                        return Ok(Some(pos));
+                        return Ok((Some(pos), named));
+                    }
+                    if !name.is_empty() && buf.get(at + 2..at + 2 + name.len()) == Some(name) {
+                        named = true;
                     }
                 }
                 b'!' => {
@@ -358,17 +362,17 @@ impl RecordSplitter {
                     } else {
                         return Err(XmlError::new(at, "unexpected markup inside an element"));
                     };
-                    let Some(end) = end else { return Ok(None) };
+                    let Some(end) = end else { return Ok((None, named)) };
                     pos = end;
                 }
                 b'?' => {
                     let Some(end) = memmem::find(&buf[at + 2..], b"?>").map(|n| at + 2 + n + 2) else {
-                        return Ok(None);
+                        return Ok((None, named));
                     };
                     pos = end;
                 }
                 _ => {
-                    let Some(end) = find_tag_end(buf, at + 1) else { return Ok(None) };
+                    let Some(end) = find_tag_end(buf, at + 1) else { return Ok((None, named)) };
                     if buf[end - 1] != b'/' {
                         depth += 1;
                     }
@@ -376,17 +380,20 @@ impl RecordSplitter {
                 }
             }
         }
-        Ok(None)
+        Ok((None, named))
     }
 }
 
-/// The end of the element whose start tag ends just before `from`.
-fn find_element_end(buf: &[u8], from: usize) -> XmlResult<Option<usize>> {
-    match crate::structural::find_element_end(buf, from) {
-        ElementEnd::Found { end, .. } => Ok(Some(end)),
-        ElementEnd::Truncated => Ok(None),
-        ElementEnd::Markup(at) => Err(XmlError::new(at, "unexpected markup inside an element")),
-    }
+/// The end of the element whose start tag spans `start..=tag_end`, as [`recover_end`] finds it.
+fn record_end(buf: &[u8], start: usize, tag_end: usize) -> XmlResult<Option<usize>> {
+    let name = tag_name(buf, start + 1);
+    let (end, named) = crate::structural::find_named_element_end(buf, tag_end + 1, name);
+    let end = match end {
+        ElementEnd::Found { end, .. } => Some(end),
+        ElementEnd::Truncated => None,
+        ElementEnd::Markup(at) => return Err(XmlError::new(at, "unexpected markup inside an element")),
+    };
+    Ok(recover_end(buf, name, tag_end, end, named))
 }
 
 /// The end of the element whose start tag begins at `start`, or `None` when `buf` ends first.
@@ -395,7 +402,61 @@ pub fn element_end(buf: &[u8], start: usize) -> XmlResult<Option<usize>> {
     if buf[tag_end - 1] == b'/' {
         return Ok(Some(tag_end + 1));
     }
-    find_element_end(buf, tag_end + 1)
+    record_end(buf, start, tag_end)
+}
+
+/// The name of the tag whose `<` (or `</`) ends just before `from`.
+fn tag_name(buf: &[u8], from: usize) -> &[u8] {
+    let rest = &buf[from.min(buf.len())..];
+    let len = rest.iter().position(|b| is_whitespace(*b) || *b == b'/' || *b == b'>').unwrap_or(rest.len());
+    &rest[..len]
+}
+
+/// The end of an element named `name` whose start tag ends at `tag_end`, given where its nesting ends: `end`, or
+/// `None` when it does not by the end of `buf`; `named` says whether an end tag before that starts with `</name`. A tag inside that is not closed would take the elements after
+/// it along, so the element ends at the first end tag of its name that the nesting of its name alone closes, if that
+/// comes first, as Spark finds records. A well-formed element ends there anyway. Either end is found from the bytes up
+/// to it, so the result does not depend on how much of the input `buf` holds.
+fn recover_end(buf: &[u8], name: &[u8], tag_end: usize, end: Option<usize>, named: bool) -> Option<usize> {
+    match end {
+        // Without an end tag of the name before the last, that end is the first
+        Some(end) if !named => Some(end),
+        Some(end) => Some(end_by_name(buf, name, tag_end, end).unwrap_or(end)),
+        None => end_by_name(buf, name, tag_end, buf.len()),
+    }
+}
+
+/// The position after the first end tag named `name` in `buf[..end]` that the nesting of elements of that name alone
+/// closes, counted from `tag_end`, the `>` of a start tag of that name.
+fn end_by_name(buf: &[u8], name: &[u8], tag_end: usize, end: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut pos = tag_end + 1;
+    while let Some(at) = find_byte(&buf[..end], pos, b'<') {
+        let rest = &buf[at..end];
+        let skip = |open: &[u8], close: &[u8]| {
+            rest.starts_with(open)
+                .then(|| memmem::find(&rest[open.len()..], close).map(|n| at + open.len() + n + close.len()))
+        };
+        if let Some(markup_end) =
+            skip(b"<!--", b"-->").or_else(|| skip(b"<![CDATA[", b"]]>")).or_else(|| skip(b"<?", b"?>"))
+        {
+            pos = markup_end?;
+            continue;
+        }
+        let gt = find_tag_end(&buf[..end], at + 1)?;
+        if rest.get(1) == Some(&b'/') {
+            if tag_name(buf, at + 2) == name {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(gt + 1);
+                }
+            }
+        } else if tag_name(buf, at + 1) == name && buf[gt - 1] != b'/' {
+            depth += 1;
+        }
+        pos = gt + 1;
+    }
+    None
 }
 
 /// [`element_end`] one byte at a time, to check the block-wise scan against.
@@ -406,7 +467,9 @@ pub fn element_end_reference(buf: &[u8], start: usize) -> XmlResult<Option<usize
         return Ok(Some(tag_end + 1));
     }
     let splitter = RecordSplitter::new(RecordSelector::root_children(), false);
-    splitter.find_record_end_reference(buf, tag_end + 1)
+    let name = tag_name(buf, start + 1);
+    let (end, named) = splitter.find_record_end_reference(buf, tag_end + 1, name)?;
+    Ok(recover_end(buf, name, tag_end, end, named))
 }
 
 /// The first position at or after `from` where a start tag named `tag` begins, judged by the bytes alone.

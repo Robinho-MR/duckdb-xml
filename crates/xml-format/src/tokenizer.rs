@@ -400,6 +400,23 @@ impl<'a> Tokenizer<'a> {
         Err(self.error(pos, "unrecognised markup after '<!'"))
     }
 
+    /// [`Tokenizer::skip_element`] of an element named `name`, which its end tag must match. The tags between are
+    /// only counted.
+    pub fn skip_element_of(&mut self, name: &[u8]) -> XmlResult<(usize, usize)> {
+        let (start, close) = self.skip_element()?;
+        let rest = &self.input[close + 2..];
+        let end = &rest[..rest.iter().position(|b| is_whitespace(*b) || *b == b'>').unwrap_or(rest.len())];
+        if end != name {
+            let message = format!(
+                "end tag </{}> does not match <{}>",
+                String::from_utf8_lossy(end),
+                String::from_utf8_lossy(name)
+            );
+            return Err(self.error(close, message));
+        }
+        Ok((start, close))
+    }
+
     /// Skips the content of the element whose start tag was just read, up to and including its end tag. Returns the
     /// range of the content within the input.
     pub fn skip_element(&mut self) -> XmlResult<(usize, usize)> {

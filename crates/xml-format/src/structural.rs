@@ -160,18 +160,32 @@ pub enum ElementEnd {
 /// Finds the end of the element whose start tag ends just before `from`, visiting its tags only: their `<` and `>`
 /// come from block-wise bitmasks.
 pub fn find_element_end(buf: &[u8], from: usize) -> ElementEnd {
+    find_end(buf, from, &[]).0
+}
+
+/// [`find_element_end`] of an element named `name`, and whether an end tag before its own starts with `</name`.
+pub fn find_named_element_end(buf: &[u8], from: usize, name: &[u8]) -> (ElementEnd, bool) {
+    find_end(buf, from, name)
+}
+
+#[inline(always)]
+fn find_end(buf: &[u8], from: usize, name: &[u8]) -> (ElementEnd, bool) {
+    let mut named = false;
     let mut scanner = Scanner::new(buf);
     let mut depth = 1usize;
     let mut pos = from;
     while let Some(at) = scanner.next_lt(pos) {
-        let Some(&next) = buf.get(at + 1) else { return ElementEnd::Truncated };
+        let Some(&next) = buf.get(at + 1) else { return (ElementEnd::Truncated, named) };
         match next {
             b'/' => {
-                let Some(end) = scanner.next_gt(at) else { return ElementEnd::Truncated };
+                let Some(end) = scanner.next_gt(at) else { return (ElementEnd::Truncated, named) };
                 depth -= 1;
                 pos = end + 1;
                 if depth == 0 {
-                    return ElementEnd::Found { close: at, end: pos };
+                    return (ElementEnd::Found { close: at, end: pos }, named);
+                }
+                if !name.is_empty() && buf.get(at + 2..at + 2 + name.len()) == Some(name) {
+                    named = true;
                 }
             }
             b'!' => {
@@ -183,24 +197,24 @@ pub fn find_element_end(buf: &[u8], from: usize) -> ElementEnd {
                 } else if rest.len() < 9 && (b"<![CDATA[".starts_with(rest) || b"<!--".starts_with(rest)) {
                     None
                 } else {
-                    return ElementEnd::Markup(at);
+                    return (ElementEnd::Markup(at), named);
                 };
-                let Some(end) = end else { return ElementEnd::Truncated };
+                let Some(end) = end else { return (ElementEnd::Truncated, named) };
                 pos = end;
             }
             b'?' => {
                 let Some(end) = memmem::find(&buf[at + 2..], b"?>").map(|n| at + 2 + n + 2) else {
-                    return ElementEnd::Truncated;
+                    return (ElementEnd::Truncated, named);
                 };
                 pos = end;
             }
             _ => {
-                let Some(gt) = scanner.next_gt(at + 1) else { return ElementEnd::Truncated };
+                let Some(gt) = scanner.next_gt(at + 1) else { return (ElementEnd::Truncated, named) };
                 // A quote before the `>` may hide it in an attribute value: then the tag is read byte by byte
                 let end = if scanner.quote_between(at + 1, gt) == Some(false) {
                     gt
                 } else {
-                    let Some(end) = find_tag_end(buf, at + 1) else { return ElementEnd::Truncated };
+                    let Some(end) = find_tag_end(buf, at + 1) else { return (ElementEnd::Truncated, named) };
                     end
                 };
                 if buf[end - 1] != b'/' {
@@ -210,7 +224,7 @@ pub fn find_element_end(buf: &[u8], from: usize) -> ElementEnd {
             }
         }
     }
-    ElementEnd::Truncated
+    (ElementEnd::Truncated, named)
 }
 
 #[cfg(test)]

@@ -509,7 +509,7 @@ impl<'a> RecordParser<'a> {
                         let Kind::List(item) = &value_spec.kind else {
                             if seen.iter().any(|k| k == key) {
                                 if !self_closing {
-                                    tokenizer.skip_element()?;
+                                    tokenizer.skip_element_of(child)?;
                                 }
                                 continue;
                             }
@@ -540,7 +540,7 @@ impl<'a> RecordParser<'a> {
                             values.open = Some(last.offset);
                         } else if seen.iter().any(|k| k == key) {
                             if !self_closing {
-                                tokenizer.skip_element()?;
+                                tokenizer.skip_element_of(child)?;
                             }
                             continue;
                         } else {
@@ -668,7 +668,7 @@ impl<'a> RecordParser<'a> {
                 if spec.stops_early { builder.filled.iter().filter(|f| !**f).count() } else { usize::MAX };
             loop {
                 if unfilled == 0 {
-                    tokenizer.skip_element()?;
+                    tokenizer.skip_element_of(name)?;
                     break;
                 }
                 let position = tokenizer.position();
@@ -676,7 +676,7 @@ impl<'a> RecordParser<'a> {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
                         let Some(index) = spec.element(options.element_name(child), hint) else {
                             if !self_closing {
-                                tokenizer.skip_element()?;
+                                tokenizer.skip_element_of(child)?;
                             }
                             if let Some(wildcard) = spec.wildcard_field {
                                 if !spec.is_known(options.element_name(child)) {
@@ -731,7 +731,7 @@ impl<'a> RecordParser<'a> {
                             _ if builder.filled[index] => {
                                 // A repeated element of a field that is not a list: the first occurrence wins
                                 if !self_closing {
-                                    tokenizer.skip_element()?;
+                                    tokenizer.skip_element_of(child)?;
                                 }
                             }
                             _ => {

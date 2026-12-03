@@ -46,6 +46,13 @@ pub struct RecordParser<'a> {
     json_fields: Vec<JsonField>,
 }
 
+/// Ends the list [`RecordParser::convert_text`] leaves open for a LIST value that is complete, such as a MAP entry's.
+fn close_list(spec: &Spec, builder: &mut Builder) {
+    if let (Kind::List(_), Builder::List(list)) = (&spec.kind, builder) {
+        list.close();
+    }
+}
+
 /// How deeply the elements of a VARIANT nest at most.
 const MAX_VARIANT_DEPTH: usize = 63;
 
@@ -159,7 +166,10 @@ impl<'a> RecordParser<'a> {
                     return Ok(());
                 }
                 list.open();
-                self.convert_text(field_name, child, &mut list.child, text)
+                self.convert_text(field_name, child, &mut list.child, text)?;
+                // The text is one complete item, even when the item is itself a list
+                close_list(child, &mut list.child);
+                Ok(())
             }
             Kind::Struct(fields) => {
                 // Text for a STRUCT goes to its value field
@@ -189,6 +199,7 @@ impl<'a> RecordParser<'a> {
                 let key = options.value_tag.clone();
                 self.convert_text(field_name, &entry.fields[0].spec, &mut entries.fields[0], key.as_bytes())?;
                 self.convert_text(field_name, &entry.fields[1].spec, &mut entries.fields[1], text)?;
+                close_list(&entry.fields[1].spec, &mut entries.fields[1]);
                 entries.len += 1;
                 list.open = Some((entries.len - 1) as u64);
                 list.close();
@@ -485,6 +496,7 @@ impl<'a> RecordParser<'a> {
                 self.convert_text(field_name, key_spec, &mut entries.fields[0], &key)?;
                 seen.push(key);
                 self.convert_text(field_name, value_spec, &mut entries.fields[1], &value)?;
+                close_list(value_spec, &mut entries.fields[1]);
                 entries.len += 1;
                 count += 1;
             }
@@ -599,6 +611,7 @@ impl<'a> RecordParser<'a> {
             let key = options.value_tag.clone();
             self.convert_text(field_name, key_spec, &mut entries.fields[0], key.as_bytes())?;
             self.convert_text(field_name, value_spec, &mut entries.fields[1], value)?;
+            close_list(value_spec, &mut entries.fields[1]);
             entries.len += 1;
             count += 1;
         }

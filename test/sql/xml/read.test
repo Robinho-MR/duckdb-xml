@@ -315,3 +315,10 @@ query II
 SELECT from_xml('<r><a>2020-01-01Z</a><b>2020-01-01-05:00</b><c>2020-01-01+14:00</c></r>', 'a DATE, b DATE, c DATE'), schema_of_xml('<r><a>2020-01-01Z</a></r>')
 ----
 {'a': 2020-01-01, 'b': 2020-01-01, 'c': 2020-01-01}	STRUCT(a DATE)
+
+# Text and attributes read into a MAP with LIST values, and into a list of lists, are complete items
+query IIII
+SELECT from_xml('<r x="1"/>', '_x MAP(VARCHAR, INT[])'), from_xml('<r><m k="1">5<a>2</a><a>3</a></m></r>', 'm MAP(VARCHAR, INT[])'),
+    from_xml('<r x="1"/>', '_x INT[][]'), from_xml('<r><m k="1"/><m>4</m></r>', 'm MAP(VARCHAR, INT[][])[]')
+----
+{'_x': {_VALUE=[1]}}	{'m': {_k=[1], a=[2, 3], _VALUE=[5]}}	{'_x': [[1]]}	{'m': [{_k=[[1]]}, {_VALUE=[[4]]}]}

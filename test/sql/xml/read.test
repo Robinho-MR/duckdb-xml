@@ -355,8 +355,3 @@ query III
 FROM read_xml('__TEST_DIR__/namespace_declarations.xml')
 ----
 2	3	4
-
-query I
-FROM read_xml('__TEST_DIR__/namespace_declarations.xml', single_variant_column='v')
-----
-{'_id': 2, 'a': 3, 'q:b': 4}

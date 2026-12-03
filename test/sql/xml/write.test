@@ -251,3 +251,27 @@ query I
 SELECT s = 'a' || chr(13) || 'b&c' || chr(13) FROM read_xml('__TEST_DIR__/cr.xml', columns={'s': 'VARCHAR'}, trim_whitespace=false)
 ----
 true
+
+# null_value writes the NULLs inside lists and structs too, and they read back as NULL
+statement ok
+COPY (SELECT [1, NULL, 2] AS l, {'a': NULL, 'b': 1} AS s, [[1], NULL, [NULL], []] AS ll, [{'p': 1}, NULL] AS ls) TO '__TEST_DIR__/nested_nulls.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/nested_nulls.xml')
+----
+<ROWS><ROW><l>1</l><l>NIL</l><l>2</l><s><a>NIL</a><b>1</b></s><ll><item>1</item></ll><ll>NIL</ll><ll><item>NIL</item></ll><ll></ll><ls><p>1</p></ls><ls>NIL</ls></ROW></ROWS>
+
+query IIII
+FROM read_xml('__TEST_DIR__/nested_nulls.xml', null_value='NIL', columns={'l': 'INT[]', 's': 'STRUCT(a INT, b INT)', 'll': 'INT[][]', 'ls': 'STRUCT(p INT)[]'})
+----
+[1, NULL, 2]	{'a': NULL, 'b': 1}	[[1], NULL, [NULL], []]	[{'p': 1}, NULL]
+
+# values that DuckDB writes but the fast paths do not read convert through DuckDB's cast
+statement ok
+COPY (SELECT date, timestamp, timestamp_s, timestamp_ms, timestamp_ns, time FROM test_all_types()) TO '__TEST_DIR__/extreme_dates.xml' (FORMAT xml)
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/extreme_dates.xml', columns={'date': 'DATE', 'timestamp': 'TIMESTAMP', 'timestamp_s': 'TIMESTAMP_S', 'timestamp_ms': 'TIMESTAMP_MS', 'timestamp_ns': 'TIMESTAMP_NS', 'time': 'TIME'}) r POSITIONAL JOIN (SELECT date, timestamp, timestamp_s, timestamp_ms, timestamp_ns, time FROM test_all_types()) o
+WHERE r.date IS NOT DISTINCT FROM o.date AND r.timestamp IS NOT DISTINCT FROM o.timestamp AND r.timestamp_s IS NOT DISTINCT FROM o.timestamp_s AND r.timestamp_ms IS NOT DISTINCT FROM o.timestamp_ms AND r.timestamp_ns IS NOT DISTINCT FROM o.timestamp_ns AND r.time IS NOT DISTINCT FROM o.time
+----
+3

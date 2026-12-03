@@ -552,6 +552,28 @@ impl Node<'_> {
         })
     }
 
+    /// [`Node::write`], but a NULL is an element holding `null`, when given.
+    fn write_or_null(
+        &self,
+        factory: Factory,
+        name: &str,
+        row: usize,
+        options: &MappingOptions,
+        null: Option<&str>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let start = out.len();
+        self.write(factory, name, row, options, null, out)?;
+        if let Some(null) = null.filter(|_| out.len() == start) {
+            if !self.is_valid(row)? {
+                push_tag(out, false, name);
+                escape_text(null.as_bytes(), out);
+                push_tag(out, true, name);
+            }
+        }
+        Ok(())
+    }
+
     /// Writes row `row` as the content of an element named `name` (or as repeated elements for a list), as
     /// [`value_xml`] writes a value; nothing for NULL.
     fn write(
@@ -560,6 +582,7 @@ impl Node<'_> {
         name: &str,
         row: usize,
         options: &MappingOptions,
+        null: Option<&str>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         match self {
@@ -595,7 +618,7 @@ impl Node<'_> {
                     cell_text(cells, row, false, out)?;
                 }
                 for (field, element) in elements {
-                    element.write(factory, field, row, options, out)?;
+                    element.write_or_null(factory, field, row, options, null, out)?;
                 }
                 if out.len() == content {
                     out.pop();
@@ -609,10 +632,16 @@ impl Node<'_> {
                 for item in entry.offset as usize..(entry.offset + entry.length) as usize {
                     if *nested {
                         push_tag(out, false, name);
-                        child.write(factory, &options.array_element_name, item, options, out)?;
+                        let content = out.len();
+                        child.write(factory, &options.array_element_name, item, options, null, out)?;
+                        if let Some(null) =
+                            null.filter(|_| out.len() == content && !child.is_valid(item).unwrap_or(true))
+                        {
+                            escape_text(null.as_bytes(), out);
+                        }
                         push_tag(out, true, name);
                     } else {
-                        child.write(factory, name, item, options, out)?;
+                        child.write_or_null(factory, name, item, options, null, out)?;
                     }
                 }
             }
@@ -677,16 +706,10 @@ impl Xml {
                             content.extend_from_slice(b"\n    ");
                         }
                         let written = content.len();
-                        node.write(factory, &column.tag, row, &options.mapping, &mut content)?;
+                        let null = options.null_value.as_deref();
+                        node.write_or_null(factory, &column.tag, row, &options.mapping, null, &mut content)?;
                         if content.len() == written {
-                            match &options.null_value {
-                                Some(null) if !node.is_valid(row)? => {
-                                    push_tag(&mut content, false, &column.tag);
-                                    escape_text(null.as_bytes(), &mut content);
-                                    push_tag(&mut content, true, &column.tag);
-                                }
-                                _ => content.truncate(start),
-                            }
+                            content.truncate(start);
                         }
                         has_children |= content.len() > start;
                     }

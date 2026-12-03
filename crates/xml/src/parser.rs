@@ -225,23 +225,10 @@ impl<'a> RecordParser<'a> {
         match &spec.kind {
             Kind::Struct(fields) => {
                 let Builder::Struct(b) = builder else { unreachable!() };
-                if attributes.is_empty() {
-                    // An empty element is NULL, as for the other types
-                    if self_closing {
-                        b.push_null();
-                        return Ok(());
-                    }
-                    let input = tokenizer.input();
-                    let after = tokenizer.position();
-                    if input.get(after..after + 2) == Some(b"</") {
-                        if let Ok(Some(Token::EndTag { name: end })) = tokenizer.next_token() {
-                            if end == name {
-                                b.push_null();
-                                return Ok(());
-                            }
-                        }
-                        tokenizer.set_position(after);
-                    }
+                // An empty element is NULL, as for the other types
+                if attributes.is_empty() && self.null_element(tokenizer, name, self_closing, true) {
+                    b.push_null();
+                    return Ok(());
                 }
                 self.struct_element(tokenizer, name, attributes, self_closing, fields, b, depth)
             }
@@ -252,6 +239,11 @@ impl<'a> RecordParser<'a> {
             Kind::List(child) => {
                 // An element whose type is a list itself: its child elements are the items
                 let Builder::List(list) = builder else { unreachable!() };
+                // Empty, it is an empty list
+                if !self_closing && self.null_element(tokenizer, name, self_closing, false) {
+                    list.push_null();
+                    return Ok(());
+                }
                 list.open();
                 self.items(tokenizer, field_name, name, self_closing, child, &mut list.child, depth, true)?;
                 list.close();
@@ -619,6 +611,29 @@ impl<'a> RecordParser<'a> {
             list.close();
         }
         Ok(())
+    }
+
+    /// Whether the element whose start tag was just read is NULL: holding a null value only, or (with `empty`)
+    /// nothing. Then it is read past its end tag; otherwise the position is left at its content.
+    fn null_element(&self, tokenizer: &mut Tokenizer<'_>, name: &[u8], self_closing: bool, empty: bool) -> bool {
+        if self_closing {
+            return true;
+        }
+        let input = tokenizer.input();
+        let after = tokenizer.position();
+        let Some(text_end) = xml_format::tokenizer::find_byte(input, after, b'<') else { return false };
+        let text = trim_whitespace(&input[after..text_end]);
+        if (text.is_empty() && !empty) || !self.options.is_null(text) {
+            return false;
+        }
+        tokenizer.set_position(text_end);
+        if let Ok(Some(Token::EndTag { name: end })) = tokenizer.next_token() {
+            if end == name {
+                return true;
+            }
+        }
+        tokenizer.set_position(after);
+        false
     }
 
     #[allow(clippy::too_many_arguments)]

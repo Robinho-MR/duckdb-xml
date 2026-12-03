@@ -185,7 +185,7 @@ are left out. What `read_xml` reads, it writes back.
 | `array_element_name` | `item` | Element of each inner list of a list of lists |
 | `declaration` | true | Write `<?xml version="1.0" encoding="UTF-8"?>` |
 | `pretty` | true | One element per line, indented |
-| `null_value` | | Write NULLs as elements holding this text |
+| `null_value` | | Write NULLs, in lists and structs too, as elements holding this text (read them back with `null_value`) |
 | `compression` | from the file name | `none`, `gzip`, `zstd`, `bzip2` |
 | `batch_size` | 100000 | Rows rendered (and compressed) per thread at a time |
 

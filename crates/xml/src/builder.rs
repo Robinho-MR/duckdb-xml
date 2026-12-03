@@ -643,6 +643,11 @@ pub fn append_text(
                     parse_date(text).or_else(|| parse_timestamp(text).map(|(m, _)| m.div_euclid(86_400_000_000) as i32))
                 }
             };
+            // What the fast path does not read (`(BC)`, `infinity`, ...), DuckDB's cast may
+            let days = days.or_else(|| {
+                let fallback = context.date_format.is_none().then(|| cast_named(text, "DATE", context)).flatten();
+                fallback.and_then(|v| v.as_date().ok())
+            });
             match days {
                 Some(v) => b.push(v),
                 None => return fail(),
@@ -650,14 +655,36 @@ pub fn append_text(
         }
         Kind::Time => {
             let Builder::I64(b) = builder else { unreachable!() };
-            match parse_time(text) {
+            match parse_time(text).or_else(|| cast_named(text, "TIME", context).and_then(|v| v.as_time().ok())) {
                 Some(v) => b.push(v),
                 None => return fail(),
             }
         }
         Kind::Timestamp | Kind::TimestampSec | Kind::TimestampMs | Kind::TimestampNs => {
             let Builder::I64(b) = builder else { unreachable!() };
-            let Some((micros, _)) = timestamp(text, context) else { return fail() };
+            let Some((micros, _)) = timestamp(text, context) else {
+                let value = if context.timestamp_format.is_some() {
+                    None
+                } else {
+                    match kind {
+                        Kind::TimestampSec => {
+                            cast_named(text, "TIMESTAMP_S", context).and_then(|v| v.as_timestamp_sec().ok())
+                        }
+                        Kind::TimestampMs => {
+                            cast_named(text, "TIMESTAMP_MS", context).and_then(|v| v.as_timestamp_ms().ok())
+                        }
+                        Kind::TimestampNs => {
+                            cast_named(text, "TIMESTAMP_NS", context).and_then(|v| v.as_timestamp_ns().ok())
+                        }
+                        _ => cast_named(text, "TIMESTAMP", context).and_then(|v| v.as_timestamp().ok()),
+                    }
+                };
+                match value {
+                    Some(v) => b.push(v),
+                    None => return fail(),
+                }
+                return Ok(());
+            };
             b.push(match kind {
                 Kind::TimestampSec => micros.div_euclid(1_000_000),
                 Kind::TimestampMs => micros.div_euclid(1_000),
@@ -704,6 +731,13 @@ pub fn append_text(
         Kind::Struct(_) | Kind::List(_) | Kind::Map(_) => unreachable!("nested values are not converted from text"),
     }
     Ok(())
+}
+
+/// `text` cast to the type named `type_name` by DuckDB; `None` when it does not convert.
+fn cast_named(text: &[u8], type_name: &str, context: &ConvertContext<'_>) -> Option<Value> {
+    let text = std::str::from_utf8(text).ok()?;
+    let target = context.factory.parse_type(type_name).ok()?;
+    Value::varchar(context.factory, text).ok()?.cast(context.factory, &target).ok()
 }
 
 fn cast_text(text: &[u8], kind: &Kind, context: &ConvertContext<'_>) -> std::result::Result<Value, ConvertError> {

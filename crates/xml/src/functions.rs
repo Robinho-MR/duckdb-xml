@@ -623,10 +623,9 @@ fn schema_type(factory: Factory, arguments: &[BindArgument]) -> Result<LogicalTy
     let trimmed = text.trim();
     let ty = if trimmed.eq_ignore_ascii_case("VARIANT") || trimmed.eq_ignore_ascii_case("JSON") {
         return factory.parse_type(&trimmed.to_ascii_uppercase());
-    } else if trimmed.to_ascii_uppercase().starts_with("STRUCT") {
-        factory.parse_type(trimmed)
     } else {
-        factory.parse_type(&format!("STRUCT({trimmed})"))
+        // A whole type, else a list of fields (whose first name may well start with STRUCT)
+        factory.parse_type(trimmed).or_else(|_| factory.parse_type(&format!("STRUCT({trimmed})")))
     }
     .map_err(|e| invalid(format!("from_xml: invalid schema '{text}': {}", e.raw_message)))?;
     if ty.id() != LogicalTypeId::Struct {

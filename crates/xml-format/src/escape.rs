@@ -218,7 +218,9 @@ fn escape_with(text: &[u8], out: &mut Vec<u8>, attribute: bool) {
         let found = if attribute {
             text[pos..].iter().position(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\n' | b'\r' | b'\t'))
         } else {
-            memchr3(b'&', b'<', b'>', &text[pos..]).or_else(|| memchr(b'\r', &text[pos..]))
+            // A carriage return before the first markup character comes first
+            let markup = memchr3(b'&', b'<', b'>', &text[pos..]);
+            memchr(b'\r', &text[pos..pos + markup.unwrap_or(text.len() - pos)]).or(markup)
         };
         let Some(found) = found else {
             out.extend_from_slice(&text[pos..]);
@@ -251,6 +253,14 @@ pub fn maybe_trim(text: &[u8], trim: bool) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn escapes_carriage_returns_anywhere() {
+        let mut out = Vec::new();
+        escape_text(b"a\rb&c\r<", &mut out);
+        assert_eq!(out, b"a&#13;b&amp;c&#13;&lt;");
+    }
+
     use super::*;
 
     #[test]

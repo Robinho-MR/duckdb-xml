@@ -237,3 +237,17 @@ query I
 SELECT from_xml('<r><b>a\b</b></r>', 'b BLOB') IS NULL
 ----
 true
+
+# carriage returns are written as references wherever they are, so that they read back
+query I
+SELECT from_xml(to_xml({'s': 'a' || chr(13) || 'b&c' || chr(13) || chr(10) || '<'}), 's VARCHAR').s = 'a' || chr(13) || 'b&c' || chr(13) || chr(10) || '<'
+----
+true
+
+statement ok
+COPY (SELECT 'a' || chr(13) || 'b&c' || chr(13) AS s) TO '__TEST_DIR__/cr.xml' (FORMAT xml)
+
+query I
+SELECT s = 'a' || chr(13) || 'b&c' || chr(13) FROM read_xml('__TEST_DIR__/cr.xml', columns={'s': 'VARCHAR'}, trim_whitespace=false)
+----
+true

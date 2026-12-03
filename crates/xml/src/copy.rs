@@ -175,7 +175,12 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
     if let Some((name, attributes)) = result.root_tag.trim().split_once(char::is_whitespace) {
         let attributes = attributes.trim();
         let parsed = xml_format::tokenizer::Attributes::new(attributes.as_bytes(), 0);
-        if parsed.iter().any(|a| a.is_err() || a.is_ok_and(|a| a.value.contains(&b'<'))) {
+        let malformed = |a: &xml_format::tokenizer::Attribute<'_>| {
+            a.value.contains(&b'<')
+                || xml_format::escape::unescape_attribute(a.value, None).is_err()
+                || !std::str::from_utf8(a.name).is_ok_and(is_xml_name)
+        };
+        if parsed.iter().any(|a| a.is_err() || a.is_ok_and(|a| malformed(&a))) {
             return Err(Error::binder(format!(
                 "XML: the attributes of root_tag '{}' are not well-formed",
                 result.root_tag

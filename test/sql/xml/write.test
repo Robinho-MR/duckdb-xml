@@ -115,6 +115,24 @@ COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data a="<"')
 ----
 <REGEX>:.*not well-formed.*
 
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data a="x&y"')
+----
+<REGEX>:.*not well-formed.*
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data 1a="x"')
+----
+<REGEX>:.*not well-formed.*
+
+statement ok
+COPY t TO '__TEST_DIR__/root_attrs.xml' (FORMAT xml, root_tag 'data a="x&amp;y" b="&#65;"')
+
+query I
+SELECT xml_valid(content) FROM read_text('__TEST_DIR__/root_attrs.xml')
+----
+true
+
 # Every type is written as to_xml writes it: dates, timestamps and decimals from their vectors, nested types recursively
 statement ok
 CREATE TABLE typed AS SELECT

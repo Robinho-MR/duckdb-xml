@@ -105,3 +105,27 @@ query I
 SELECT from_xml('<r>' || repeat('<a>', 100) || 'x' || repeat('</a>', 100) || '</r>', 'VARIANT')
 ----
 NULL
+
+# A JSON column holds the element as JSON, as a VARIANT does, and is written back as elements
+query I
+SELECT from_xml('<r><a><b>1</b><b>x</b></a><c>not json</c><e/></r>', 'a JSON, c JSON, e JSON')
+----
+{'a': '{"b":[1,"x"]}', 'c': '"not json"', 'e': NULL}
+
+query II
+SELECT from_xml('<r a="1"><b>2</b></r>', 'JSON') v, typeof(v)
+----
+{"_a":1,"b":2}	JSON
+
+statement ok
+COPY (SELECT '{"b":[1,2],"_x":3,"c":{"d":"t"}}'::JSON AS j, '[1,2]'::JSON AS l) TO '__TEST_DIR__/json_columns.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/json_columns.xml')
+----
+<ROWS><ROW><j x="3"><b>1</b><b>2</b><c><d>t</d></c></j><l>1</l><l>2</l></ROW></ROWS>
+
+query II
+FROM read_xml('__TEST_DIR__/json_columns.xml', columns={'j': 'JSON', 'l': 'JSON[]'})
+----
+{"_x":3,"b":[1,2],"c":{"d":"t"}}	[1, 2]

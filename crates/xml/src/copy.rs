@@ -507,6 +507,11 @@ enum Node<'a> {
     Generic(Vector<'a>),
 }
 
+/// Whether a type is JSON, the alias of VARCHAR.
+pub(crate) fn is_json(ty: &LogicalType) -> bool {
+    ty.id() == LogicalTypeId::Varchar && ty.to_text() == "JSON"
+}
+
 /// The renderer of a vector, which must be flat (recursively).
 fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> Result<Node<'a>> {
     Ok(match ty.id() {
@@ -538,6 +543,7 @@ fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> R
         LogicalTypeId::Map | LogicalTypeId::Variant | LogicalTypeId::Array | LogicalTypeId::Union => {
             Node::Generic(vector)
         }
+        _ if is_json(ty) => Node::Generic(vector),
         _ => Node::Leaf(cells(vector, ty)?),
     })
 }

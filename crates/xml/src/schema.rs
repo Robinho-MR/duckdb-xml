@@ -247,6 +247,8 @@ pub fn field_source(name: &str, options: &MappingOptions) -> Source {
 /// The spec of a DuckDB type.
 pub fn spec_for_type(logical_type: &LogicalType, options: &MappingOptions) -> Result<Spec> {
     let kind = match logical_type.id() {
+        // JSON, an alias of VARCHAR, holds an element converted to JSON as a VARIANT does
+        LogicalTypeId::Varchar if crate::copy::is_json(logical_type) => Kind::Variant,
         LogicalTypeId::Varchar => Kind::Varchar,
         LogicalTypeId::Blob => Kind::Blob,
         LogicalTypeId::Boolean => Kind::Boolean,

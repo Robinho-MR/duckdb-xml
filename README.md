@@ -70,8 +70,9 @@ SELECT xml_validate(xml, (SELECT content FROM read_text('books.xsd'))) FROM read
 For data without a fixed shape, a VARIANT column (or STRUCT field, or list item) holds an element as a whole, and
 `single_variant_column` reads every record as one VARIANT, as Spark's `singleVariantColumn` does. Attributes and child
 elements become the fields of an object, repeated elements an array, the text of an element with either the
-`value_tag` field, and a text-only element a scalar, typed like the inference types text (dates stay VARCHAR). This
-needs the json extension, which DuckDB autoloads.
+`value_tag` field, and a text-only element a scalar, typed like the inference types text (dates stay VARCHAR). A JSON
+column holds the same as JSON text, and both are written back as such elements. This needs the json extension, which
+DuckDB autoloads.
 
 ```sql
 SELECT book.title, book.price::DOUBLE, variant_typeof(book.tags.tag)
@@ -135,7 +136,7 @@ handle nested row tags).
 | `xpath_exists(xml, path)`, `xpath_count(xml, path)` | Whether an expression selects anything, and how many nodes |
 | `xml_extract(xml, path)` | The selected nodes as XML, `VARCHAR[]` |
 | `xml_valid(xml)`, `xml_well_formed(xml)` | Whether text is a well-formed XML 1.0 document (namespaces and the DTD are not checked) |
-| `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`, or as a VARIANT with `'VARIANT'`; NULL if it does not fit |
+| `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`, or as a VARIANT or JSON with `'VARIANT'` or `'JSON'`; NULL if it does not fit |
 | `xml_table(xml, row_path, columns)` | SQL/XML's `XMLTABLE`: a `LIST` of `STRUCT`s, one per node `row_path` selects, for `unnest` (see below) |
 | `schema_of_xml(xml)` | The type `read_xml` would infer for a document |
 | `xml_valid(xml, xsd)`, `xml_validate(xml, xsd)` | Whether a document is valid against an XML Schema (the XSD's text), and why not (NULL when it is) |

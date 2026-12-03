@@ -621,8 +621,8 @@ fn schema_type(factory: Factory, arguments: &[BindArgument]) -> Result<LogicalTy
     };
     let text = schema.as_string()?;
     let trimmed = text.trim();
-    let ty = if trimmed.eq_ignore_ascii_case("VARIANT") {
-        return factory.parse_type("VARIANT");
+    let ty = if trimmed.eq_ignore_ascii_case("VARIANT") || trimmed.eq_ignore_ascii_case("JSON") {
+        return factory.parse_type(&trimmed.to_ascii_uppercase());
     } else if trimmed.to_ascii_uppercase().starts_with("STRUCT") {
         factory.parse_type(trimmed)
     } else {
@@ -630,7 +630,7 @@ fn schema_type(factory: Factory, arguments: &[BindArgument]) -> Result<LogicalTy
     }
     .map_err(|e| invalid(format!("from_xml: invalid schema '{text}': {}", e.raw_message)))?;
     if ty.id() != LogicalTypeId::Struct {
-        return Err(invalid(format!("from_xml: the schema must be a STRUCT or VARIANT, not {}", ty.to_text())));
+        return Err(invalid(format!("from_xml: the schema must be a STRUCT, VARIANT or JSON, not {}", ty.to_text())));
     }
     Ok(ty)
 }
@@ -727,6 +727,11 @@ pub(crate) fn value_xml(
         return Ok(());
     }
     let ty = value.type_()?;
+    if crate::copy::is_json(&ty) {
+        // JSON is written as the VARIANT it converts to, as it is read
+        let variant = value.cast(factory, &factory.parse_type("VARIANT")?)?;
+        return value_xml(factory, name, &variant, options, out);
+    }
     if ty.id() != LogicalTypeId::Variant && !crate::copy::is_xml_name(name) {
         return Err(invalid(format!("XML: '{name}' is not a valid XML name, for an element")));
     }

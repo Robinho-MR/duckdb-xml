@@ -153,3 +153,18 @@ SELECT sum(a), max(b) FROM read_xml('__TEST_DIR__/unclosed.xml', columns={'a': '
 <REGEX>:.*not well-formed: end tag </r> does not match <b>.*
 
 endloop
+
+# a compressed file that is cut off is an error, also when skipping bad records
+foreach parallel true false
+
+statement error
+SELECT count(*) FROM read_xml('data/xml/truncated.xml.gz', columns={'a': 'BIGINT'}, ignore_errors=true, parallel=${parallel})
+----
+incomplete deflate stream
+
+statement error
+SELECT count(*) FROM read_xml('data/xml/truncated.xml.gz', columns={'a': 'BIGINT'}, mode='PERMISSIVE', parallel=${parallel})
+----
+incomplete deflate stream
+
+endloop

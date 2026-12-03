@@ -848,7 +848,9 @@ fn open_numbered_range(
     let (mut batch, outcome) = match split {
         Ok(split) => split,
         // As in a sequential scan: the rest of the file cannot be split into records
-        Err(_) if bind_data.options.skips_bad_records() => (None, RangeOutcome { first: None, next: None }),
+        Err(SourceError::Malformed { .. }) if bind_data.options.skips_bad_records() => {
+            (None, RangeOutcome { first: None, next: None })
+        }
         Err(error) => return Err(fail(global_state, source_error(&bind_data.path, error).raw_message)),
     };
     if let Some(batch) = batch.as_mut() {
@@ -874,8 +876,12 @@ fn confirm_range_error(
     checked: bool,
     error: Error,
 ) -> Error {
-    if lock(&global_state.failed).is_some() || error.is_interrupt() {
+    if error.is_interrupt() {
         return error;
+    }
+    if let Some(message) = lock(&global_state.failed).as_ref() {
+        // The split failed: errors of ranges that may have started inside records are moot
+        return Error::invalid_input(message.clone());
     }
     // A range is checked once it is cut into records, which the error may have stopped before, or come right after
     if !checked {
@@ -1125,7 +1131,7 @@ impl TableClaimBatchCallbacks for XmlScan {
             }
             Ok(None) => Ok(false),
             Err(error) => {
-                if bind_data.options.skips_bad_records() {
+                if bind_data.options.skips_bad_records() && matches!(error, SourceError::Malformed { .. }) {
                     // The rest of the file cannot be split into records
                     return Ok(false);
                 }

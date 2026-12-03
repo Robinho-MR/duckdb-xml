@@ -418,7 +418,10 @@ impl ScalarFunctionCallbacks for UnaryFunction {
             let mut writer = result.flat_writer::<bool>(count)?;
             for row in 0..count {
                 match texts.get(row) {
-                    Some(text) => writer.write_value(local.doc.reparse(text, &ParseOptions::default()).is_ok()),
+                    Some(text) => writer.write_value(
+                        local.doc.reparse(text, &ParseOptions::default()).is_ok()
+                            && xml_format::tokenizer::check_strict(text).is_ok(),
+                    ),
                     None => writer.write_null()?,
                 }
             }

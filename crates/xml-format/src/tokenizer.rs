@@ -3,7 +3,7 @@
 //! The tokenizer recognises markup and hands out borrowed slices: it does not unescape text or attribute values (see
 //! [`crate::escape`]) and does not check that end tags match their start tags (see [`crate::reader`] for a reader that
 //! does). That keeps the hot loop down to a few `memchr` calls per token.
-use memchr::{memchr, memchr3, memmem};
+use memchr::{memchr, memchr2, memchr3, memmem};
 
 use crate::error::{XmlError, XmlResult};
 
@@ -470,6 +470,113 @@ pub fn check_element(input: &[u8]) -> XmlResult<()> {
     }
     if !open.is_empty() {
         return Err(XmlError::new(input.len(), "unexpected end of input inside an element"));
+    }
+    Ok(())
+}
+
+/// Whether `name` is an XML name, with the characters beyond ASCII taken as letters.
+fn is_name(name: &[u8]) -> bool {
+    let start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b':' || b >= 0x80;
+    name.first().is_some_and(|&b| start(b))
+        && name.iter().all(|&b| start(b) || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+/// The lexical rules of XML 1.0 that reading leaves unchecked, for a document that otherwise parses: only legal
+/// characters, no `<` in attribute values, no `--` in comments, no `]]>` in text, and no `<?xml` but the
+/// declaration at the start.
+pub fn check_strict(input: &[u8]) -> XmlResult<()> {
+    let text = std::str::from_utf8(input).map_err(|e| XmlError::new(e.valid_up_to(), "document is not valid UTF-8"))?;
+    for (at, c) in text.char_indices() {
+        let legal = match c {
+            '\t' | '\n' | '\r' => true,
+            '\u{0}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => false,
+            _ => true,
+        };
+        if !legal {
+            return Err(XmlError::new(at, format!("character U+{:04X} is not allowed in XML", c as u32)));
+        }
+    }
+    let declaration = if input.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    let mut pos = 0;
+    while let Some(at) = memchr2(b'<', b']', &input[pos..]).map(|n| pos + n) {
+        let rest = &input[at..];
+        let after = |open: usize, close: &[u8]| memmem::find(&rest[open..], close).map(|n| at + open + n);
+        if rest[0] == b']' {
+            if rest.starts_with(b"]]>") {
+                return Err(XmlError::new(at, "]]> is not allowed in text"));
+            }
+            pos = at + 1;
+        } else if rest.starts_with(b"<!--") {
+            let Some(close) = after(4, b"-->") else { return Ok(()) };
+            let body = &input[at + 4..close];
+            if memmem::find(body, b"--").is_some() || body.ends_with(b"-") {
+                return Err(XmlError::new(at, "-- is not allowed in a comment"));
+            }
+            pos = close + 3;
+        } else if rest.starts_with(b"<![CDATA[") {
+            let Some(close) = after(9, b"]]>") else { return Ok(()) };
+            pos = close + 3;
+        } else if rest.starts_with(b"<?") {
+            let Some(close) = after(2, b"?>") else { return Ok(()) };
+            let target_len = rest[2..].iter().position(|b| is_whitespace(*b) || *b == b'?').unwrap_or(0);
+            if rest[2..2 + target_len].eq_ignore_ascii_case(b"xml") && at != declaration {
+                return Err(XmlError::new(at, "an XML declaration is only allowed at the start"));
+            }
+            pos = close + 2;
+        } else if rest.starts_with(b"<!") {
+            // A document type declaration: its internal subset ends at `]` and its quotes hide `>`
+            let (mut depth, mut quote, mut i) = (0usize, None, at + 2);
+            while i < input.len() {
+                match (quote, input[i]) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(input[i]),
+                    (None, b'[') => depth += 1,
+                    (None, b']') => depth = depth.saturating_sub(1),
+                    (None, b'>') if depth == 0 => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            pos = i + 1;
+        } else {
+            let start = if rest.get(1) == Some(&b'/') { at + 2 } else { at + 1 };
+            let name_end = input[start..].iter().position(|b| is_whitespace(*b) || *b == b'/' || *b == b'>');
+            if !is_name(&input[start..start + name_end.unwrap_or(input.len() - start)]) {
+                return Err(XmlError::new(start, "invalid name"));
+            }
+            let Some(end) = find_tag_end(input, at + 1) else { return Err(XmlError::new(at, "unterminated tag")) };
+            // The names outside quotes: of the element, then of its attributes
+            let (mut quote, mut name_start) = (None, Some(start));
+            for i in start..end {
+                let b = input[i];
+                match (quote, b) {
+                    (Some(q), b) if b == q => quote = None,
+                    (Some(_), b'<') => return Err(XmlError::new(i, "< is not allowed in an attribute value")),
+                    (Some(_), _) => {}
+                    (None, b'"' | b'\'') => quote = Some(b),
+                    (None, b) if is_whitespace(b) || b == b'=' || b == b'/' => {
+                        if let Some(from) = name_start.take() {
+                            if !is_name(&input[from..i]) {
+                                return Err(XmlError::new(from, "invalid name"));
+                            }
+                        }
+                    }
+                    (None, _) => {
+                        name_start.get_or_insert(i);
+                    }
+                }
+            }
+            if let Some(from) = name_start {
+                if !is_name(&input[from..end]) {
+                    return Err(XmlError::new(from, "invalid name"));
+                }
+            }
+            pos = end + 1;
+        }
+        if pos >= input.len() {
+            break;
+        }
     }
     Ok(())
 }

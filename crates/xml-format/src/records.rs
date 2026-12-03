@@ -220,8 +220,12 @@ impl RecordSplitter {
                     };
                     match &self.selector {
                         RecordSelector::Tag(_) => self.depth = self.depth.saturating_sub(1),
+                        // An end tag of another name, left over from a record that is not well-formed, closes
+                        // nothing: the records after it keep their path
                         RecordSelector::Path(_) => {
-                            self.stack.pop();
+                            if self.stack.last().is_some_and(|open| open.as_slice() == tag_name(buf, at + 2)) {
+                                self.stack.pop();
+                            }
                         }
                     }
                     *pos = end + 1;
@@ -554,6 +558,12 @@ mod tests {
         assert_eq!(split_all(doc, RecordSelector::parse("/rows/g/row").unwrap()), vec!["<row>2</row>"]);
         assert_eq!(split_all(doc, RecordSelector::parse("//g/row").unwrap()), vec!["<row>2</row>"]);
         assert_eq!(split_all(doc, RecordSelector::parse("//row").unwrap()).len(), 2);
+        // The end tag a record that is not well-formed leaves behind does not close the root
+        let broken = b"<rows><row>1</row><row><b></c></b></row><row>3</row></rows>";
+        assert_eq!(
+            split_all(broken, RecordSelector::root_children()),
+            vec!["<row>1</row>", "<row><b></c></b>", "<row>3</row>"]
+        );
     }
 
     #[test]

@@ -189,3 +189,29 @@ SELECT xml FROM read_xml_objects('data/xml/broken.xml', ignore_errors=true)
 ----
 <row><a>1</a></row>
 <row><a>3</a></row>
+
+# With ignore_errors, which records are skipped does not depend on the columns read
+statement ok
+COPY (SELECT '<rows><row id="1"><a>1</a></row><row id="2"><a>2</a><b></c></b></row><row id="3"><a>3</a></row></rows>') TO '__TEST_DIR__/skip_unread.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT count(*), max(file_row_number) FROM read_xml('__TEST_DIR__/skip_unread.xml', ignore_errors=true, columns={'_id': 'INT', 'a': 'INT', 'b': 'VARCHAR'})
+----
+2	2
+
+query I
+SELECT list(_id ORDER BY _id) FROM read_xml('__TEST_DIR__/skip_unread.xml', ignore_errors=true, columns={'_id': 'INT', 'a': 'INT', 'b': 'VARCHAR'})
+----
+[1, 3]
+
+query I
+SELECT list(a ORDER BY a) FROM read_xml('__TEST_DIR__/skip_unread.xml', ignore_errors=true, columns={'_id': 'INT', 'a': 'INT', 'b': 'VARCHAR'})
+----
+[1, 3]
+
+# Without a row_tag, a record that is not well-formed does not take the records after it along
+query I
+SELECT * FROM read_xml_objects('__TEST_DIR__/skip_unread.xml', ignore_errors=true)
+----
+<row id="1"><a>1</a></row>
+<row id="3"><a>3</a></row>

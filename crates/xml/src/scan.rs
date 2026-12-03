@@ -621,7 +621,7 @@ impl TableFunctionCallbacks for XmlScan {
                                 let end = start + len;
                                 let record = &lazy.data[start..end];
                                 let result = check_utf8(record, offset)
-                                    .and_then(|()| check_object(self.objects, record))
+                                    .and_then(|()| check_object(self.objects || options.skips_bad_records(), record))
                                     .and_then(|()| validate(bind_data, record, &mut local.validation));
                                 if result.is_ok() && self.objects {
                                     if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
@@ -697,7 +697,7 @@ impl TableFunctionCallbacks for XmlScan {
                 let offset = batch.base_offset + start as u64;
                 let rows_before = rows.builder.len;
                 let result = check_utf8(record, offset).and_then(|()| {
-                    check_object(self.objects, record)?;
+                    check_object(self.objects || options.skips_bad_records(), record)?;
                     validate(bind_data, record, &mut local.validation)?;
                     if self.objects {
                         if let Some(Builder::Str(strings)) = rows.builder.fields.first_mut() {
@@ -1014,9 +1014,10 @@ fn check_utf8(record: &[u8], offset: u64) -> std::result::Result<(), RecordError
     )))
 }
 
-/// Checks that a record read as text is well-formed, as reading it into columns does.
-fn check_object(objects: bool, record: &[u8]) -> std::result::Result<(), RecordError> {
-    if objects {
+/// Checks that a record is well-formed throughout: as text, or when bad records are skipped, as reading only some
+/// columns may not look at all of a record.
+fn check_object(check: bool, record: &[u8]) -> std::result::Result<(), RecordError> {
+    if check {
         xml_format::tokenizer::check_element(record).map_err(RecordError::Malformed)?;
     }
     Ok(())

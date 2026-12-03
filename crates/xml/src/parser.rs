@@ -911,13 +911,13 @@ impl<'a> RecordParser<'a> {
                     break;
                 }
                 Some(Token::Text(text)) => {
-                    if items == 0 && !wrapper {
+                    if items == 0 {
                         unescape_into(text, Some(self.entities), &mut self.text)
                             .map_err(|e| self.error_at(tokenizer, position + e.offset, e.message))?;
                     }
                 }
                 Some(Token::CData(text)) => {
-                    if items == 0 && !wrapper {
+                    if items == 0 {
                         self.text.extend_from_slice(text);
                     }
                 }
@@ -932,8 +932,8 @@ impl<'a> RecordParser<'a> {
                 }
             }
         }
-        if items == 0 && !wrapper {
-            // A single item: the element's own text
+        // A single item: the element's own text (in a list's own element, only when it is not just whitespace)
+        if items == 0 && (!wrapper || !is_all_whitespace(&self.text[text_start..])) {
             let text = std::mem::take(&mut self.text);
             let result = self.convert_text_or_null(field_name, item, builder, &text[text_start..]);
             self.text = text;

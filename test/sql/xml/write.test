@@ -156,6 +156,28 @@ SELECT (SELECT content FROM read_text('__TEST_DIR__/typed.xml')) = '<ROWS>' || (
 ----
 true
 
+# doubles are written as DuckDB casts them to VARCHAR, and read back as they were
+statement ok
+CREATE TABLE doubles AS SELECT unnest([1e300, 1e-7, 1e-5, 1e-4, 100.0, 1e15, 1e16, 1.2345678901234568e17, 0.1, 5e-324, 'nan', 'inf', '-inf', -1e-300]::DOUBLE[]) AS d, TRY_CAST(d AS FLOAT) AS fl
+
+statement ok
+COPY doubles TO '__TEST_DIR__/doubles.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT (SELECT content FROM read_text('__TEST_DIR__/doubles.xml')) = '<ROWS>' || (SELECT string_agg(to_xml(doubles), '') FROM doubles) || '</ROWS>' || chr(10)
+----
+true
+
+query I
+SELECT content[1:143] FROM read_text('__TEST_DIR__/doubles.xml')
+----
+<ROWS><ROW><d>1e+300</d></ROW><ROW><d>1e-07</d><fl>1e-07</fl></ROW><ROW><d>1e-05</d><fl>1e-05</fl></ROW><ROW><d>0.0001</d><fl>0.0001</fl></ROW>
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/doubles.xml', columns={'d': 'DOUBLE', 'fl': 'FLOAT'}) r POSITIONAL JOIN doubles o WHERE (r.d IS NOT DISTINCT FROM o.d OR (isnan(r.d) AND isnan(o.d))) AND (r.fl IS NOT DISTINCT FROM o.fl OR (isnan(r.fl) AND isnan(o.fl)))
+----
+14
+
 query I
 SELECT to_xml({'m': MAP {'k1': {'a': 1}, 'k2': NULL}})
 ----

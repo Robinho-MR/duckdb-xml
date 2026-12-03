@@ -259,13 +259,27 @@ fn push_tag(out: &mut Vec<u8>, close: bool, name: &str) {
     out.push(b'>');
 }
 
+/// Writes a double as DuckDB casts it to VARCHAR (and so as `to_xml` writes it): the shortest text that reads back
+/// as it, with an exponent below 1e-4 and from 1e16 on, `nan` and `inf`.
 fn write_float(out: &mut Vec<u8>, value: f64) {
     if value.is_nan() {
-        out.extend_from_slice(b"NaN");
+        out.extend_from_slice(b"nan");
     } else if value.is_infinite() {
-        out.extend_from_slice(if value > 0.0 { b"Infinity" } else { b"-Infinity" });
+        out.extend_from_slice(if value > 0.0 { b"inf" } else { b"-inf" });
     } else {
-        let _ = write!(out, "{value}");
+        // Debug switches to an exponent where DuckDB does; DuckDB writes it with a sign and two digits at least
+        let start = out.len();
+        let _ = write!(out, "{value:?}");
+        if let Some(e) = out[start..].iter().position(|&b| b == b'e').map(|e| start + e) {
+            let negative = out.get(e + 1) == Some(&b'-');
+            let digits: Vec<u8> = out[e + 1 + usize::from(negative)..].to_vec();
+            out.truncate(e + 1);
+            out.push(if negative { b'-' } else { b'+' });
+            if digits.len() < 2 {
+                out.push(b'0');
+            }
+            out.extend_from_slice(&digits);
+        }
     }
 }
 

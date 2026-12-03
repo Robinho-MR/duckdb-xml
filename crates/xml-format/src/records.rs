@@ -147,8 +147,6 @@ pub struct RecordSplitter {
     stack: Vec<Vec<u8>>,
     /// Depth of open elements outside records, for tag selectors, which do not need their names.
     depth: usize,
-    /// Whether the root element has been closed: anything after it but comments and PIs is an error.
-    seen_root: bool,
     entities: EntityMap,
     /// Splits a fragment of a document, from a position between records: the end of the input is not an error.
     fragment: bool,
@@ -165,7 +163,6 @@ impl RecordSplitter {
             ignore_namespaces,
             stack: Vec::new(),
             depth: 0,
-            seen_root: false,
             entities: EntityMap::default(),
             fragment: false,
             strict_siblings: false,
@@ -226,9 +223,6 @@ impl RecordSplitter {
                         RecordSelector::Path(_) => {
                             self.stack.pop();
                         }
-                    }
-                    if self.depth == 0 && self.stack.is_empty() {
-                        self.seen_root = true;
                     }
                     *pos = end + 1;
                 }

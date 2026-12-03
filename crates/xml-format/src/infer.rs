@@ -291,12 +291,13 @@ impl Inferrer {
                 has_fields = true;
                 let prefix = self.options.attribute_prefix.as_bytes();
                 let name = self.options.element_name(attribute.name);
-                match fields.find_hinted(prefix, name, &mut hint) {
+                let index = match fields.find_hinted(prefix, name, &mut hint) {
                     // Nothing widens VARCHAR: the value need not be classified
-                    Some(index) if fields.fields[index].1 == XmlType::Primitive(Primitive::Varchar) => {}
+                    Some(index) if fields.fields[index].1 == XmlType::Primitive(Primitive::Varchar) => index,
                     Some(index) => {
                         let ty = self.options.classify(&value);
-                        merge_into(&mut fields.fields[index].1, ty, &self.options.value_tag)
+                        merge_into(&mut fields.fields[index].1, ty, &self.options.value_tag);
+                        index
                     }
                     None => {
                         let ty = self.options.classify(&value);
@@ -304,8 +305,15 @@ impl Inferrer {
                         self.name.push_str(&self.options.attribute_prefix);
                         push_lossy(&mut self.name, name);
                         fields.add(&self.name, ty, &self.options.value_tag);
+                        fields.position(&self.name).unwrap_or(fields.fields.len() - 1)
                     }
+                };
+                // Counted as a child is: without a prefix, an element of the same name makes the field a list
+                let slot = counts_start + index;
+                if self.counts.len() <= slot {
+                    self.counts.resize(slot + 1, 0);
                 }
+                self.counts[slot] += 1;
             }
         }
         let mut has_text = false;

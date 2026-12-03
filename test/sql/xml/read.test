@@ -336,3 +336,13 @@ query I
 SELECT from_xml('<r><a>2</a><a><![CDATA[7]]></a></r>', 'a INT[][]')
 ----
 {'a': [[2], [7]]}
+
+# without an attribute prefix, an attribute and a child element of the same name infer a list of both
+statement ok
+COPY (SELECT '<rows><row a="1"><a>2</a><b c="3"><c>4</c></b></row><row a="5"/></rows>' AS x) TO '__TEST_DIR__/attribute_element.xml' (FORMAT csv, header false, quote '')
+
+query II
+FROM read_xml('__TEST_DIR__/attribute_element.xml', attribute_prefix='')
+----
+[1, 2]	{'c': [3, 4]}
+[5]	NULL

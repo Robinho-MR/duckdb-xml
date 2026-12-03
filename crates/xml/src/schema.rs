@@ -176,6 +176,8 @@ impl StructSpec {
                 Source::Attribute => {
                     let name = &field.name.as_bytes()[options.attribute_prefix.len()..];
                     spec.attributes.insert(name, index);
+                    // A child element of the field's own name, as inference reads `<_id>`, maps to it too
+                    spec.elements.insert(field.name.as_bytes(), index);
                 }
                 Source::Element => {
                     spec.elements.insert(field.name.as_bytes(), index);

@@ -289,3 +289,17 @@ query I
 SELECT from_xml('<r><t>2024-01-01 10:00:00.1234567</t><u>1969-12-31T23:59:59.999999999Z</u></r>', 't TIMESTAMP_NS, u TIMESTAMP_NS')
 ----
 {'t': '2024-01-01 10:00:00.1234567', 'u': '1969-12-31 23:59:59.999999999'}
+
+# A child element named like an attribute column, as inference reads it, fills that column
+query II
+SELECT schema_of_xml('<r><_id>1</_id></r>'), from_xml('<r><_id>1</_id></r>', '_id INT')
+----
+STRUCT(_id BIGINT)	{'_id': 1}
+
+statement ok
+COPY (SELECT [1, 2] AS _id, {'x': 1} AS _s) TO '__TEST_DIR__/prefixed_nested.xml' (FORMAT xml)
+
+query II
+FROM read_xml('__TEST_DIR__/prefixed_nested.xml')
+----
+[1, 2]	{'x': 1}

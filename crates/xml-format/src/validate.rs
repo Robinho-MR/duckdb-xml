@@ -30,8 +30,14 @@ enum Builtin {
     String,
     NormalizedString,
     Token,
-    /// A name or token without spaces (`NCName`, `ID`, `language`, ...).
-    NoSpace,
+    /// An XML name: `Name`, or with `colon` false, `NCName` (`ID`, `IDREF`, `ENTITY`).
+    Name {
+        colon: bool,
+    },
+    /// Name characters only.
+    NmToken,
+    /// A language tag: `[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*`.
+    Language,
     Boolean,
     Decimal,
     /// An integer within `[min, max]`, `None` unbounded.
@@ -59,7 +65,10 @@ impl Builtin {
             "string" => String,
             "normalizedString" => NormalizedString,
             "token" | "NMTOKENS" | "IDREFS" | "ENTITIES" => Token,
-            "Name" | "NCName" | "ID" | "IDREF" | "ENTITY" | "NMTOKEN" | "language" => NoSpace,
+            "Name" => Name { colon: true },
+            "NCName" | "ID" | "IDREF" | "ENTITY" => Name { colon: false },
+            "NMTOKEN" => NmToken,
+            "language" => Language,
             "boolean" => Boolean,
             "decimal" => Decimal,
             "integer" => Integer(None, None),
@@ -100,7 +109,20 @@ impl Builtin {
         use Builtin::*;
         match self {
             AnySimple | String | NormalizedString | Token => true,
-            NoSpace => !value.is_empty() && !value.contains(' '),
+            Name { colon } => {
+                let mut chars = value.chars();
+                chars.next().is_some_and(|c| is_name_start(c) && (colon || c != ':'))
+                    && chars.all(|c| is_name_char(c) && (colon || c != ':'))
+            }
+            NmToken => !value.is_empty() && value.chars().all(is_name_char),
+            Language => {
+                let mut parts = value.split('-');
+                let part = |p: &str, alpha: bool| {
+                    (1..=8).contains(&p.len())
+                        && p.bytes().all(|b| if alpha { b.is_ascii_alphabetic() } else { b.is_ascii_alphanumeric() })
+                };
+                parts.next().is_some_and(|p| part(p, true)) && parts.all(|p| part(p, false))
+            }
             Boolean => matches!(value, "true" | "false" | "1" | "0"),
             Decimal => is_decimal(value),
             Integer(min, max) => {
@@ -145,6 +167,15 @@ impl Builtin {
             Base64Binary => is_base64(value),
         }
     }
+}
+
+/// XML's NameStartChar, with the characters beyond ASCII taken as letters.
+fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || c == ':' || (c as u32 >= 0xC0 && !matches!(c, '\u{D7}' | '\u{F7}'))
+}
+
+fn is_name_char(c: char) -> bool {
+    is_name_start(c) || c.is_ascii_digit() || matches!(c, '-' | '.' | '\u{B7}')
 }
 
 fn is_decimal(value: &str) -> bool {
@@ -314,13 +345,22 @@ enum SimpleKind {
 #[derive(Debug, Clone)]
 struct SimpleType {
     kind: SimpleKind,
+    /// The `whiteSpace` facet of a restriction, over that of the type.
+    white_space: Option<WhiteSpace>,
     /// The facets of every restriction, from the base down; a value must satisfy all.
     facets: Vec<Facets>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhiteSpace {
+    Preserve,
+    Replace,
+    Collapse,
+}
+
 impl SimpleType {
     fn any() -> SimpleType {
-        SimpleType { kind: SimpleKind::Atomic(Builtin::AnySimple), facets: Vec::new() }
+        SimpleType { kind: SimpleKind::Atomic(Builtin::AnySimple), facets: Vec::new(), white_space: None }
     }
 
     fn primitive(&self) -> Option<Builtin> {
@@ -333,13 +373,16 @@ impl SimpleType {
     /// The value of text after the whitespace handling of the type: kept, replaced by spaces, or collapsed.
     fn normalized<'t>(&self, raw: &'t str) -> Cow<'t, str> {
         let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
-        match self.primitive() {
-            Some(Builtin::String) | Some(Builtin::AnySimple) => Cow::Borrowed(raw),
-            Some(Builtin::NormalizedString) if raw.contains(['\t', '\n', '\r']) => {
-                Cow::Owned(raw.replace(['\t', '\n', '\r'], " "))
-            }
-            Some(Builtin::NormalizedString) => Cow::Borrowed(raw),
-            _ => {
+        let white_space = self.white_space.unwrap_or(match self.primitive() {
+            Some(Builtin::String) | Some(Builtin::AnySimple) => WhiteSpace::Preserve,
+            Some(Builtin::NormalizedString) => WhiteSpace::Replace,
+            _ => WhiteSpace::Collapse,
+        });
+        match white_space {
+            WhiteSpace::Preserve => Cow::Borrowed(raw),
+            WhiteSpace::Replace if raw.contains(['\t', '\n', '\r']) => Cow::Owned(raw.replace(['\t', '\n', '\r'], " ")),
+            WhiteSpace::Replace => Cow::Borrowed(raw),
+            WhiteSpace::Collapse => {
                 let trimmed = raw.trim_matches(is_space);
                 if trimmed.contains(['\t', '\n', '\r']) || trimmed.contains("  ") {
                     Cow::Owned(trimmed.split(is_space).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "))
@@ -640,7 +683,11 @@ impl<'d> Compiler<'d> {
         }
         let builtin =
             Builtin::from_name(name).ok_or_else(|| format!("the XSD refers to an unknown type {type_name}"))?;
-        Ok(self.add(TypeDef::Simple(SimpleType { kind: SimpleKind::Atomic(builtin), facets: Vec::new() })))
+        Ok(self.add(TypeDef::Simple(SimpleType {
+            kind: SimpleKind::Atomic(builtin),
+            facets: Vec::new(),
+            white_space: None,
+        })))
     }
 
     /// The simple type a `type` or `base` names; complex types with simple content give that content's type.
@@ -678,7 +725,11 @@ impl<'d> Compiler<'d> {
                                 None => SimpleType::any(),
                             },
                         };
-                        return Ok(SimpleType { kind: SimpleKind::List(Box::new(item)), facets: Vec::new() });
+                        return Ok(SimpleType {
+                            kind: SimpleKind::List(Box::new(item)),
+                            facets: Vec::new(),
+                            white_space: None,
+                        });
                     }
                     "union" => {
                         let mut members = Vec::new();
@@ -688,7 +739,11 @@ impl<'d> Compiler<'d> {
                         for inline in self.elements_of(child).filter(|&c| doc.local_name(c) == "simpleType") {
                             members.push(self.simple_type(inline)?);
                         }
-                        return Ok(SimpleType { kind: SimpleKind::Union(members), facets: Vec::new() });
+                        return Ok(SimpleType {
+                            kind: SimpleKind::Union(members),
+                            facets: Vec::new(),
+                            white_space: None,
+                        });
                     }
                     _ => {}
                 }
@@ -729,6 +784,14 @@ impl<'d> Compiler<'d> {
                 "maxExclusive" => facets.max_exclusive = text(),
                 "totalDigits" => facets.total_digits = number(),
                 "fractionDigits" => facets.fraction_digits = number(),
+                "whiteSpace" => {
+                    base.white_space = match value.trim() {
+                        "preserve" => Some(WhiteSpace::Preserve),
+                        "replace" => Some(WhiteSpace::Replace),
+                        "collapse" => Some(WhiteSpace::Collapse),
+                        _ => base.white_space,
+                    }
+                }
                 "pattern" => match Regex::new(value) {
                     Ok(regex) => facets.patterns.push(regex),
                     Err(_) => unsupported_pattern = true,
@@ -1506,6 +1569,19 @@ mod tests {
         assert!(GMonthDay.accepts("--02-29") && !GMonthDay.accepts("--02-30") && !GMonthDay.accepts("--06-31"));
         assert!(Time.accepts("24:00:00") && Time.accepts("24:00:00.000") && !Time.accepts("24:00:01"));
         assert!(!Time.accepts("24:30:00") && !Time.accepts("12:00:60") && Time.accepts("23:59:59.999"));
+        assert!(Name { colon: false }.accepts("a_b-1.c") && !Name { colon: false }.accepts("a:b"));
+        assert!(
+            Name { colon: true }.accepts("a:b")
+                && !Name { colon: true }.accepts("1a")
+                && !Name { colon: true }.accepts("a b")
+        );
+        assert!(NmToken.accepts("1a-b") && !NmToken.accepts("a b") && !NmToken.accepts(""));
+        assert!(
+            Language.accepts("en-US")
+                && Language.accepts("x-1")
+                && !Language.accepts("english12")
+                && !Language.accepts("en_US")
+        );
         assert!(Time.accepts("12:00:00+14:00") && !Time.accepts("12:00:00+14:30") && Time.accepts("12:00:00-13:59"));
         assert!(DateTime.accepts("2024-01-02T03:04:05.123-05:00") && !DateTime.accepts("2024-01-02 03:04:05"));
         assert!(

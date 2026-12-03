@@ -131,3 +131,16 @@ SELECT xml_valid('<t>24:00:00</t>', x), xml_valid('<t>24:30:00</t>', x), xml_val
 FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="t" type="xs:time"/></xs:schema>' AS x)
 ----
 true	false	false	true	false
+
+# names are checked by their characters, and a whiteSpace facet changes how text is normalized
+query IIIII
+SELECT xml_valid('<v>a:b</v>', replace(x, 'T', 'NCName')), xml_valid('<v>a:b</v>', replace(x, 'T', 'Name')), xml_valid('<v>1a</v>', replace(x, 'T', 'ID')), xml_valid('<v>1a</v>', replace(x, 'T', 'NMTOKEN')), xml_valid('<v>en_US</v>', replace(x, 'T', 'language'))
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v" type="xs:T"/></xs:schema>' AS x)
+----
+false	true	false	true	false
+
+query II
+SELECT xml_valid('<v>  a   b </v>', x), xml_valid('<v>a  b</v>', x)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:whiteSpace value="collapse"/><xs:length value="3"/></xs:restriction></xs:simpleType></xs:element></xs:schema>' AS x)
+----
+true	true

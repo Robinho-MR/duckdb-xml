@@ -723,6 +723,9 @@ pub(crate) fn value_xml(
         return Ok(());
     }
     let ty = value.type_()?;
+    if ty.id() != LogicalTypeId::Variant && !crate::copy::is_xml_name(name) {
+        return Err(invalid(format!("XML: '{name}' is not a valid XML name, for an element")));
+    }
     match ty.id() {
         LogicalTypeId::Variant => {
             let inner = value.variant_to_value()?;
@@ -758,6 +761,9 @@ pub(crate) fn value_xml(
                 {
                     if field_value.is_null() {
                         continue;
+                    }
+                    if !crate::copy::is_xml_name(attribute) {
+                        return Err(invalid(format!("XML: '{attribute}' is not a valid XML name, for an attribute")));
                     }
                     out.push(b' ');
                     out.extend_from_slice(attribute.as_bytes());
@@ -839,9 +845,7 @@ impl ScalarFunctionCallbacks for ToXml {
             },
             None => "ROW".to_string(),
         };
-        if row_tag.is_empty()
-            || row_tag.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&'))
-        {
+        if !crate::copy::is_xml_name(&row_tag) {
             return Err(invalid(format!("to_xml: '{row_tag}' is not an element name")));
         }
         Ok(ToXmlBind { row_tag, options: MappingOptions::default() })

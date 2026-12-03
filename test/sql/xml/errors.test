@@ -124,3 +124,9 @@ SELECT count(*) FROM read_xml('__TEST_DIR__/truncated.xml', columns={'a': 'BIGIN
 unexpected end of input
 
 endloop
+
+# Character references must be XML characters
+query III
+SELECT from_xml('<r><v>&#0;</v></r>', 'v VARCHAR') IS NULL, xml_valid('<r>&#1;</r>'), xml_valid('<r>&#9;&#x10FFFF;</r>')
+----
+true	false	true

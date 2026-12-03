@@ -52,12 +52,42 @@ struct WriteOptions {
     batch_rows: usize,
 }
 
-fn check_name(option: &str, name: &str) -> Result<()> {
+/// Whether `name` can be written as the name of an element or attribute.
+pub(crate) fn is_xml_name(name: &str) -> bool {
     let valid_start = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == ':');
-    if !valid_start
-        || name.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&' | '='))
-    {
+    valid_start
+        && !name.contains(|c: char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '/' | '"' | '\'' | '&' | '=')
+        })
+}
+
+fn check_name(option: &str, name: &str) -> Result<()> {
+    if !is_xml_name(name) {
         return Err(Error::binder(format!("XML: {option} '{name}' is not an element name")));
+    }
+    Ok(())
+}
+
+/// Checks the names the fields of `ty` are written with, for the column `column`. MAP keys are only known per value.
+fn check_field_names(column: &str, ty: &LogicalType, options: &MappingOptions) -> Result<()> {
+    match ty.id() {
+        LogicalTypeId::Struct => {
+            for (field, field_type) in ty.struct_children()? {
+                let prefix = options.attribute_prefix.as_str();
+                let name = match field.strip_prefix(prefix) {
+                    Some(attribute) if !prefix.is_empty() && !attribute.is_empty() => attribute,
+                    _ => field.as_str(),
+                };
+                if field != options.value_tag && !is_xml_name(name) {
+                    return Err(Error::binder(format!(
+                        "XML: field \"{field}\" of column \"{column}\" is not a valid XML name"
+                    )));
+                }
+                check_field_names(column, &field_type, options)?;
+            }
+        }
+        LogicalTypeId::List => check_field_names(column, &ty.list_child()?, options)?,
+        _ => {}
     }
     Ok(())
 }
@@ -705,6 +735,7 @@ impl CopyToFunctionCallbacks for Xml {
             }
             check_name("column", &tag)
                 .map_err(|_| Error::binder(format!("XML: column \"{name}\" is not a valid XML name")))?;
+            check_field_names(name, ty, &options.mapping)?;
             columns.push(Column { tag, role });
         }
         if has_value && columns.iter().any(|c| c.role == Role::Element) {

@@ -157,3 +157,29 @@ query I
 SELECT count(*) FROM glob('__TEST_DIR__/xml_parts/p=0/*.xml')
 ----
 1
+
+# Names that are not XML names are refused, nested ones too, rather than written as malformed XML
+statement error
+COPY (SELECT {'k y': 1} AS st) TO '__TEST_DIR__/bad_names.xml' (FORMAT xml)
+----
+field "k y" of column "st" is not a valid XML name
+
+statement error
+COPY (SELECT [{'_a b': 1}] AS st) TO '__TEST_DIR__/bad_names.xml' (FORMAT xml)
+----
+field "_a b" of column "st" is not a valid XML name
+
+statement error
+COPY (SELECT MAP {'ok': 1, '2': 2} AS m) TO '__TEST_DIR__/bad_names.xml' (FORMAT xml)
+----
+'2' is not a valid XML name
+
+statement error
+SELECT to_xml({'a b': 1})
+----
+'a b' is not a valid XML name
+
+statement error
+SELECT to_xml(MAP {'a<b': 1})
+----
+'a<b' is not a valid XML name

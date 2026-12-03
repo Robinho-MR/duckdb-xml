@@ -136,7 +136,11 @@ fn unescape_depth(raw: &[u8], entities: Option<&EntityMap>, out: &mut Vec<u8>, d
             [b'#', reference @ ..] => {
                 let code =
                     if let [b'x', hex @ ..] = reference { parse_radix(hex, 16) } else { parse_radix(reference, 10) };
-                let Some(ch) = code.and_then(char::from_u32) else {
+                // Only XML's Char production: no NUL or other C0 controls but tab and newlines, no U+FFFE or U+FFFF
+                let Some(ch) = code
+                    .and_then(char::from_u32)
+                    .filter(|&c| matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}'))
+                else {
                     return Err(XmlError::new(at, "invalid character reference"));
                 };
                 let mut buf = [0u8; 4];
@@ -252,6 +256,10 @@ mod tests {
     #[test]
     fn predefined_and_references() {
         assert_eq!(&*unescape(b"a &lt;b&gt; &amp; &#65;&#x42;&#x20AC;", None).unwrap(), "a <b> & AB€".as_bytes());
+        for bad in ["&#0;", "&#x1;", "&#xFFFE;", "&#xD800;", "&#x110000;"] {
+            assert!(unescape(bad.as_bytes(), None).is_err(), "{bad}");
+        }
+        assert_eq!(&*unescape(b"&#9;&#xA;&#x10FFFF;", None).unwrap(), "\t\n\u{10FFFF}".as_bytes());
         assert!(matches!(unescape(b"plain", None).unwrap(), Cow::Borrowed(_)));
         assert_eq!(&*unescape(b"a\r\nb\rc", None).unwrap(), b"a\nb\nc");
         assert!(unescape(b"&nope;", None).is_err());

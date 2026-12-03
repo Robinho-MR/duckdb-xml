@@ -303,3 +303,15 @@ query II
 FROM read_xml('__TEST_DIR__/prefixed_nested.xml')
 ----
 [1, 2]	{'x': 1}
+
+# Fractions beyond microseconds round as DuckDB's casts do; an XML Schema date may carry a timezone
+query IIII
+SELECT s, s.a = '2020-01-01 10:00:00.9999999'::TIMESTAMP, s.b = '10:00:00.9999995'::TIME, s.d = '2020-01-01 10:00:00.1234565'::TIMESTAMP_NS
+FROM (SELECT from_xml('<r><a>2020-01-01 10:00:00.9999999</a><b>10:00:00.9999995</b><c>2020-01-01 10:00:00.1234567891</c><d>2020-01-01T10:00:00.1234565</d></r>', 'a TIMESTAMP, b TIME, c TIMESTAMP_NS, d TIMESTAMP_NS') s)
+----
+{'a': '2020-01-01 10:00:01', 'b': '10:00:01', 'c': '2020-01-01 10:00:00.123456789', 'd': '2020-01-01 10:00:00.1234565'}	true	true	true
+
+query II
+SELECT from_xml('<r><a>2020-01-01Z</a><b>2020-01-01-05:00</b><c>2020-01-01+14:00</c></r>', 'a DATE, b DATE, c DATE'), schema_of_xml('<r><a>2020-01-01Z</a></r>')
+----
+{'a': 2020-01-01, 'b': 2020-01-01, 'c': 2020-01-01}	STRUCT(a DATE)

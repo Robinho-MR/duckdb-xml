@@ -487,10 +487,11 @@ fn parse_date_prefix(text: &[u8]) -> Option<(i32, usize)> {
     Some((i32::try_from(days_from_civil(year, month, day)).ok()?, pos + 6))
 }
 
-/// An ISO 8601 date, `YYYY-MM-DD`.
+/// An ISO 8601 date, `YYYY-MM-DD`, with the timezone an XML Schema date may have (`Z`, `+05:00`) ignored.
 pub fn parse_date(text: &[u8]) -> Option<i32> {
     match parse_date_prefix(text)? {
         (days, end) if end == text.len() => Some(days),
+        (days, end) if parse_offset(&text[end..]).is_some() => Some(days),
         _ => None,
     }
 }
@@ -515,8 +516,11 @@ fn parse_time_prefix(text: &[u8]) -> Option<(i64, usize)> {
             while pos < text.len() && text[pos].is_ascii_digit() {
                 if scale > 0 {
                     micros += (text[pos] - b'0') as i64 * scale;
-                    scale /= 10;
+                } else if pos - start == 6 && text[pos] >= b'5' {
+                    // Rounded to microseconds by the 7th digit, as DuckDB casts
+                    micros += 1;
                 }
+                scale /= 10;
                 pos += 1;
             }
             if pos == start {
@@ -970,6 +974,12 @@ mod tests {
         assert_eq!(parse_date(b"1970-01-01"), Some(0));
         assert_eq!(parse_date(b"2000-03-01"), Some(11017));
         assert_eq!(parse_date(b"1969-12-31"), Some(-1));
+        assert_eq!(parse_date(b"1970-01-01Z"), Some(0));
+        assert_eq!(parse_date(b"1970-01-01-05:00"), Some(0));
+        assert_eq!(parse_date(b"1970-01-01x"), None);
+        assert_eq!(parse_time(b"00:00:00.0000005"), Some(1));
+        assert_eq!(parse_time(b"00:00:00.9999994"), Some(999_999));
+        assert_eq!(parse_time(b"00:00:00.9999995"), Some(1_000_000));
         assert_eq!(parse_time(b"12:34:56.789"), Some(45_296_789_000));
         assert_eq!(parse_timestamp(b"1970-01-01T00:00:01Z"), Some((1_000_000, true)));
         assert_eq!(parse_timestamp(b"1970-01-01T01:00:00+01:00"), Some((0, true)));

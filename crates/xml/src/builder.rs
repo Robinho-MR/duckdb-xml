@@ -690,9 +690,11 @@ pub fn append_text(
                 Kind::TimestampMs => micros.div_euclid(1_000),
                 Kind::TimestampNs => {
                     let nanos = if context.timestamp_format.is_none() { sub_micro_nanos(text) } else { 0 };
-                    match micros.checked_mul(1_000).and_then(|v| v.checked_add(nanos)) {
-                        Some(v) => v,
-                        None => return fail(),
+                    // The microseconds were rounded up by these nanoseconds
+                    let nanos = if nanos >= 500 { nanos - 1_000 } else { nanos };
+                    match i64::try_from(i128::from(micros) * 1_000 + i128::from(nanos)) {
+                        Ok(v) => v,
+                        Err(_) => return fail(),
                     }
                 }
                 _ => micros,

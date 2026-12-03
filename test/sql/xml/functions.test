@@ -26,6 +26,12 @@ SELECT xpath_int('<a>9999999999</a>', '/a'), xpath_short('<a>-99999</a>', '/a')
 ----
 NULL	NULL
 
+# 2^63 is just out of range, -2^63 just in
+query II
+SELECT xpath_bigint('<a/>', '9223372036854775808'), xpath_bigint('<a/>', '-9223372036854775808')
+----
+NULL	-9223372036854775808
+
 query I
 SELECT xpath('<a x="1" y="2"/>', '/a/@*')
 ----

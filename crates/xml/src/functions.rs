@@ -257,7 +257,8 @@ impl ScalarFunctionCallbacks for XPathFunction {
 /// A number as an integer result: NaN is 0, a number out of range of an `i64` none.
 fn integral(v: f64) -> Option<i64> {
     let v = if v.is_nan() { 0.0 } else { v.trunc() };
-    (v >= i64::MIN as f64 && v <= i64::MAX as f64).then_some(v as i64)
+    // 2^63, i64::MAX as f64, is out of range
+    (v >= i64::MIN as f64 && v < i64::MAX as f64).then_some(v as i64)
 }
 
 trait PushNull {

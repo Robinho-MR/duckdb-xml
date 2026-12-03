@@ -178,6 +178,31 @@ FROM read_xml('__TEST_DIR__/map.xml', columns={'m': 'MAP(INT[], INT)'})
 ----
 cannot be nested
 
+# MAP keys are unique: the first occurrence wins, and a LIST value collects the repeats next to it
+query I
+SELECT from_xml('<r><m a="9"><a>1</a><b>3</b><a>2</a></m></r>', 'm MAP(VARCHAR, BIGINT)')
+----
+{'m': {_a=9, a=1, b=3}}
+
+query I
+SELECT from_xml('<r><m><a>1</a><a>2</a><b/><c><i>5</i><i>6</i></c><a>7</a></m></r>', 'm MAP(VARCHAR, BIGINT[])')
+----
+{'m': {a=[1, 2], b=[NULL], c=[5, 6]}}
+
+query I
+SELECT from_xml('<r><m><a><x>1</x></a><a><x>2</x></a></m></r>', 'm MAP(VARCHAR, STRUCT(x INT)[])')
+----
+{'m': {a=[{'x': 1}, {'x': 2}]}}
+
+statement ok
+COPY (SELECT i, MAP {'k': [i, i + 1], 'e': []} AS m FROM range(2) t(i)) TO '__TEST_DIR__/map_list.xml' (FORMAT xml)
+
+query II
+FROM read_xml('__TEST_DIR__/map_list.xml', columns={'i': 'BIGINT', 'm': 'MAP(VARCHAR, BIGINT[])'})
+----
+0	{k=[0, 1]}
+1	{k=[1, 2]}
+
 # a wildcard column collects the child elements no other column reads, as XML (Spark's wildcardColName)
 statement ok
 COPY (SELECT '<rows><r id="1"><a>1</a><b>x</b><extra k="v">e1</extra><more/></r><r id="2"><a>2</a><b>y</b></r><r id="3"><a>3</a><s><other><n>5</n></other><y>1</y></s></r></rows>') TO '__TEST_DIR__/wildcard.xml' (FORMAT csv, HEADER false, QUOTE '')

@@ -477,6 +477,8 @@ impl<'a> RecordParser<'a> {
         let (key_spec, value_spec) = (&entry.fields[0].spec, &entry.fields[1].spec);
         let Builder::Struct(entries) = list.child.as_mut() else { unreachable!() };
         let mut count = 0usize;
+        // A MAP has unique keys: the first occurrence wins, but repeats of a LIST value's key next to it are its items
+        let mut seen: Vec<Vec<u8>> = Vec::new();
         if !options.exclude_attributes {
             for attribute in attributes.iter() {
                 let attribute = attribute?;
@@ -484,33 +486,95 @@ impl<'a> RecordParser<'a> {
                     continue;
                 }
                 let key = [options.attribute_prefix.as_bytes(), options.element_name(attribute.name)].concat();
+                if seen.contains(&key) {
+                    continue;
+                }
                 let value = unescape_attribute(attribute.value, Some(self.entities))?;
                 self.convert_text(field_name, key_spec, &mut entries.fields[0], &key)?;
+                seen.push(key);
                 self.convert_text(field_name, value_spec, &mut entries.fields[1], &value)?;
                 entries.len += 1;
                 count += 1;
             }
         }
         let text_start = self.text.len();
+        // The number of entries after the last one with a LIST value read from elements
+        let mut last_list = None;
         if !self_closing {
             loop {
                 let position = tokenizer.position();
                 match tokenizer.next_token()? {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
                         let key = options.element_name(child);
-                        self.convert_text(field_name, key_spec, &mut entries.fields[0], key)?;
-                        self.element(
-                            tokenizer,
-                            field_name,
-                            child,
-                            attributes,
-                            self_closing,
-                            value_spec,
-                            &mut entries.fields[1],
-                            depth + 1,
-                        )?;
-                        entries.len += 1;
-                        count += 1;
+                        let Kind::List(item) = &value_spec.kind else {
+                            if seen.iter().any(|k| k == key) {
+                                if !self_closing {
+                                    tokenizer.skip_element()?;
+                                }
+                                continue;
+                            }
+                            seen.push(key.to_vec());
+                            self.convert_text(field_name, key_spec, &mut entries.fields[0], key)?;
+                            self.element(
+                                tokenizer,
+                                field_name,
+                                child,
+                                attributes,
+                                self_closing,
+                                value_spec,
+                                &mut entries.fields[1],
+                                depth + 1,
+                            )?;
+                            entries.len += 1;
+                            count += 1;
+                            continue;
+                        };
+                        let (keys, values) = entries.fields.split_at_mut(1);
+                        let Builder::List(values) = &mut values[0] else { unreachable!() };
+                        if seen.last().is_some_and(|k| k == key) && last_list == Some(entries.len) {
+                            // Reopen the previous entry's list to add to it
+                            let last = values.entries.pop().unwrap();
+                            if values.nulls.last() == Some(&(values.entries.len() as u32)) {
+                                values.nulls.pop();
+                            }
+                            values.open = Some(last.offset);
+                        } else if seen.iter().any(|k| k == key) {
+                            if !self_closing {
+                                tokenizer.skip_element()?;
+                            }
+                            continue;
+                        } else {
+                            seen.push(key.to_vec());
+                            self.convert_text(field_name, key_spec, &mut keys[0], key)?;
+                            entries.len += 1;
+                            count += 1;
+                            last_list = Some(entries.len);
+                            values.open();
+                        }
+                        if matches!(item.kind, Kind::Struct(_) | Kind::List(_) | Kind::Map(_) | Kind::Variant) {
+                            self.element(
+                                tokenizer,
+                                field_name,
+                                child,
+                                attributes,
+                                self_closing,
+                                item,
+                                &mut values.child,
+                                depth + 1,
+                            )?;
+                        } else {
+                            self.items(
+                                tokenizer,
+                                field_name,
+                                child,
+                                self_closing,
+                                item,
+                                &mut values.child,
+                                depth + 1,
+                                false,
+                            )?;
+                        }
+                        values.close();
                     }
                     Some(Token::EndTag { name: end }) => {
                         if end != name {
@@ -539,7 +603,7 @@ impl<'a> RecordParser<'a> {
         }
         let text = std::mem::take(&mut self.text);
         let value = trim_whitespace(&text[text_start..]);
-        if !value.is_empty() {
+        if !value.is_empty() && !seen.iter().any(|k| k == options.value_tag.as_bytes()) {
             let key = options.value_tag.clone();
             self.convert_text(field_name, key_spec, &mut entries.fields[0], key.as_bytes())?;
             self.convert_text(field_name, value_spec, &mut entries.fields[1], value)?;

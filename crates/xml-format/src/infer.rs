@@ -150,10 +150,11 @@ impl MappingOptions {
         }
     }
 
-    /// Whether an attribute is a namespace declaration that is dropped.
+    /// Whether an attribute is a namespace declaration, which is not data (as in Spark, whose StAX parser does not
+    /// report them as attributes).
     #[inline]
     pub fn is_dropped_attribute(&self, name: &[u8]) -> bool {
-        self.ignore_namespaces && (name == b"xmlns" || name.starts_with(b"xmlns:"))
+        name == b"xmlns" || name.starts_with(b"xmlns:")
     }
 
     #[inline]

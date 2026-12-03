@@ -346,3 +346,17 @@ FROM read_xml('__TEST_DIR__/attribute_element.xml', attribute_prefix='')
 ----
 [1, 2]	{'c': [3, 4]}
 [5]	NULL
+
+# namespace declarations are not attributes, also when namespaces are kept
+statement ok
+COPY (SELECT '<rows xmlns="urn:d"><row id="2"><a>3</a><q:b xmlns:q="urn:q">4</q:b></row></rows>' AS x) TO '__TEST_DIR__/namespace_declarations.xml' (FORMAT csv, header false, quote '')
+
+query III
+FROM read_xml('__TEST_DIR__/namespace_declarations.xml')
+----
+2	3	4
+
+query I
+FROM read_xml('__TEST_DIR__/namespace_declarations.xml', single_variant_column='v')
+----
+{'_id': 2, 'a': 3, 'q:b': 4}

@@ -539,6 +539,8 @@ struct ElementDecl {
     ty: TypeId,
     nillable: bool,
     fixed: Option<String>,
+    /// The value an empty element takes.
+    default: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -637,6 +639,7 @@ impl<'d> Compiler<'d> {
             ty,
             nillable: doc.attribute(declaration, "nillable").map(str::trim) == Some("true"),
             fixed: doc.attribute(declaration, "fixed").map(str::to_string),
+            default: doc.attribute(declaration, "default").map(str::to_string),
         })
     }
 
@@ -1348,7 +1351,13 @@ impl Validator {
             if nil {
                 return Ok(());
             }
-            let text = doc.string_value(id);
+            let mut text = doc.string_value(id);
+            if text.is_empty() {
+                // An empty element takes the default or fixed value of its declaration
+                if let Some(value) = decl.fixed.as_ref().or(decl.default.as_ref()) {
+                    text = value.clone().into();
+                }
+            }
             simple.check(&text).map_err(|e| format!("the text of <{name}> \"{}\" {e}", shorten(&text)))?;
             if decl.fixed.as_deref().is_some_and(|f| f.trim() != text.trim()) {
                 return Err(format!("<{name}> does not have its fixed value"));
@@ -1549,6 +1558,11 @@ mod tests {
         assert!(check(xsd, "<rep><p/><p/><p/><p/></rep>").is_err());
         assert_eq!(check(xsd, "<empty v='10:00:00'/>"), Ok(()));
         assert!(check(xsd, "<empty v='11:00:00'/>").unwrap_err().contains("fixed"));
+        let defaults = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence>
+            <xs:element name="d" type="xs:int" default="3"/><xs:element name="f" type="xs:int" fixed="5"/>
+            </xs:sequence></xs:complexType></xs:element></xs:schema>"#;
+        assert!(check(defaults, "<r><d/><f></f></r>").is_ok());
+        assert!(check(defaults, "<r><d>x</d><f/></r>").is_err() && check(defaults, "<r><d/><f>6</f></r>").is_err());
         assert!(check(xsd, "<empty>t</empty>").unwrap_err().contains("must be empty"));
     }
 

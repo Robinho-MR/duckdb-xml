@@ -164,3 +164,10 @@ statement error
 SELECT from_xml('<r/>', 'INT[]')
 ----
 the schema must be a STRUCT, VARIANT or JSON, not INTEGER[]
+
+# an extracted element carries the namespace declarations it inherits, so that it means the same on its own
+query II
+SELECT n, xpath_string(n, 'namespace-uri(/*)') FROM (SELECT unnest(xml_extract('<r xmlns="urn:d" xmlns:p="urn:p"><p:a><c/></p:a><q xmlns:p="urn:q"><p:z/></q></r>', '//*[local-name()="c" or local-name()="z"]')) AS n)
+----
+<c xmlns="urn:d" xmlns:p="urn:p"/>	urn:d
+<p:z xmlns:p="urn:q" xmlns="urn:d"/>	urn:q

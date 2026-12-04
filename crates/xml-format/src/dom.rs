@@ -676,9 +676,34 @@ impl Document {
         let node = self.node(id);
         match node.kind {
             NodeKind::Document => self.serialize_range(id.0 + 1, node.end, out),
-            NodeKind::Element => self.serialize_range(id.0, node.end, out),
+            NodeKind::Element => {
+                // The namespace declarations it inherits, so that it means the same on its own
+                let inherited = self.inherited_namespaces(id);
+                self.serialize_range_with(id.0, node.end, &inherited, out)
+            }
             _ => self.serialize_leaf(node, out),
         }
+    }
+
+    /// The `xmlns` attributes of the ancestors of an element that it does not redeclare, the nearest first.
+    fn inherited_namespaces(&self, id: NodeId) -> String {
+        let mut seen: Vec<&str> = self.namespace_declarations(id).map(|(prefix, _)| prefix).collect();
+        let mut out = String::new();
+        let mut ancestor = self.parent(id);
+        while let Some(element) = ancestor.filter(|&a| self.kind(a) == NodeKind::Element) {
+            for (prefix, uri) in self.namespace_declarations(element) {
+                if !seen.contains(&prefix) {
+                    seen.push(prefix);
+                    out.push_str(if prefix.is_empty() { " xmlns" } else { " xmlns:" });
+                    out.push_str(prefix);
+                    out.push_str("=\"");
+                    escape_into(uri, &mut out, true);
+                    out.push('"');
+                }
+            }
+            ancestor = self.parent(element);
+        }
+        out
     }
 
     /// Serializes the children of an element or the document. For a text node this is its escaped text; comments
@@ -721,6 +746,11 @@ impl Document {
 
     /// Serializes the nodes `start..end`, which must be a sequence of complete sibling subtrees.
     fn serialize_range(&self, start: u32, end: u32, out: &mut String) {
+        self.serialize_range_with(start, end, "", out)
+    }
+
+    /// [`Self::serialize_range`], with `extra` attributes on the first element.
+    fn serialize_range_with(&self, start: u32, end: u32, extra: &str, out: &mut String) {
         let mut open: Vec<u32> = Vec::new();
         for i in start..end {
             while let Some(&top) = open.last() {
@@ -743,6 +773,9 @@ impl Document {
                 out.push_str("=\"");
                 escape_into(self.str(attr.value), out, true);
                 out.push('"');
+            }
+            if i == start {
+                out.push_str(extra);
             }
             if node.end == i + 1 {
                 out.push_str("/>");

@@ -127,3 +127,18 @@ statement error
 FROM read_xml('__TEST_DIR__/inc.xml', xsd='__TEST_DIR__/inc_missing.xsd')
 ----
 <REGEX>:.*the schema "missing.xsd" that .*inc_missing.xsd" names.*
+
+# a redefinition replaces the definition it redefines, and builds on the original
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:complexType name="T"><xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence></xs:complexType></xs:schema>' AS c) TO '__TEST_DIR__/rd_base.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:redefine schemaLocation="rd_base.xsd"><xs:complexType name="T"><xs:complexContent><xs:extension base="T"><xs:sequence><xs:element name="b" type="xs:string"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType></xs:redefine><xs:element name="ROWS"><xs:complexType><xs:sequence><xs:element name="ROW" type="T" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/rd_main.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<ROWS><ROW><a>1</a><b>x</b></ROW></ROWS>' AS c) TO '__TEST_DIR__/rd.xml' (FORMAT csv, header false, quote '')
+
+query II
+FROM read_xml('__TEST_DIR__/rd.xml', xsd='__TEST_DIR__/rd_main.xsd', row_validation_xsd='__TEST_DIR__/rd_main.xsd', mode='FAILFAST')
+----
+1	x

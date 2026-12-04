@@ -109,7 +109,7 @@ fn read_schema(context: &Context, path: &str) -> Result<Vec<u8>> {
     }
     let mut seen = vec![path.to_string()];
     let mut merged = String::from("<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">");
-    merge_schema(context, path, &doc, &mut seen, &mut merged, 0)?;
+    merge_schema(context, path, &doc, &mut seen, &mut merged, 0, &[])?;
     merged.push_str("</xs:schema>");
     Ok(merged.into_bytes())
 }
@@ -131,6 +131,7 @@ fn merge_schema(
     seen: &mut Vec<String>,
     out: &mut String,
     depth: usize,
+    redefined: &[String],
 ) -> Result<()> {
     if depth > 32 {
         return Err(Error::invalid_input(format!("XML: the includes of the schema \"{path}\" are nested too deeply")));
@@ -155,19 +156,76 @@ fn merge_schema(
                 included_doc.reparse(&text, &xml_format::dom::ParseOptions::default()).map_err(|e| {
                     Error::invalid_input(format!("XML: the schema \"{included}\" is not well-formed: {e}"))
                 })?;
-                merge_schema(context, &included, &included_doc, seen, out, depth + 1)?;
-                if doc.local_name(child) == "redefine" {
-                    // Its redefinitions, after what they redefine
-                    for redefined in doc.children(child).filter(|&c| doc.kind(c) == xml_format::dom::NodeKind::Element)
-                    {
-                        doc.outer_xml(redefined, out);
+                let definitions: Vec<_> =
+                    doc.children(child).filter(|&c| doc.kind(c) == xml_format::dom::NodeKind::Element).collect();
+                let names: Vec<String> = definitions
+                    .iter()
+                    .filter_map(|&d| doc.attribute(d, "name"))
+                    .map(|n| n.trim().to_string())
+                    .collect();
+                // What the including schemas redefine may be defined deeper
+                let names = [redefined, &names].concat();
+                merge_schema(context, &included, &included_doc, seen, out, depth + 1, &names)?;
+                for definition in definitions {
+                    // A redefinition: its reference to the name it redefines is to the original
+                    let mut xml = String::new();
+                    doc.outer_xml(definition, &mut xml);
+                    match doc.attribute(definition, "name") {
+                        Some(name) => out.push_str(&rename_references(&xml, name.trim())),
+                        None => out.push_str(&xml),
                     }
                 }
             }
-            None => doc.outer_xml(child, out),
+            None => match doc.attribute(child, "name").map(str::trim).filter(|n| redefined.iter().any(|r| r == n)) {
+                // A definition another schema redefines: kept under another name, for the redefinition to build on
+                Some(name) => {
+                    let mut xml = String::new();
+                    doc.outer_xml(child, &mut xml);
+                    out.push_str(&rename_attribute(&xml, "name", name, false));
+                }
+                None => doc.outer_xml(child, out),
+            },
         }
     }
     Ok(())
+}
+
+/// The name an original definition is kept under when a schema redefines it.
+fn redefined_name(name: &str) -> String {
+    format!("{name}.redefined")
+}
+
+/// `xml` with the `base` and `ref` attributes naming `name` (with any prefix) renamed to its original.
+fn rename_references(xml: &str, name: &str) -> String {
+    let renamed = rename_attribute(xml, "base", name, true);
+    rename_attribute(&renamed, "ref", name, true)
+}
+
+/// `xml` with the `attribute="value"`s whose value is `name` (or, with `prefixed`, `p:name`) renamed to the
+/// original's name; only the first for a `name` attribute, which is the definition's own.
+fn rename_attribute(xml: &str, attribute: &str, name: &str, prefixed: bool) -> String {
+    let mut out = String::with_capacity(xml.len() + 16);
+    let mut rest = xml;
+    let mut done = false;
+    let pattern = format!(" {attribute}=");
+    while let Some(at) = rest.find(&pattern) {
+        let value_start = at + pattern.len();
+        let Some(quote) = rest[value_start..].chars().next().filter(|c| *c == '"' || *c == '\'') else { break };
+        let Some(len) = rest[value_start + 1..].find(quote) else { break };
+        let value = &rest[value_start + 1..value_start + 1 + len];
+        let local = if prefixed { value.rsplit(':').next().unwrap_or(value) } else { value };
+        out.push_str(&rest[..value_start + 1]);
+        if !done && local.trim() == name {
+            out.push_str(&value[..value.len() - local.len()]);
+            out.push_str(&redefined_name(name));
+            done = attribute == "name";
+        } else {
+            out.push_str(value);
+        }
+        rest = &rest[value_start + 1 + len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `location` relative to the directory of `base`, unless it is absolute or a URL.

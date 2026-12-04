@@ -220,6 +220,42 @@ impl<'a> RecordParser<'a> {
         }
     }
 
+    /// Reads a repeated element of a VARIANT into an array with the value before it, the last of `builder`:
+    /// `is_array` when that is already the array of the elements before.
+    #[allow(clippy::too_many_arguments)]
+    fn variant_repeat(
+        &mut self,
+        tokenizer: &mut Tokenizer<'_>,
+        field_name: &str,
+        name: &[u8],
+        attributes: Attributes<'_>,
+        self_closing: bool,
+        spec: &Spec,
+        builder: &mut Builder,
+        depth: usize,
+        is_array: bool,
+    ) -> ParseResult<()> {
+        let Builder::Json(strings) = builder else { unreachable!() };
+        let first = strings.take_last();
+        self.element(tokenizer, field_name, name, attributes, self_closing, spec, builder, depth)?;
+        let Builder::Json(strings) = builder else { unreachable!() };
+        let next = strings.take_last();
+        let start = strings.data.len();
+        let json = &mut strings.data;
+        match first {
+            Some(items) if is_array => json.extend_from_slice(&items[..items.len() - 1]),
+            first => {
+                json.push(b'[');
+                json.extend_from_slice(first.as_deref().unwrap_or(b"null"));
+            }
+        }
+        json.push(b',');
+        json.extend_from_slice(next.as_deref().unwrap_or(b"null"));
+        json.push(b']');
+        strings.push_written(start);
+        Ok(())
+    }
+
     /// Reads an element into a value of `spec`.
     #[allow(clippy::too_many_arguments)]
     fn element(
@@ -508,6 +544,9 @@ impl<'a> RecordParser<'a> {
         let text_start = self.text.len();
         // The number of entries after the last one with a LIST value read from elements
         let mut last_list = None;
+        // The number of entries after the last one with a VARIANT value read from an element, and whether its value
+        // is already an array of repeated elements
+        let mut last_variant: Option<(usize, bool)> = None;
         if !self_closing {
             loop {
                 let position = tokenizer.position();
@@ -515,6 +554,26 @@ impl<'a> RecordParser<'a> {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
                         let key = options.element_name(child);
                         let Kind::List(item) = &value_spec.kind else {
+                            if let Some((after, is_array)) =
+                                last_variant.filter(|_| seen.last().is_some_and(|k| k == key))
+                            {
+                                if after == entries.len {
+                                    // A VARIANT value repeated next to it: an array of the occurrences
+                                    self.variant_repeat(
+                                        tokenizer,
+                                        field_name,
+                                        child,
+                                        attributes,
+                                        self_closing,
+                                        value_spec,
+                                        &mut entries.fields[1],
+                                        depth + 1,
+                                        is_array,
+                                    )?;
+                                    last_variant = Some((after, true));
+                                    continue;
+                                }
+                            }
                             if seen.iter().any(|k| k == key) {
                                 if !self_closing {
                                     tokenizer.skip_element_of(child)?;
@@ -535,6 +594,9 @@ impl<'a> RecordParser<'a> {
                             )?;
                             entries.len += 1;
                             count += 1;
+                            if matches!(value_spec.kind, Kind::Variant) {
+                                last_variant = Some((entries.len, false));
+                            }
                             continue;
                         };
                         let (keys, values) = entries.fields.split_at_mut(1);
@@ -764,9 +826,8 @@ impl<'a> RecordParser<'a> {
                             }
                             Kind::Variant if builder.filled[index] => {
                                 // A repeated element of a VARIANT: an array of the occurrences
-                                let Builder::Json(strings) = &mut builder.fields[index] else { unreachable!() };
-                                let first = strings.take_last();
-                                self.element(
+                                let is_array = variant_arrays.contains(&index);
+                                self.variant_repeat(
                                     tokenizer,
                                     &field.name,
                                     child,
@@ -775,26 +836,11 @@ impl<'a> RecordParser<'a> {
                                     &field.spec,
                                     &mut builder.fields[index],
                                     depth + 1,
+                                    is_array,
                                 )?;
-                                let Builder::Json(strings) = &mut builder.fields[index] else { unreachable!() };
-                                let next = strings.take_last();
-                                let start = strings.data.len();
-                                let json = &mut strings.data;
-                                match first {
-                                    Some(items) if variant_arrays.contains(&index) => {
-                                        json.extend_from_slice(&items[..items.len() - 1]);
-                                        json.push(b',');
-                                    }
-                                    first => {
-                                        json.push(b'[');
-                                        json.extend_from_slice(first.as_deref().unwrap_or(b"null"));
-                                        json.push(b',');
-                                        variant_arrays.push(index);
-                                    }
+                                if !is_array {
+                                    variant_arrays.push(index);
                                 }
-                                json.extend_from_slice(next.as_deref().unwrap_or(b"null"));
-                                json.push(b']');
-                                strings.push_written(start);
                             }
                             _ if builder.filled[index] => {
                                 // A repeated element of a field that is not a list: the first occurrence wins

@@ -149,3 +149,9 @@ query II
 FROM read_xml('__TEST_DIR__/variant_list.xml', columns={'i': 'INT', 'v': 'VARIANT'})
 ----
 1	[1, two, {'a': 3}]
+
+# also a MAP's VARIANT value, from the repeats next to each other, as for LIST values
+query I
+SELECT from_xml('<r><m><k>1</k><k>2</k><j>3</j></m></r>', 'm MAP(VARCHAR, VARIANT)')
+----
+{'m': {k=[1, 2], j=3}}

@@ -317,3 +317,17 @@ query II
 FROM read_xml('__TEST_DIR__/map_nested_list_null.xml', null_value='NIL', columns={'c': 'INT[][]', 'm': 'MAP(VARCHAR, INT[][])'})
 ----
 [[1], NULL]	{k=[[1], NULL]}
+
+# an inner ARRAY of a list is an element of its own, as an inner LIST is
+statement ok
+COPY (SELECT [[1, 2]]::INT[2][] AS a, MAP {'k': [[1, 2]]::INT[2][]} AS m) TO '__TEST_DIR__/nested_array.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/nested_array.xml')
+----
+<ROWS><ROW><a><item>1</item><item>2</item></a><m><k><item>1</item><item>2</item></k></m></ROW></ROWS>
+
+query I
+SELECT to_xml({'a': [[1, 2]]::INT[2][]})
+----
+<ROW><a><item>1</item><item>2</item></a></ROW>

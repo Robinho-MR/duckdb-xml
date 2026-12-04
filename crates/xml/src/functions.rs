@@ -757,7 +757,12 @@ pub(crate) fn value_xml(
         }
         LogicalTypeId::List | LogicalTypeId::Array => {
             for item in value.children()? {
-                if item.type_()?.id() == LogicalTypeId::List {
+                let item = if item.type_()?.id() == LogicalTypeId::Variant && !item.is_null() {
+                    item.variant_to_value()?
+                } else {
+                    item
+                };
+                if matches!(item.type_()?.id(), LogicalTypeId::List | LogicalTypeId::Array) {
                     // A list of lists: each inner list in an element of its own
                     out.push(b'<');
                     out.extend_from_slice(name.as_bytes());

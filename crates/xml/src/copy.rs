@@ -536,7 +536,7 @@ fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> R
             let child_type = ty.list_child()?;
             Node::List {
                 entries: vector.values()?,
-                nested: child_type.id() == LogicalTypeId::List,
+                nested: matches!(child_type.id(), LogicalTypeId::List | LogicalTypeId::Array),
                 child: Box::new(node(vector.child(0)?, &child_type, options)?),
             }
         }

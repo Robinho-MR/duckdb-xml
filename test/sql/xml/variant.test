@@ -161,3 +161,12 @@ query I
 SELECT xml_table('<r><a x="1" y="t">t</a></r>', '/r/a', 'v VARIANT PATH ''@x'', t VARIANT PATH ''text()'', n VARIANT PATH ''count(*)'', l VARIANT[] PATH ''@*'', e VARIANT PATH ''@nope''')
 ----
 [{'v': 1, 't': t, 'n': 0, 'l': [1, t], 'e': NULL}]
+
+# a VARIANT list of lists keeps each inner list in an element of its own
+statement ok
+COPY (SELECT [[1], NULL]::INT[][]::VARIANT AS v) TO '__TEST_DIR__/variant_nested_list.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/variant_nested_list.xml')
+----
+<ROWS><ROW><v><item>1</item></v><v>NIL</v></ROW></ROWS>

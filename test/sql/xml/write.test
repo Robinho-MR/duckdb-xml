@@ -111,6 +111,11 @@ COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data version=2')
 <REGEX>:.*the attributes of root_tag 'data version=2' are not well-formed.*
 
 statement error
+COPY (SELECT 1 AS a) TO '__TEST_DIR__/root_dup.xml' (FORMAT xml, root_tag 'data v="1" v="2"')
+----
+<REGEX>:.*the attributes of root_tag 'data v="1" v="2"' are not well-formed.*
+
+statement error
 COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data a="<"')
 ----
 <REGEX>:.*not well-formed.*

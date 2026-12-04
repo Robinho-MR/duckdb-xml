@@ -180,7 +180,12 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
                 || xml_format::escape::unescape_attribute(a.value, None).is_err()
                 || !std::str::from_utf8(a.name).is_ok_and(is_xml_name)
         };
-        if parsed.iter().any(|a| a.is_err() || a.is_ok_and(|a| malformed(&a))) {
+        // The whole start tag too, for what the attributes alone do not show (a repeated attribute)
+        let tag = format!("<{name} {attributes}/>");
+        let mut doc = xml_format::dom::Document::default();
+        let well_formed = doc.reparse(tag.as_bytes(), &xml_format::dom::ParseOptions::default()).is_ok()
+            && xml_format::tokenizer::check_strict(tag.as_bytes()).is_ok();
+        if !well_formed || parsed.iter().any(|a| a.is_err() || a.is_ok_and(|a| malformed(&a))) {
             return Err(Error::binder(format!(
                 "XML: the attributes of root_tag '{}' are not well-formed",
                 result.root_tag

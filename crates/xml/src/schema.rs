@@ -166,6 +166,10 @@ impl StructSpec {
             match field.source {
                 Source::Value => {
                     spec.value_field.get_or_insert(index);
+                    let prefix = options.attribute_prefix.as_bytes();
+                    if let Some(name) = field.name.as_bytes().strip_prefix(prefix).filter(|n| !n.is_empty()) {
+                        spec.attributes.insert(name, index);
+                    }
                 }
                 Source::Wildcard => {
                     spec.wildcard_field.get_or_insert(index);

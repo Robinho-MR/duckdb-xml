@@ -390,3 +390,13 @@ query I
 SELECT from_xml('<r><s>2020-01-01 00:00:00.5</s><n>1969-12-31 23:59:59.5</n><m>2020-01-01 00:00:00.0005</m><d>2020-01-01 23:00:00-05:00</d><e>2020-01-01 23:59:59.9999999</e></r>', 's TIMESTAMP_S, n TIMESTAMP_S, m TIMESTAMP_MS, d DATE, e DATE')
 ----
 {'s': '2020-01-01 00:00:01', 'n': '1969-12-31 23:59:59', 'm': '2020-01-01 00:00:00.001', 'd': 2020-01-01, 'e': 2020-01-01}
+
+# An attribute whose prefixed name is the value tag fills the value column of an element without text
+statement ok
+COPY (SELECT '<r><row id="1">t<id>2</id></row><row id="3"/></r>' AS c) TO '__TEST_DIR__/value_attribute.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT * FROM read_xml('__TEST_DIR__/value_attribute.xml', row_tag='row', value_tag='_id')
+----
+t	2
+3	NULL

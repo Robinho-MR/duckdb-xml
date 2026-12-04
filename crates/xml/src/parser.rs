@@ -734,6 +734,8 @@ impl<'a> RecordParser<'a> {
         }
         let options = self.options;
         builder.filled.iter_mut().for_each(|f| *f = false);
+        // An attribute named like the value tag fills the value field when the element has no text
+        let mut value_attribute = None;
         if spec.has_attributes() && !options.exclude_attributes && !attributes.is_empty() {
             // Once every attribute field has its value, the other attributes need not be read
             let mut remaining = spec.attribute_count();
@@ -750,10 +752,14 @@ impl<'a> RecordParser<'a> {
                     continue;
                 }
                 let value = unescape_attribute(attribute.value, Some(self.entities))?;
+                remaining -= 1;
+                if spec.value_field == Some(index) {
+                    value_attribute.get_or_insert(value.into_owned());
+                    continue;
+                }
                 let field = &spec.fields[index];
                 self.convert_text(&field.name, &field.spec, &mut builder.fields[index], &value)?;
                 builder.filled[index] = true;
-                remaining -= 1;
             }
         }
         let text_start = self.text.len();
@@ -917,6 +923,10 @@ impl<'a> RecordParser<'a> {
                     self.convert_text(&field.name, &field.spec, &mut builder.fields[value_index], &text[text_start..]);
                 self.text = text;
                 result?;
+                builder.filled[value_index] = true;
+            } else if let Some(value) = value_attribute.filter(|_| !builder.filled[value_index]) {
+                let field = &spec.fields[value_index];
+                self.convert_text(&field.name, &field.spec, &mut builder.fields[value_index], &value)?;
                 builder.filled[value_index] = true;
             }
         }

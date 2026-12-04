@@ -170,3 +170,12 @@ query I
 SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/variant_nested_list.xml')
 ----
 <ROWS><ROW><v><item>1</item></v><v>NIL</v></ROW></ROWS>
+
+# with trim_whitespace = false, a VARIANT keeps whitespace-only text of an element with attributes but no children
+statement ok
+COPY (SELECT '<R><ROW><s>  </s><t k="1">  </t><u> <x>1</x> </u></ROW></R>' AS c) TO '__TEST_DIR__/variant_ws.xml' (FORMAT csv, header false, quote '')
+
+query I
+FROM read_xml('__TEST_DIR__/variant_ws.xml', trim_whitespace=false, single_variant_column=true)
+----
+{'s': '  ', 't': {'_VALUE': '  ', '_k': 1}, 'u': {'x': 1}}

@@ -433,7 +433,10 @@ impl<'a> RecordParser<'a> {
         }
         let text = &self.text[text_start..];
         let text = if options.trim_whitespace { trim_whitespace(text) } else { text };
-        let has_text = !text.is_empty() && !is_all_whitespace(text) && !options.is_null(text);
+        // Whitespace only between child elements is layout, not the value
+        let has_children = self.json_fields[fields_base..].iter().any(|f| f.element);
+        let layout = is_all_whitespace(text) && (options.trim_whitespace || has_children);
+        let has_text = !text.is_empty() && !layout && !options.is_null(text);
         let json = &mut self.json;
         let fields = &mut self.json_fields[fields_base..];
         if fields.is_empty() {

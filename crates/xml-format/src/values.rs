@@ -589,6 +589,12 @@ pub fn parse_timestamp(text: &[u8]) -> Option<(i64, bool)> {
     Some((micros, true))
 }
 
+/// The date of an ISO 8601 timestamp, as written (an offset does not move it), for columns declared DATE.
+pub fn parse_timestamp_date(text: &[u8]) -> Option<i32> {
+    parse_timestamp(text)?;
+    parse_date_prefix(text).map(|(days, _)| days)
+}
+
 /// A date or a timestamp as a timestamp, for columns declared TIMESTAMP that receive dates.
 pub fn parse_timestamp_or_date(text: &[u8]) -> Option<(i64, bool)> {
     parse_timestamp(text).or_else(|| parse_date(text).map(|days| (days as i64 * 86_400_000_000, false)))

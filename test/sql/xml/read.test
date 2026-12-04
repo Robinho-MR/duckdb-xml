@@ -384,3 +384,9 @@ query I
 SELECT from_xml('<r><a>2020-01-01T00:00:00.123456789+01:00</a><b>2020-01-01T00:00:00.123456789</b></r>', 'a TIMESTAMP_NS, b TIMESTAMP_NS')
 ----
 {'a': '2019-12-31 23:00:00.123456789', 'b': '2020-01-01 00:00:00.123456789'}
+
+# TIMESTAMP_S and TIMESTAMP_MS round half away from zero, as DuckDB casts; a DATE is the date written in a timestamp
+query I
+SELECT from_xml('<r><s>2020-01-01 00:00:00.5</s><n>1969-12-31 23:59:59.5</n><m>2020-01-01 00:00:00.0005</m><d>2020-01-01 23:00:00-05:00</d><e>2020-01-01 23:59:59.9999999</e></r>', 's TIMESTAMP_S, n TIMESTAMP_S, m TIMESTAMP_MS, d DATE, e DATE')
+----
+{'s': '2020-01-01 00:00:01', 'n': '1969-12-31 23:59:59', 'm': '2020-01-01 00:00:00.001', 'd': 2020-01-01, 'e': 2020-01-01}

@@ -7,7 +7,7 @@ use duckdb_ext::value::Value;
 use duckdb_ext::vector::{Hugeint, ListEntry, UHugeint, Vector, VectorElement};
 use duckdb_ext::{Error, Result};
 use xml_format::values::{
-    parse_bool_lenient, parse_date, parse_decimal, parse_f64, parse_i128, parse_i64, parse_time, parse_timestamp,
+    parse_bool_lenient, parse_date, parse_decimal, parse_f64, parse_i128, parse_i64, parse_time,
     parse_timestamp_or_date, parse_u128, parse_u64, StrpFormat,
 };
 
@@ -516,6 +516,16 @@ fn integer(text: &[u8]) -> Option<i128> {
 }
 
 /// The nanoseconds beyond the microseconds of a timestamp's fraction of a second: its 7th to 9th digits.
+/// `value / divisor`, rounded half away from zero.
+fn round_div(value: i64, divisor: i64) -> i64 {
+    let (quotient, remainder) = (value / divisor, value % divisor);
+    if remainder.abs() * 2 >= divisor {
+        quotient + remainder.signum()
+    } else {
+        quotient
+    }
+}
+
 fn sub_micro_nanos(text: &[u8]) -> i64 {
     // The fraction of the seconds: the first `.`, as an ISO 8601 date has none (and the offset after it a `:`)
     let Some(dot) = text.iter().position(|&b| b == b'.') else { return 0 };
@@ -649,9 +659,7 @@ pub fn append_text(
             let Builder::I32(b) = builder else { unreachable!() };
             let days = match context.date_format {
                 Some(format) => format.parse(text).map(|p| p.days()),
-                None => {
-                    parse_date(text).or_else(|| parse_timestamp(text).map(|(m, _)| m.div_euclid(86_400_000_000) as i32))
-                }
+                None => parse_date(text).or_else(|| xml_format::values::parse_timestamp_date(text)),
             };
             // What the fast path does not read (`(BC)`, `infinity`, ...), DuckDB's cast may
             let days = days.or_else(|| {
@@ -696,8 +704,9 @@ pub fn append_text(
                 return Ok(());
             };
             b.push(match kind {
-                Kind::TimestampSec => micros.div_euclid(1_000_000),
-                Kind::TimestampMs => micros.div_euclid(1_000),
+                // Rounded half away from zero, as DuckDB casts
+                Kind::TimestampSec => round_div(micros, 1_000_000),
+                Kind::TimestampMs => round_div(micros, 1_000),
                 Kind::TimestampNs => {
                     let nanos = if context.timestamp_format.is_none() { sub_micro_nanos(text) } else { 0 };
                     // The microseconds were rounded up by these nanoseconds

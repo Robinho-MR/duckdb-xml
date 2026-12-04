@@ -144,7 +144,7 @@ handle nested row tags).
 | `schema_of_xsd(xsd [, row_tag])` | The STRUCT type an XML Schema declares for the `row_tag` elements, for `from_xml` |
 | `to_xml(value [, row_tag])` | A value as XML, the inverse of `from_xml` |
 | `xml_to_json(xml)` | A document as JSON (`@` attributes, `#text`) |
-| `xml_escape(text)`, `xml_unescape(text)` | |
+| `xml_escape(text)`, `xml_unescape(text)` | Escape text for an element or attribute (a character XML 1.0 cannot represent is an error), and undo it |
 
 Documents stored in a column become rows with `from_xml` and `unnest`:
 
@@ -181,7 +181,7 @@ grammar, so the function is `xml_table` (or `"xmltable"`, quoted).
 prefix are attributes (but for nested types, and a name that is the prefix alone: these are elements),
 the value tag column is the text, the others are child elements; STRUCTs are elements, LISTs repeated elements, NULLs
 are left out. What `read_xml` reads, it writes back. A value holding a character XML 1.0 cannot represent (a control
-character but tab, newline and carriage return, or U+FFFE or U+FFFF) is an error, here and in `to_xml`.
+character but tab, newline and carriage return, or U+FFFE or U+FFFF) is an error, here, in `to_xml` and in `xml_escape`.
 
 | Option | Default | |
 |---|---|---|

@@ -95,6 +95,12 @@ SELECT xml_escape('a<"b">&'), xml_unescape('&lt;x&gt;&#65;')
 ----
 a&lt;&quot;b&quot;&gt;&amp;	<x>A
 
+# A character XML 1.0 cannot represent is an error, as in to_xml
+statement error
+SELECT xml_escape('a' || chr(1))
+----
+U+0001, which XML 1.0 cannot represent
+
 query II
 SELECT from_xml('<r a="1"><x>1</x><x>2</x><y>t</y></r>', '_a INT, x INT[], y VARCHAR') v, typeof(v)
 ----

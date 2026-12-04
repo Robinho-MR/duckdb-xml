@@ -454,6 +454,7 @@ impl ScalarFunctionCallbacks for UnaryFunction {
                 TextFunction::Escape => {
                     let mut out = Vec::with_capacity(text.len());
                     escape_attribute(text, &mut out);
+                    crate::copy::check_representable(&out)?;
                     strings.push(&out);
                     continue;
                 }

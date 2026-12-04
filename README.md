@@ -136,7 +136,7 @@ handle nested row tags).
 | `xpath_string`, `xpath_boolean`, `xpath_double`/`xpath_number`, `xpath_float`, `xpath_long`/`xpath_bigint`, `xpath_int`, `xpath_short` | The value of an expression, as in Spark and Hive (as there, no match is 0, and a match that is not a number NaN, or 0 for the integer ones; a number out of range of an integer result is NULL) |
 | `xpath_exists(xml, path)`, `xpath_count(xml, path)` | Whether an expression selects anything, and how many nodes |
 | `xml_extract(xml, path)` | The selected nodes as XML, `VARCHAR[]` |
-| `xml_valid(xml)`, `xml_well_formed(xml)` | Whether text is a well-formed XML 1.0 document (namespaces and the DTD are not checked) |
+| `xml_valid(xml)`, `xml_well_formed(xml)` | Whether text is a well-formed XML 1.0 document (namespaces and the DTD are not checked). Reading is more lenient: it does not check the characters of names and text, `<` in attribute values, `--` in comments or `]]>` in text |
 | `from_xml(xml, schema)` | A document as a STRUCT of the given type, `'a INT, b VARCHAR[]'`, or as a VARIANT or JSON with `'VARIANT'` or `'JSON'`; NULL if it does not fit |
 | `xml_table(xml, row_path, columns)` | SQL/XML's `XMLTABLE`: a `LIST` of `STRUCT`s, one per node `row_path` selects, for `unnest` (see below) |
 | `schema_of_xml(xml)` | The type `read_xml` would infer for a document |

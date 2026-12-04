@@ -303,3 +303,17 @@ query I
 FROM read_xml('__TEST_DIR__/map_struct_list_null.xml', null_value='NIL', columns={'m': 'MAP(VARCHAR, STRUCT(f INT[], g INT))'})
 ----
 {k={'f': NULL, 'g': 1}}
+
+# a NULL inner list of a list of lists in a MAP value holds the null text, as in a column
+statement ok
+COPY (SELECT [[1], NULL]::INT[][] AS c, MAP {'k': [[1], NULL]::INT[][]} AS m) TO '__TEST_DIR__/map_nested_list_null.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/map_nested_list_null.xml')
+----
+<ROWS><ROW><c><item>1</item></c><c>NIL</c><m><k><item>1</item></k><k>NIL</k></m></ROW></ROWS>
+
+query II
+FROM read_xml('__TEST_DIR__/map_nested_list_null.xml', null_value='NIL', columns={'c': 'INT[][]', 'm': 'MAP(VARCHAR, INT[][])'})
+----
+[[1], NULL]	{k=[[1], NULL]}

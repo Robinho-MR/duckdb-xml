@@ -795,7 +795,12 @@ pub(crate) fn value_xml(
                 }
             }
             let mut content = Vec::new();
-            for ((field, _), field_value) in fields.iter().zip(&values) {
+            for ((field, field_type), field_value) in fields.iter().zip(&values) {
+                let is_list = matches!(field_type.id(), LogicalTypeId::List | LogicalTypeId::Array);
+                if field_value.is_null() && is_list {
+                    // A NULL list stays omitted: an element holding `null` would read back as a list of one NULL
+                    continue;
+                }
                 if field == &options.value_tag {
                     if !field_value.is_null() {
                         escape_text(field_value.to_text()?.as_bytes(), &mut content);

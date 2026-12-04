@@ -289,3 +289,17 @@ query IIII
 FROM read_xml('__TEST_DIR__/list_map_nulls.xml', null_value='NIL', columns={'l': 'INT[]', 'l1': 'INT[]', 'm': 'MAP(VARCHAR, INT)', 'mn': 'MAP(VARCHAR, INT)'})
 ----
 NULL	[NULL]	{k=NULL}	NULL
+
+# also for a NULL list in a struct that is a MAP value
+statement ok
+COPY (SELECT MAP {'k': {'f': NULL::INT[], 'g': 1}} AS m) TO '__TEST_DIR__/map_struct_list_null.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/map_struct_list_null.xml')
+----
+<ROWS><ROW><m><k><g>1</g></k></m></ROW></ROWS>
+
+query I
+FROM read_xml('__TEST_DIR__/map_struct_list_null.xml', null_value='NIL', columns={'m': 'MAP(VARCHAR, STRUCT(f INT[], g INT))'})
+----
+{k={'f': NULL, 'g': 1}}

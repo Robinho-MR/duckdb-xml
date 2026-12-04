@@ -105,6 +105,16 @@ impl Strings {
         self.ends.push(self.data.len());
     }
 
+    /// Removes the last string, returning it (`None` for NULL).
+    pub fn take_last(&mut self) -> Option<Vec<u8>> {
+        let len = self.ends.len();
+        let start = if len >= 2 { self.ends[len - 2] } else { 0 };
+        let is_null = self.nulls.last().is_some_and(|&n| n as usize == len - 1);
+        let value = (!is_null).then(|| self.data[start..].to_vec());
+        self.truncate(len - 1);
+        value
+    }
+
     fn truncate(&mut self, len: usize) {
         if len >= self.ends.len() {
             return;

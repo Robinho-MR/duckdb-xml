@@ -698,6 +698,8 @@ impl<'a> RecordParser<'a> {
             // Fields still without a value; once there are none, the rest of the element is only skipped
             let mut unfilled =
                 if spec.stops_early { builder.filled.iter().filter(|f| !**f).count() } else { usize::MAX };
+            // The VARIANT fields that repeated elements made arrays of
+            let mut variant_arrays: Vec<usize> = Vec::new();
             loop {
                 if unfilled == 0 {
                     tokenizer.skip_element_of(name)?;
@@ -759,6 +761,40 @@ impl<'a> RecordParser<'a> {
                                     )?;
                                 }
                                 builder.filled[index] = true;
+                            }
+                            Kind::Variant if builder.filled[index] => {
+                                // A repeated element of a VARIANT: an array of the occurrences
+                                let Builder::Json(strings) = &mut builder.fields[index] else { unreachable!() };
+                                let first = strings.take_last();
+                                self.element(
+                                    tokenizer,
+                                    &field.name,
+                                    child,
+                                    attributes,
+                                    self_closing,
+                                    &field.spec,
+                                    &mut builder.fields[index],
+                                    depth + 1,
+                                )?;
+                                let Builder::Json(strings) = &mut builder.fields[index] else { unreachable!() };
+                                let next = strings.take_last();
+                                let start = strings.data.len();
+                                let json = &mut strings.data;
+                                match first {
+                                    Some(items) if variant_arrays.contains(&index) => {
+                                        json.extend_from_slice(&items[..items.len() - 1]);
+                                        json.push(b',');
+                                    }
+                                    first => {
+                                        json.push(b'[');
+                                        json.extend_from_slice(first.as_deref().unwrap_or(b"null"));
+                                        json.push(b',');
+                                        variant_arrays.push(index);
+                                    }
+                                }
+                                json.extend_from_slice(next.as_deref().unwrap_or(b"null"));
+                                json.push(b']');
+                                strings.push_written(start);
                             }
                             _ if builder.filled[index] => {
                                 // A repeated element of a field that is not a list: the first occurrence wins

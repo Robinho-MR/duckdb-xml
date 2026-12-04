@@ -191,7 +191,7 @@ impl StructSpec {
         spec.attributes.finish();
         spec.stops_early = spec.value_field.is_none()
             && spec.wildcard_field.is_none()
-            && !spec.fields.iter().any(|f| matches!(f.spec.kind, Kind::List(_)));
+            && !spec.fields.iter().any(|f| matches!(f.spec.kind, Kind::List(_) | Kind::Variant));
         spec
     }
 

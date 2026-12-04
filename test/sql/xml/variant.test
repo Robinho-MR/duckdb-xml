@@ -135,3 +135,17 @@ query I
 SELECT from_xml('<row id="2"><a>3</a><q:b xmlns:q="urn:q">4</q:b></row>', 'VARIANT')
 ----
 {'_id': 2, 'a': 3, 'q:b': 4}
+
+# a repeated element of a VARIANT field, as COPY writes a list, is an array of its occurrences
+query I
+SELECT from_xml('<r><v>1</v><v/><v><a>2</a></v><n>5</n></r>', 'v VARIANT, n INT')
+----
+{'v': [1, NULL, {'a': 2}], 'n': 5}
+
+statement ok
+COPY (SELECT 1 AS i, '[1, "two", {"a": 3}]'::JSON::VARIANT AS v) TO '__TEST_DIR__/variant_list.xml' (FORMAT xml)
+
+query II
+FROM read_xml('__TEST_DIR__/variant_list.xml', columns={'i': 'INT', 'v': 'VARIANT'})
+----
+1	[1, two, {'a': 3}]

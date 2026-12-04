@@ -152,7 +152,9 @@ SELECT order_id, unnest(from_xml(doc, 'item STRUCT(_sku VARCHAR, qty INT)[]').it
 FROM orders;
 ```
 
-XPath supports all axes but `namespace`, predicates, the operators and the XPath 1.0 function library except `id()`.
+XPath supports all axes but `namespace` (always empty), predicates, the operators and the XPath 1.0 function library
+except `id()`. Name tests compare names as written: `p:a` matches elements written `p:a` whatever namespace `p` is
+bound to, as prefixes cannot be bound; use `*[local-name()='a' and namespace-uri()='urn:x']` to match by namespace.
 
 ### xml_table
 

@@ -755,6 +755,8 @@ impl<'a> RecordParser<'a> {
         }
         let text_start = self.text.len();
         let wildcard_start = self.wildcard.len();
+        // Whitespace only between child elements is layout, not the value
+        let mut has_children = false;
         if !self_closing {
             let mut hint = usize::MAX;
             // Fields still without a value; once there are none, the rest of the element is only skipped
@@ -765,11 +767,13 @@ impl<'a> RecordParser<'a> {
             loop {
                 if unfilled == 0 {
                     tokenizer.skip_element_of(name)?;
+                    has_children = true;
                     break;
                 }
                 let position = tokenizer.position();
                 match tokenizer.next_token()? {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
+                        has_children = true;
                         let Some(index) = spec.element(options.element_name(child), hint) else {
                             if !self_closing {
                                 tokenizer.skip_element_of(child)?;
@@ -902,7 +906,7 @@ impl<'a> RecordParser<'a> {
         if let Some(value_index) = spec.value_field {
             if !builder.filled[value_index]
                 && self.text.len() > text_start
-                && !is_all_whitespace(&self.text[text_start..])
+                && (!is_all_whitespace(&self.text[text_start..]) || (!options.trim_whitespace && !has_children))
             {
                 let text = std::mem::take(&mut self.text);
                 let field = &spec.fields[value_index];

@@ -319,6 +319,7 @@ impl Inferrer {
             }
         }
         let mut has_text = false;
+        let mut has_children = false;
         let text_start = self.text.len();
         if !self_closing {
             loop {
@@ -327,6 +328,7 @@ impl Inferrer {
                     Some(Token::StartTag { name: child, attributes, self_closing }) => {
                         let fields = promote(target, &mut pending);
                         has_fields = true;
+                        has_children = true;
                         let child_name = self.options.element_name(child);
                         let index = match fields.find_hinted(b"", child_name, &mut hint) {
                             Some(index) => index,
@@ -404,8 +406,8 @@ impl Inferrer {
         let options = &self.options;
         let text = &self.text[text_start..];
         // Whitespace between child elements is formatting, not a value
-        let text_type =
-            if has_text && !(has_fields && is_all_whitespace(text)) { options.classify(text) } else { XmlType::Null };
+        let layout = has_fields && is_all_whitespace(text) && (options.trim_whitespace || has_children);
+        let text_type = if has_text && !layout { options.classify(text) } else { XmlType::Null };
         self.text.truncate(text_start);
         if !has_fields {
             // A text-only (or empty) element: a primitive, or NULL
@@ -495,10 +497,12 @@ impl Inferrer {
         }
         let text_start = self.text.len();
         let mut has_text = false;
+        let mut has_children = false;
         loop {
             let position = tokenizer.position();
             match tokenizer.next_token()? {
                 Some(Token::StartTag { name: child, attributes, self_closing }) => {
+                    has_children = true;
                     let ty = self.element(tokenizer, child, attributes, self_closing, entities, depth + 1)?;
                     let options = &self.options;
                     let field = lossy(options.element_name(child));
@@ -546,11 +550,8 @@ impl Inferrer {
         let options = &self.options;
         let text = &self.text[text_start..];
         // Whitespace between child elements is formatting, not a value
-        let text_type = if has_text && !(fields.is_some() && is_all_whitespace(text)) {
-            options.classify(text)
-        } else {
-            XmlType::Null
-        };
+        let layout = fields.is_some() && is_all_whitespace(text) && (options.trim_whitespace || has_children);
+        let text_type = if has_text && !layout { options.classify(text) } else { XmlType::Null };
         self.text.truncate(text_start);
         let Some(mut fields) = fields else { return Ok(text_type) };
         if text_type != XmlType::Null {

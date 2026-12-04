@@ -248,6 +248,14 @@ fn append_primitive(
     })
 }
 
+/// Text as a VARIANT scalar, classified as the text of an element is.
+fn append_variant_scalar(builder: &mut Builder, text: &str) {
+    let Builder::Json(strings) = builder else { unreachable!() };
+    let start = strings.data.len();
+    crate::variant::json_scalar(text.as_bytes(), &mut strings.data);
+    strings.push_written(start);
+}
+
 fn type_name(kind: &Kind, column: &Column) -> String {
     match (&column.spec.kind, kind) {
         (Kind::List(item), _) => item.logical_type.to_text(),
@@ -270,6 +278,12 @@ impl XmlTable {
     ) -> Result<()> {
         if is_primitive(&spec.kind) {
             return append_primitive(column, &spec.kind, builder, &string_of(doc, node), convert);
+        }
+        let is_element = matches!(*node, XNode::Node(id) if doc.kind(id) == xml_format::dom::NodeKind::Element);
+        if matches!(spec.kind, Kind::Variant) && !is_element {
+            // An attribute or text node: its string-value as a scalar
+            append_variant_scalar(builder, &string_of(doc, node));
+            return Ok(());
         }
         let XNode::Node(id) = *node else {
             return Err(invalid(format!("column {} selects an attribute, not an element", column.name)));
@@ -315,6 +329,17 @@ impl XmlTable {
                         Ok(())
                     }
                     kind if is_primitive(kind) => append_primitive(column, kind, builder, &text, convert),
+                    Kind::Variant => {
+                        append_variant_scalar(builder, &text);
+                        Ok(())
+                    }
+                    Kind::List(item) if matches!(item.kind, Kind::Variant) => {
+                        let Builder::List(list) = builder else { unreachable!() };
+                        list.open();
+                        append_variant_scalar(&mut list.child, &text);
+                        list.close();
+                        Ok(())
+                    }
                     _ => Err(invalid(format!("column {} must select elements for its type", column.name))),
                 };
             }

@@ -155,3 +155,9 @@ query I
 SELECT from_xml('<r><m><k>1</k><k>2</k><j>3</j></m></r>', 'm MAP(VARCHAR, VARIANT)')
 ----
 {'m': {k=[1, 2], j=3}}
+
+# an xml_table VARIANT column takes attributes, text and values as scalars
+query I
+SELECT xml_table('<r><a x="1" y="t">t</a></r>', '/r/a', 'v VARIANT PATH ''@x'', t VARIANT PATH ''text()'', n VARIANT PATH ''count(*)'', l VARIANT[] PATH ''@*'', e VARIANT PATH ''@nope''')
+----
+[{'v': 1, 't': t, 'n': 0, 'l': [1, t], 'e': NULL}]

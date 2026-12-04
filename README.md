@@ -169,7 +169,7 @@ FROM docs;
 
 A path that selects nothing gives the `DEFAULT`, or NULL. A primitive column takes the string value of the one node
 selected; selecting more than one is an error, as in PostgreSQL, unless the column is a `LIST`, which takes them all.
-`STRUCT`, `MAP` and `VARIANT` columns read the selected element as `from_xml` does. `XMLTABLE` is a keyword in DuckDB's
+`STRUCT`, `MAP` and `VARIANT` columns read the selected element as `from_xml` does. A `VARIANT` column takes an attribute, text or value the expression selects as a scalar. `XMLTABLE` is a keyword in DuckDB's
 grammar, so the function is `xml_table` (or `"xmltable"`, quoted).
 
 ## Writing

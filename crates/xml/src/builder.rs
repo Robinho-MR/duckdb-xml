@@ -517,8 +517,8 @@ fn integer(text: &[u8]) -> Option<i128> {
 
 /// The nanoseconds beyond the microseconds of a timestamp's fraction of a second: its 7th to 9th digits.
 fn sub_micro_nanos(text: &[u8]) -> i64 {
-    let Some(colon) = text.iter().rposition(|&b| b == b':') else { return 0 };
-    let Some(dot) = text[colon..].iter().position(|&b| b == b'.').map(|d| colon + d) else { return 0 };
+    // The fraction of the seconds: the first `.`, as an ISO 8601 date has none (and the offset after it a `:`)
+    let Some(dot) = text.iter().position(|&b| b == b'.') else { return 0 };
     let digits: Vec<u8> = text[dot + 1..].iter().take_while(|b| b.is_ascii_digit()).copied().collect();
     digits.iter().skip(6).chain(std::iter::repeat(&b'0')).take(3).fold(0, |n, &d| n * 10 + i64::from(d - b'0'))
 }
@@ -772,6 +772,14 @@ mod tests {
         assert_eq!(uuid(b"{ffffffff-ffff-ffff-ffff-ffffffffffff}"), Some(u128::MAX));
         assert_eq!(uuid(b"0000000000000000000000000000000a"), Some(10));
         assert_eq!(uuid(b"0000-0000"), None);
+    }
+
+    #[test]
+    fn nanoseconds() {
+        assert_eq!(sub_micro_nanos(b"2020-01-01T00:00:00.123456789"), 789);
+        assert_eq!(sub_micro_nanos(b"2020-01-01T00:00:00.123456789+01:00"), 789);
+        assert_eq!(sub_micro_nanos(b"2020-01-01T00:00:00.1234567Z"), 700);
+        assert_eq!(sub_micro_nanos(b"2020-01-01T00:00:00+01:00"), 0);
     }
 
     #[test]

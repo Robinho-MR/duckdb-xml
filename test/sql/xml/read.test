@@ -378,3 +378,9 @@ query II
 SELECT s, t FROM read_xml('__TEST_DIR__/ws_struct.xml', row_tag='r', trim_whitespace=false)
 ----
 {'_k': 1, '_VALUE': '  '}	{'_k': 2, 'u': x}
+
+# a TIMESTAMP_NS keeps its nanoseconds with an offset too
+query I
+SELECT from_xml('<r><a>2020-01-01T00:00:00.123456789+01:00</a><b>2020-01-01T00:00:00.123456789</b></r>', 'a TIMESTAMP_NS, b TIMESTAMP_NS')
+----
+{'a': '2019-12-31 23:00:00.123456789', 'b': '2020-01-01 00:00:00.123456789'}

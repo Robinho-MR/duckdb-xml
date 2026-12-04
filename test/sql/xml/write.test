@@ -331,3 +331,19 @@ query I
 SELECT to_xml({'a': [[1, 2]]::INT[2][]})
 ----
 <ROW><a><item>1</item><item>2</item></a></ROW>
+
+# a character XML 1.0 cannot represent, even as a reference, is an error rather than a document a strict reader rejects
+statement error
+COPY (SELECT 'a' || chr(1) || 'b' AS s) TO '__TEST_DIR__/control.xml' (FORMAT xml)
+----
+<REGEX>:.*contains the character U\+0001, which XML 1.0 cannot represent.*
+
+statement error
+SELECT to_xml({'s': 'x' || chr(65535)})
+----
+<REGEX>:.*contains the character U\+FFFF.*
+
+query I
+SELECT replace(replace(to_xml({'s': 'tab' || chr(9) || 'cr' || chr(13) || chr(10) || 'é'}), chr(10), '\n'), chr(9), '\t')
+----
+<ROW><s>tab\tcr&#13;\né</s></ROW>

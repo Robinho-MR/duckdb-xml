@@ -918,6 +918,7 @@ impl ScalarFunctionCallbacks for ToXml {
             } else {
                 value_xml(factory, &bind.row_tag, &value, &bind.options, None, &mut out)?;
             }
+            crate::copy::check_representable(&out)?;
             strings.push(&out);
         }
         Builder::Str(strings).flush(context.factory(), &mut result)

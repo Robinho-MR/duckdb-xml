@@ -207,6 +207,26 @@ pub fn escape_text(text: &[u8], out: &mut Vec<u8>) {
     escape_with(text, out, false)
 }
 
+/// The first character of UTF-8 text that XML 1.0 cannot represent, even as a character reference: a C0 control
+/// but tab, newline and carriage return, or U+FFFE or U+FFFF.
+pub fn unrepresentable_char(text: &[u8]) -> Option<char> {
+    let mut pos = 0;
+    while let Some(found) =
+        text[pos..].iter().position(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0xEF)
+    {
+        let at = pos + found;
+        match text[at] {
+            0xEF => match text.get(at + 1..at + 3) {
+                Some([0xBF, 0xBE]) => return Some('\u{FFFE}'),
+                Some([0xBF, 0xBF]) => return Some('\u{FFFF}'),
+                _ => pos = at + 1,
+            },
+            b => return Some(char::from(b)),
+        }
+    }
+    None
+}
+
 /// Escapes an attribute value for writing between double quotes.
 pub fn escape_attribute(text: &[u8], out: &mut Vec<u8>) {
     escape_with(text, out, true)
@@ -295,5 +315,14 @@ mod tests {
         escape_attribute(b"\"x\"\n", &mut out);
         assert_eq!(out, b"&quot;x&quot;&#10;");
         assert_eq!(&*unescape_attribute(b"a\r\nb\tc&#10;", None).unwrap(), b"a b c\n");
+    }
+
+    #[test]
+    fn unrepresentable() {
+        assert_eq!(unrepresentable_char(b"a\tb\r\n"), None);
+        assert_eq!(unrepresentable_char("é\u{FFFD}".as_bytes()), None);
+        assert_eq!(unrepresentable_char(b"a\x01b"), Some('\u{1}'));
+        assert_eq!(unrepresentable_char("x\u{FFFF}".as_bytes()), Some('\u{FFFF}'));
+        assert_eq!(unrepresentable_char("\u{FFFE}".as_bytes()), Some('\u{FFFE}'));
     }
 }

@@ -661,6 +661,17 @@ impl Node<'_> {
     }
 }
 
+/// Fails on text XML 1.0 cannot represent, which a strict reader would reject.
+pub(crate) fn check_representable(xml: &[u8]) -> Result<()> {
+    match xml_format::escape::unrepresentable_char(xml) {
+        Some(c) => Err(Error::invalid_input(format!(
+            "XML: a value contains the character U+{:04X}, which XML 1.0 cannot represent",
+            c as u32
+        ))),
+        None => Ok(()),
+    }
+}
+
 struct Xml;
 
 impl Xml {
@@ -831,7 +842,9 @@ impl CopyToFunctionCallbacks for Xml {
         let mut text = Vec::with_capacity(1 << 20);
         let mut rows = 0;
         while input.scan(&shared, &mut worker, &mut chunk)? {
+            let start = text.len();
             rows += self.render_chunk(factory, bind_data, &chunk, &mut text)?;
+            check_representable(&text[start..])?;
         }
         init_data.rows.fetch_add(rows as u64, Ordering::Relaxed);
         let bytes = if bind_data.options.compression == WriteCompression::None {

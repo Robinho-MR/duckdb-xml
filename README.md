@@ -45,7 +45,8 @@ With `xsd`, the columns come from an XML Schema rather than a sample: the declar
 with their types, from the built-in ones (`xs:int` is INTEGER, `xs:decimal` with `totalDigits` and `fractionDigits`
 a DECIMAL of that precision, `xs:dateTime` TIMESTAMP, ...), named and inline types, `ref`s, groups and extensions.
 Repeated elements are LISTs, types defined in terms of themselves VARCHAR, and the text of mixed content the
-value tag column. `column_types` can still change the type of some columns.
+value tag column. Included, imported and redefined schemas are read from their `schemaLocation`, relative to the
+schema (but not by the functions, which take a schema's text). `column_types` can still change the type of some columns.
 
 ```sql
 FROM read_xml('books.xml', xsd = 'books.xsd');

@@ -98,3 +98,32 @@ FROM read_xml('__TEST_DIR__/mixed.xml', xsd='__TEST_DIR__/mixed.xsd')
 ----
 1	world	Hello
 2	NULL	plain
+
+# a schema's includes, imports and redefines are read from their schemaLocation, relative to it, cycles once
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="inc_types.xsd"/><xs:element name="ROWS"><xs:complexType><xs:sequence><xs:element name="ROW" type="T" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/inc_main.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"><xsd:include schemaLocation="./inc_main.xsd"/><xsd:simpleType name="Money"><xsd:restriction base="xsd:decimal"><xsd:totalDigits value="9"/><xsd:fractionDigits value="2"/></xsd:restriction></xsd:simpleType><xsd:complexType name="T"><xsd:sequence><xsd:element name="a" type="xsd:int"/><xsd:element name="m" type="Money"/></xsd:sequence></xsd:complexType></xsd:schema>' AS c) TO '__TEST_DIR__/inc_types.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<ROWS><ROW><a>1</a><m>2.50</m></ROW><ROW><a>x</a><m>1</m></ROW></ROWS>' AS c) TO '__TEST_DIR__/inc.xml' (FORMAT csv, header false, quote '')
+
+query IIII
+SELECT typeof(a), typeof(m), a, m FROM read_xml('__TEST_DIR__/inc.xml', xsd='__TEST_DIR__/inc_main.xsd', ignore_errors=true)
+----
+INTEGER	DECIMAL(9,2)	1	2.50
+
+query II
+SELECT a, _corrupt_record FROM read_xml('__TEST_DIR__/inc.xml', row_validation_xsd='__TEST_DIR__/inc_main.xsd', mode='PERMISSIVE', columns={'a': 'VARCHAR', '_corrupt_record': 'VARCHAR'})
+----
+1	NULL
+NULL	<ROW><a>x</a><m>1</m></ROW>
+
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="missing.xsd"/></xs:schema>' AS c) TO '__TEST_DIR__/inc_missing.xsd' (FORMAT csv, header false, quote '')
+
+statement error
+FROM read_xml('__TEST_DIR__/inc.xml', xsd='__TEST_DIR__/inc_missing.xsd')
+----
+<REGEX>:.*the schema "missing.xsd" that .*inc_missing.xsd" names.*

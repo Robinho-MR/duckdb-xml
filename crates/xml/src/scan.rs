@@ -98,9 +98,104 @@ fn read_whole(context: &Context, path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// An XML Schema file, with the schemas it includes, imports or redefines (by `schemaLocation`, relative to it)
+/// merged in: their top-level definitions follow its own, under one `schema` element.
+fn read_schema(context: &Context, path: &str) -> Result<Vec<u8>> {
+    let xsd = read_whole(context, path)?;
+    let mut doc = xml_format::dom::Document::default();
+    if doc.reparse(&xsd, &xml_format::dom::ParseOptions::default()).is_err() || location_children(&doc).is_empty() {
+        // Nothing to merge, or not well-formed: as it is, for the schema parser to report
+        return Ok(xsd);
+    }
+    let mut seen = vec![path.to_string()];
+    let mut merged = String::from("<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">");
+    merge_schema(context, path, &doc, &mut seen, &mut merged, 0)?;
+    merged.push_str("</xs:schema>");
+    Ok(merged.into_bytes())
+}
+
+/// The `include`, `import` and `redefine` children of a schema with a `schemaLocation`, and where they point.
+fn location_children(doc: &xml_format::dom::Document) -> Vec<(xml_format::dom::NodeId, String)> {
+    let root = doc.document_element();
+    doc.children(root)
+        .filter(|&c| doc.kind(c) == xml_format::dom::NodeKind::Element)
+        .filter(|&c| matches!(doc.local_name(c), "include" | "import" | "redefine"))
+        .filter_map(|c| doc.attribute(c, "schemaLocation").map(|l| (c, l.trim().to_string())))
+        .collect()
+}
+
+fn merge_schema(
+    context: &Context,
+    path: &str,
+    doc: &xml_format::dom::Document,
+    seen: &mut Vec<String>,
+    out: &mut String,
+    depth: usize,
+) -> Result<()> {
+    if depth > 32 {
+        return Err(Error::invalid_input(format!("XML: the includes of the schema \"{path}\" are nested too deeply")));
+    }
+    let locations = location_children(doc);
+    let root = doc.document_element();
+    for child in doc.children(root).filter(|&c| doc.kind(c) == xml_format::dom::NodeKind::Element) {
+        match locations.iter().find(|(id, _)| *id == child) {
+            Some((_, location)) => {
+                let included = relative_path(path, location);
+                if seen.contains(&included) {
+                    continue;
+                }
+                seen.push(included.clone());
+                let text = read_whole(context, &included).map_err(|e| {
+                    Error::invalid_input(format!(
+                        "XML: the schema \"{location}\" that \"{path}\" names: {}",
+                        e.raw_message
+                    ))
+                })?;
+                let mut included_doc = xml_format::dom::Document::default();
+                included_doc.reparse(&text, &xml_format::dom::ParseOptions::default()).map_err(|e| {
+                    Error::invalid_input(format!("XML: the schema \"{included}\" is not well-formed: {e}"))
+                })?;
+                merge_schema(context, &included, &included_doc, seen, out, depth + 1)?;
+                if doc.local_name(child) == "redefine" {
+                    // Its redefinitions, after what they redefine
+                    for redefined in doc.children(child).filter(|&c| doc.kind(c) == xml_format::dom::NodeKind::Element)
+                    {
+                        doc.outer_xml(redefined, out);
+                    }
+                }
+            }
+            None => doc.outer_xml(child, out),
+        }
+    }
+    Ok(())
+}
+
+/// `location` relative to the directory of `base`, unless it is absolute or a URL.
+fn relative_path(base: &str, location: &str) -> String {
+    if location.starts_with('/') || location.contains("://") || location.as_bytes().get(1) == Some(&b':') {
+        return location.to_string();
+    }
+    let joined = match base.rfind(['/', '\\']) {
+        Some(slash) => format!("{}{location}", &base[..=slash]),
+        None => location.to_string(),
+    };
+    // Without `.` and `..` segments, so that a file reached two ways is seen once
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|p| !p.is_empty() && *p != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
 /// Compiles the schema of `row_validation_xsd`.
 fn row_validator(context: &Context, options: &ReadOptions, path: &str) -> Result<Validator> {
-    let xsd = read_whole(context, path)?;
+    let xsd = read_schema(context, path)?;
     let row_tag = options.selector.record_name().map(|name| String::from_utf8_lossy(name).into_owned());
     Validator::new(&xsd, row_tag.as_deref())
         .map_err(|e| Error::invalid_input(format!("XML: row_validation_xsd \"{path}\": {e}")))
@@ -109,7 +204,7 @@ fn row_validator(context: &Context, options: &ReadOptions, path: &str) -> Result
 /// The columns an XML Schema declares for the records, with `column_types` overriding some.
 fn xsd_columns(context: &Context, bind_data: &BindData, path: &str) -> Result<Vec<(String, LogicalType)>> {
     let options = &bind_data.options;
-    let xsd = read_whole(context, path)?;
+    let xsd = read_schema(context, path)?;
     let row_tag = options.selector.record_name().map(|name| String::from_utf8_lossy(name).into_owned());
     let declared = xml_format::xsd::schema_columns(&xsd, row_tag.as_deref(), &options.mapping)
         .map_err(|e| Error::invalid_input(format!("XML: xsd \"{path}\": {e}")))?;

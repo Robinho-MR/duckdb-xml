@@ -250,7 +250,8 @@ fn exercise(doc: &[u8], rng: &mut Rng) {
 
 fn main() {
     let iterations: usize = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(200_000);
-    let mut rng = Rng(0x9E3779B97F4A7C15);
+    let seed: u64 = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(0x9E3779B97F4A7C15);
+    let mut rng = Rng(seed | 1);
     let mut failures = 0;
     for i in 0..iterations {
         let seed = SEEDS[i % SEEDS.len()].as_bytes();

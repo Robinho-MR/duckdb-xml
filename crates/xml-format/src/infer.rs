@@ -309,12 +309,13 @@ impl Inferrer {
                         fields.position(&self.name).unwrap_or(fields.fields.len() - 1)
                     }
                 };
-                // Counted as a child is: without a prefix, an element of the same name makes the field a list
+                // Counted as a child is: without a prefix, an element of the same name makes the field a list (but
+                // a repeated attribute, which is malformed, counts once)
                 let slot = counts_start + index;
                 if self.counts.len() <= slot {
                     self.counts.resize(slot + 1, 0);
                 }
-                self.counts[slot] += 1;
+                self.counts[slot] = 1;
             }
         }
         let mut has_text = false;
@@ -639,6 +640,19 @@ mod tests {
 
     fn p(p: Primitive) -> XmlType {
         XmlType::Primitive(p)
+    }
+
+    #[test]
+    fn attribute_and_element_of_a_name() {
+        let options = MappingOptions { attribute_prefix: String::new(), ..MappingOptions::default() };
+        let mut inferrer = Inferrer::new(options.clone());
+        inferrer.add_record(b"<r a=\"1\"><a>2</a></r>", &EntityMap::default(), 0).unwrap();
+        assert_eq!(
+            record_columns(inferrer.record_type, &options),
+            vec![("a".to_string(), XmlType::List(Box::new(p(BigInt))))]
+        );
+        // A repeated attribute (malformed) is not a list
+        assert_eq!(infer(&["<r x=\"1\" x=\"2\"/>"]), vec![("_x".to_string(), p(BigInt))]);
     }
 
     #[test]

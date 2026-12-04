@@ -385,6 +385,9 @@ impl RecordSplitter {
 /// The end of the element whose start tag spans `start..=tag_end`, as [`recover_end`] finds it.
 fn record_end(buf: &[u8], start: usize, tag_end: usize) -> XmlResult<Option<usize>> {
     let name = tag_name(buf, start + 1);
+    if name.is_empty() {
+        return Err(XmlError::new(start, "a start tag without a name"));
+    }
     let (end, named) = crate::structural::find_named_element_end(buf, tag_end + 1, name);
     let end = match end {
         ElementEnd::Found { end, .. } => Some(end),
@@ -466,6 +469,9 @@ pub fn element_end_reference(buf: &[u8], start: usize) -> XmlResult<Option<usize
     }
     let splitter = RecordSplitter::new(RecordSelector::root_children(), false);
     let name = tag_name(buf, start + 1);
+    if name.is_empty() {
+        return Err(XmlError::new(start, "a start tag without a name"));
+    }
     let (end, named) = splitter.find_record_end_reference(buf, tag_end + 1, name)?;
     Ok(recover_end(buf, name, tag_end, end, named))
 }
@@ -530,6 +536,13 @@ pub fn count_start_tags(buf: &[u8], tag: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nameless_start_tag_is_malformed() {
+        // Its end would otherwise depend on how much of the input is buffered
+        assert!(element_end(b"<>a</\nt></b>", 0).is_err());
+        assert!(element_end_reference(b"<>a</\nt></b>", 0).is_err());
+    }
 
     fn split_all(input: &[u8], selector: RecordSelector) -> Vec<String> {
         let mut splitter = RecordSplitter::new(selector, false);

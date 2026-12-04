@@ -44,8 +44,8 @@ With `xsd`, the columns come from an XML Schema rather than a sample: the declar
 (or, without a row tag, of the only child element of the document element) gives its attributes and child elements
 with their types, from the built-in ones (`xs:int` is INTEGER, `xs:decimal` with `totalDigits` and `fractionDigits`
 a DECIMAL of that precision, `xs:dateTime` TIMESTAMP, ...), named and inline types, `ref`s, groups and extensions.
-Repeated elements are LISTs, and types defined in terms of themselves VARCHAR. `column_types` can still change the
-type of some columns.
+Repeated elements are LISTs, types defined in terms of themselves VARCHAR, and the text of mixed content the
+value tag column. `column_types` can still change the type of some columns.
 
 ```sql
 FROM read_xml('books.xml', xsd = 'books.xsd');

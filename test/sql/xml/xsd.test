@@ -80,3 +80,21 @@ statement error
 SELECT schema_of_xsd('<xs:schema xmlns:xs="x"><xs:element name="r">' || repeat('<xs:complexType><xs:sequence><xs:element name="e">', 5000) || repeat('</xs:element></xs:sequence></xs:complexType>', 5000) || '</xs:element></xs:schema>', 'r')
 ----
 nests declarations more than 128 deep
+
+# the text of a complex type with mixed content is the value tag column, as reading without a schema infers it
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="ROWS"><xs:complexType><xs:sequence><xs:element name="ROW" maxOccurs="unbounded"><xs:complexType mixed="true"><xs:sequence><xs:element name="b" type="xs:string" minOccurs="0"/></xs:sequence><xs:attribute name="id" type="xs:int"/></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/mixed.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<ROWS><ROW id="1">Hello <b>world</b></ROW><ROW id="2">plain</ROW></ROWS>' AS c) TO '__TEST_DIR__/mixed.xml' (FORMAT csv, header false, quote '')
+
+query I
+SELECT schema_of_xsd(content, 'ROW') FROM read_text('__TEST_DIR__/mixed.xsd')
+----
+STRUCT("_id" INTEGER, "b" VARCHAR, "_VALUE" VARCHAR)
+
+query III
+FROM read_xml('__TEST_DIR__/mixed.xml', xsd='__TEST_DIR__/mixed.xsd')
+----
+1	world	Hello
+2	NULL	plain

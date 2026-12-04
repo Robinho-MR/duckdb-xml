@@ -319,6 +319,13 @@ impl<'d> Schema<'d> {
                 None => fields.push((name, ty)),
             }
         }
+        // Mixed content: its text is the value, as reading without a schema infers
+        let is_mixed = |node| doc.attribute(node, "mixed").is_some_and(|m| m.trim() == "true" || m.trim() == "1");
+        let mixed = is_mixed(id)
+            || self.elements_of(id).any(|child| doc.local_name(child) == "complexContent" && is_mixed(child));
+        if value.is_none() && mixed && !fields.is_empty() && !fields.iter().any(|(n, _)| *n == self.options.value_tag) {
+            value = Some(SchemaType::varchar());
+        }
         if let Some(value) = value {
             fields.push((self.options.value_tag.clone(), value));
         }

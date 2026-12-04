@@ -400,3 +400,9 @@ SELECT * FROM read_xml('__TEST_DIR__/value_attribute.xml', row_tag='row', value_
 ----
 t	2
 3	NULL
+
+# Seconds go up to 59, as in DuckDB's casts; 24:00:00 is the end of the day
+query IIII
+SELECT from_xml('<r><a>23:59:60</a></r>', 'a TIME'), from_xml('<r><a>2020-01-01 23:59:60</a></r>', 'a TIMESTAMP'), from_xml('<r><a>24:00:00</a></r>', 'a TIME'), schema_of_xml('<r><a>23:59:60</a></r>')
+----
+NULL	NULL	{'a': '24:00:00'}	STRUCT(a VARCHAR)

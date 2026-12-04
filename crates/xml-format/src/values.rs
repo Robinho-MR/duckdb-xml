@@ -529,7 +529,7 @@ fn parse_time_prefix(text: &[u8]) -> Option<(i64, usize)> {
         }
     }
     // 24:00:00 is midnight at the end of the day
-    if hour > 24 || minute > 59 || second > 60 || (hour == 24 && (minute != 0 || second != 0 || micros != 0)) {
+    if hour > 24 || minute > 59 || second > 59 || (hour == 24 && (minute != 0 || second != 0 || micros != 0)) {
         return None;
     }
     Some((((hour as i64 * 60 + minute as i64) * 60 + second as i64) * 1_000_000 + micros, pos))
@@ -987,6 +987,8 @@ mod tests {
         assert_eq!(parse_time(b"00:00:00.9999994"), Some(999_999));
         assert_eq!(parse_time(b"00:00:00.9999995"), Some(1_000_000));
         assert_eq!(parse_time(b"12:34:56.789"), Some(45_296_789_000));
+        assert_eq!(parse_time(b"23:59:60"), None);
+        assert_eq!(parse_timestamp(b"2020-01-01T23:59:60Z"), None);
         assert_eq!(parse_timestamp(b"1970-01-01T00:00:01Z"), Some((1_000_000, true)));
         assert_eq!(parse_timestamp(b"1970-01-01T01:00:00+01:00"), Some((0, true)));
         assert_eq!(parse_timestamp(b"1970-01-01 00:00:00.5"), Some((500_000, false)));

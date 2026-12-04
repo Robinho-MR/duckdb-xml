@@ -517,6 +517,17 @@ pub(crate) fn is_json(ty: &LogicalType) -> bool {
     ty.id() == LogicalTypeId::Varchar && ty.to_text() == "JSON"
 }
 
+/// Whether a type is written as elements of its own, never as an attribute.
+pub(crate) fn is_nested(id: LogicalTypeId) -> bool {
+    matches!(id, LogicalTypeId::Struct | LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map)
+}
+
+/// The attribute a field or column named `name` is written as: its name after the attribute prefix, unless that is
+/// empty or the value is nested (then it is an element, as it is read back).
+pub(crate) fn attribute_name<'n>(name: &'n str, prefix: &str, nested: bool) -> Option<&'n str> {
+    name.strip_prefix(prefix).filter(|a| !prefix.is_empty() && !a.is_empty() && !nested)
+}
+
 /// The renderer of a vector, which must be flat (recursively).
 fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> Result<Node<'a>> {
     Ok(match ty.id() {
@@ -526,12 +537,11 @@ fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> R
             let (mut attributes, mut value, mut elements) = (Vec::new(), None, Vec::new());
             for (index, (field, field_type)) in ty.struct_children()?.into_iter().enumerate() {
                 let child = vector.child(index)?;
-                let attribute = field.strip_prefix(prefix).filter(|a| !prefix.is_empty() && !a.is_empty());
-                if let Some(attribute) = attribute.filter(|_| field != options.value_tag) {
-                    attributes.push((attribute.to_string(), cells(child, &field_type)?));
-                } else if field == options.value_tag {
+                if field == options.value_tag {
                     value = Some(cells(child, &field_type)?);
-                } else if prefix.is_empty() || !field.starts_with(prefix) {
+                } else if let Some(attribute) = attribute_name(&field, prefix, is_nested(field_type.id())) {
+                    attributes.push((attribute.to_string(), cells(child, &field_type)?));
+                } else {
                     elements.push((field, node(child, &field_type, options)?));
                 }
             }
@@ -787,8 +797,8 @@ impl CopyToFunctionCallbacks for Xml {
             );
             let (role, tag) = if *name == options.mapping.value_tag {
                 (Role::Value, name.clone())
-            } else if !prefix.is_empty() && name.len() > prefix.len() && name.starts_with(prefix) && !nested {
-                (Role::Attribute, name[prefix.len()..].to_string())
+            } else if let Some(attribute) = attribute_name(name, prefix, nested) {
+                (Role::Attribute, attribute.to_string())
             } else {
                 (Role::Element, name.clone())
             };

@@ -352,3 +352,22 @@ query I
 SELECT replace(replace(to_xml({'s': 'tab' || chr(9) || 'cr' || chr(13) || chr(10) || 'é'}), chr(10), '\n'), chr(9), '\t')
 ----
 <ROW><s>tab\tcr&#13;\né</s></ROW>
+
+# a STRUCT field named with the attribute prefix is an element when nested or the prefix alone, as a column is
+statement ok
+COPY (SELECT {'_': 5, '_l': [1, 2], '_t': {'y': 1}, '_a': 3} AS st, MAP {'k': {'_': 1, '_l': [1], '_a': 2}} AS m) TO '__TEST_DIR__/prefixed_fields.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/prefixed_fields.xml')
+----
+<ROWS><ROW><st a="3"><_>5</_><_l>1</_l><_l>2</_l><_t><y>1</y></_t></st><m><k a="2"><_>1</_><_l>1</_l></k></m></ROW></ROWS>
+
+query II
+FROM read_xml('__TEST_DIR__/prefixed_fields.xml', columns={'st': 'STRUCT(_ INT, _l INT[], _t STRUCT(y INT), _a INT)', 'm': 'MAP(VARCHAR, STRUCT(_ INT, _l INT[], _a INT))'})
+----
+{'_': 5, '_l': [1, 2], '_t': {'y': 1}, '_a': 3}	{k={'_': 1, '_l': [1], '_a': 2}}
+
+query I
+SELECT to_xml({'_': 1, '_l': [1, 2], '_a': 3})
+----
+<ROW a="3"><_>1</_><_l>1</_l><_l>2</_l></ROW>

@@ -174,7 +174,8 @@ grammar, so the function is `xml_table` (or `"xmltable"`, quoted).
 
 ## Writing
 
-`COPY ... TO 'file.xml' (FORMAT xml)` writes a row per element. Columns named with the attribute prefix are attributes,
+`COPY ... TO 'file.xml' (FORMAT xml)` writes a row per element. Columns and STRUCT fields named with the attribute
+prefix are attributes (but for nested types, and a name that is the prefix alone: these are elements),
 the value tag column is the text, the others are child elements; STRUCTs are elements, LISTs repeated elements, NULLs
 are left out. What `read_xml` reads, it writes back. A value holding a character XML 1.0 cannot represent (a control
 character but tab, newline and carriage return, or U+FFFE or U+FFFF) is an error, here and in `to_xml`.

@@ -715,6 +715,15 @@ pub struct ToXmlBind {
 }
 
 /// Writes `value` as the content of an element named `name` (or as repeated elements for a list).
+/// The type of a value, that of the value inside for a VARIANT.
+fn value_type(value: &Value) -> Result<LogicalType> {
+    let ty = value.type_()?;
+    if ty.id() == LogicalTypeId::Variant {
+        return value.variant_to_value()?.type_();
+    }
+    Ok(ty)
+}
+
 pub(crate) fn value_xml(
     factory: Factory,
     name: &str,
@@ -784,11 +793,16 @@ pub(crate) fn value_xml(
             let values = value.children()?;
             out.push(b'<');
             out.extend_from_slice(name.as_bytes());
+            let prefix = options.attribute_prefix.as_str();
+            let mut attribute_fields = Vec::with_capacity(fields.len());
             for ((field, _), field_value) in fields.iter().zip(&values) {
-                if let Some(attribute) = field
-                    .strip_prefix(options.attribute_prefix.as_str())
-                    .filter(|a| !options.attribute_prefix.is_empty() && !a.is_empty() && field != &options.value_tag)
-                {
+                let nested = !field_value.is_null() && crate::copy::is_nested(value_type(field_value)?.id());
+                attribute_fields
+                    .push(field != &options.value_tag && crate::copy::attribute_name(field, prefix, nested).is_some());
+            }
+            for (((field, _), field_value), &is_attribute) in fields.iter().zip(&values).zip(&attribute_fields) {
+                if is_attribute {
+                    let attribute = &field[prefix.len()..];
                     if field_value.is_null() {
                         continue;
                     }
@@ -803,7 +817,11 @@ pub(crate) fn value_xml(
                 }
             }
             let mut content = Vec::new();
-            for ((field, field_type), field_value) in fields.iter().zip(&values) {
+            for (((field, field_type), field_value), &is_attribute) in fields.iter().zip(&values).zip(&attribute_fields)
+            {
+                if is_attribute {
+                    continue;
+                }
                 let is_list = matches!(field_type.id(), LogicalTypeId::List | LogicalTypeId::Array);
                 if field_value.is_null() && is_list {
                     // A NULL list stays omitted: an element holding `null` would read back as a list of one NULL
@@ -813,7 +831,7 @@ pub(crate) fn value_xml(
                     if !field_value.is_null() {
                         escape_text(field_value.to_text()?.as_bytes(), &mut content);
                     }
-                } else if options.attribute_prefix.is_empty() || !field.starts_with(options.attribute_prefix.as_str()) {
+                } else {
                     value_xml(factory, field, field_value, options, null, &mut content)?;
                 }
             }

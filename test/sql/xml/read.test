@@ -76,6 +76,16 @@ SELECT count(*) FROM read_xml('data/xml/books_utf16.xml')
 ----
 3
 
+# characters of four UTF-8 bytes across small reads
+foreach parallel true false
+
+query II
+SELECT count(*), count(*) FILTER (a = file_row_number || '😀é' AND b._x = '😀' || file_row_number) FROM read_xml('data/xml/emoji_utf16.xml', columns := {'a': 'VARCHAR', 'b': 'STRUCT(_x VARCHAR)'}, file_row_number := true, buffer_size := 4096, parallel := ${parallel})
+----
+500	500
+
+endloop
+
 # compression, detected and declared
 foreach ext gz zst bz2
 

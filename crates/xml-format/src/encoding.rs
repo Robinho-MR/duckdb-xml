@@ -78,6 +78,10 @@ pub struct TranscodingReader<R: Read> {
     input_end: usize,
     eof: bool,
     finished: bool,
+    /// The rest of a character decoded for a read too small to take all of it.
+    pending: [u8; 4],
+    pending_start: usize,
+    pending_end: usize,
 }
 
 impl<R: Read> TranscodingReader<R> {
@@ -93,19 +97,31 @@ impl<R: Read> TranscodingReader<R> {
             input_end: 0,
             eof: false,
             finished: false,
+            pending: [0; 4],
+            pending_start: 0,
+            pending_end: 0,
         })
     }
 }
 
 impl<R: Read> Read for TranscodingReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pending_start < self.pending_end {
+            let n = out.len().min(self.pending_end - self.pending_start);
+            out[..n].copy_from_slice(&self.pending[self.pending_start..self.pending_start + n]);
+            self.pending_start += n;
+            return Ok(n);
+        }
         // The decoder needs room for at least one character
         if out.len() < 4 {
             let mut buf = [0u8; 4];
             let n = self.read(&mut buf)?;
-            out.copy_from_slice(&buf[..out.len()]);
-            debug_assert!(n <= out.len(), "short reads into a tiny buffer are not supported");
-            return Ok(n.min(out.len()));
+            let taken = n.min(out.len());
+            out[..taken].copy_from_slice(&buf[..taken]);
+            self.pending[..n - taken].copy_from_slice(&buf[taken..n]);
+            self.pending_start = 0;
+            self.pending_end = n - taken;
+            return Ok(taken);
         }
         loop {
             if self.finished {
@@ -146,6 +162,25 @@ mod tests {
         assert!(is_utf32(b"\xFF\xFE\0\0<\0\0\0") && is_utf32(b"\0\0\0<") && !is_utf32(b"\xFF\xFE<\0"));
         let latin = detect(b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>");
         assert!(matches!(latin, Detected::Other { encoding, bom: 0 } if encoding.name() == "windows-1252"));
+    }
+
+    #[test]
+    fn transcoding_into_tiny_reads() {
+        let text = "<a>😀é€x😀</a>".repeat(50);
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for size in 1..8 {
+            let mut reader = TranscodingReader::new(utf16.as_slice(), UTF_16LE, 0).unwrap();
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; size];
+            loop {
+                let n = reader.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(String::from_utf8(out).unwrap(), text, "reads of {size}");
+        }
     }
 
     #[test]

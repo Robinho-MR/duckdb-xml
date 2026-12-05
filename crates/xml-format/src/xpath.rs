@@ -13,8 +13,10 @@
 //! are stored without prefixes and a name test matches by local name: `a`, `p:a` and `q:a` all match `<x:a>`, and
 //! `p:*` matches every element.
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::dom::{local_part, prefix_part, Document, NodeId, NodeKind};
 
@@ -87,7 +89,7 @@ impl XPath {
 
     /// Evaluates with any node, including an attribute, as the context node.
     pub fn evaluate_node(&self, doc: &Document, context: XNode) -> Result<XValue, String> {
-        let eval = Eval { doc };
+        let eval = Eval::new(doc);
         let value = eval.eval(&self.expr, Ctx { node: context, pos: 1, size: 1 })?;
         Ok(match value {
             Val::Nodes(nodes) => XValue::NodeSet(nodes),
@@ -99,14 +101,14 @@ impl XPath {
 
     /// Evaluates and converts the result to a string, as the XPath `string()` function does.
     pub fn evaluate_string(&self, doc: &Document, context: NodeId) -> Result<String, String> {
-        let eval = Eval { doc };
+        let eval = Eval::new(doc);
         let value = eval.eval(&self.expr, Ctx { node: XNode::Node(context), pos: 1, size: 1 })?;
         Ok(eval.to_str(value).into_owned())
     }
 
     /// Evaluates and converts the result to a boolean, short-circuiting where possible.
     pub fn evaluate_boolean(&self, doc: &Document, context: NodeId) -> Result<bool, String> {
-        Eval { doc }.eval_bool(&self.expr, Ctx { node: XNode::Node(context), pos: 1, size: 1 })
+        Eval::new(doc).eval_bool(&self.expr, Ctx { node: XNode::Node(context), pos: 1, size: 1 })
     }
 
     /// Whether the expression always returns a node-set.
@@ -1205,9 +1207,26 @@ fn merge(a: Vec<XNode>, b: Vec<XNode>) -> Vec<XNode> {
 
 struct Eval<'a> {
     doc: &'a Document,
+    /// The nodes of absolute paths evaluated so far: they do not depend on the context, which a predicate varies.
+    absolute: RefCell<HashMap<*const LocationPath, Rc<Vec<XNode>>>>,
 }
 
 impl<'a> Eval<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Eval { doc, absolute: RefCell::default() }
+    }
+
+    fn absolute_path(&self, path: &'a LocationPath) -> Result<Rc<Vec<XNode>>, String> {
+        let key = path as *const LocationPath;
+        if let Some(nodes) = self.absolute.borrow().get(&key) {
+            return Ok(Rc::clone(nodes));
+        }
+        let root = XNode::Node(self.doc.root());
+        let nodes = Rc::new(if path.steps.is_empty() { vec![root] } else { self.eval_steps(vec![root], &path.steps)? });
+        self.absolute.borrow_mut().insert(key, Rc::clone(&nodes));
+        Ok(nodes)
+    }
+
     fn to_str(&self, value: Val<'a>) -> Cow<'a, str> {
         match value {
             Val::Nodes(nodes) => nodes.first().map_or(Cow::Borrowed(""), |n| node_str(self.doc, *n)),
@@ -1319,7 +1338,10 @@ impl<'a> Eval<'a> {
     }
 
     fn eval_path(&self, path: &'a LocationPath, ctx: Ctx) -> Result<Vec<XNode>, String> {
-        let start = if path.absolute { XNode::Node(self.doc.root()) } else { ctx.node };
+        if path.absolute {
+            return Ok(self.absolute_path(path)?.as_ref().clone());
+        }
+        let start = ctx.node;
         if path.steps.is_empty() {
             return Ok(vec![start]);
         }
@@ -1328,7 +1350,10 @@ impl<'a> Eval<'a> {
 
     /// Whether `f` returns true for some node of the path, without materializing the last step.
     fn path_any<F: FnMut(XNode) -> bool>(&self, path: &'a LocationPath, ctx: Ctx, f: &mut F) -> Result<bool, String> {
-        let start = if path.absolute { XNode::Node(self.doc.root()) } else { ctx.node };
+        if path.absolute {
+            return Ok(self.absolute_path(path)?.iter().any(|&n| f(n)));
+        }
+        let start = ctx.node;
         let Some((last, init)) = path.steps.split_last() else { return Ok(f(start)) };
         if !last.predicates.is_empty() {
             return Ok(self.eval_steps(vec![start], &path.steps)?.into_iter().any(f));
@@ -1767,7 +1792,10 @@ impl<'a> Eval<'a> {
         Ok(match func {
             Func::Last => Val::Num(ctx.size as f64),
             Func::Position => Val::Num(ctx.pos as f64),
-            Func::Count => Val::Num(self.eval_nodes(&args[0], ctx, "count()")?.len() as f64),
+            Func::Count => match &args[0] {
+                Expr::Path(path) if path.absolute => Val::Num(self.absolute_path(path)?.len() as f64),
+                arg => Val::Num(self.eval_nodes(arg, ctx, "count()")?.len() as f64),
+            },
             Func::Id => {
                 self.eval(&args[0], ctx)?;
                 Val::Nodes(Vec::new())
@@ -2118,6 +2146,14 @@ mod tests {
         assert_eq!(names(&d, "(//b|//c|//e)/preceding::*"), "a,b,c");
         assert_eq!(names(&d, "(//e|//@x)/preceding::*"), "a,b,c");
         assert_eq!(names(&d, "(//b|//e)/following::*[1]"), "c,f");
+    }
+
+    #[test]
+    fn absolute_paths_in_predicates() {
+        let d = parse("<r><a>1</a><a>2</a><b>2</b><c><a>2</a></c></r>");
+        assert_eq!(names(&d, "//a[. = /r/b]"), "a,a");
+        assert_eq!(names(&d, "//*[count(/r/a) = 2][not(self::r)][. = /r/a[2]]"), "a,b,c,a");
+        assert_eq!(names(&d, "/r/*[/r/c/a = .]"), "a,b,c");
     }
 
     #[test]

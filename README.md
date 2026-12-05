@@ -21,7 +21,9 @@ COPY (FROM books) TO 'books.xml' (FORMAT xml, root_tag 'catalog', row_tag 'book'
 `read_xml(files, ...)` reads one row per record, `read_xml_objects(files, ...)` the text of each record. Both take
 a file, a list of files or a glob, and the options of DuckDB's multi-file readers (`filename`, `union_by_name`,
 `hive_partitioning`, the `file_row_number` virtual column, ...). Files ending in `.xml`, `.xml.gz`, `.xml.zst` and
-`.xml.bz2` can be queried by name. With `union_by_name`, each file's columns are inferred on their own and DuckDB
+`.xml.bz2` can be queried by name. Without `union_by_name` the columns are those of the first file, and a later file
+that lacks one (an optional element no record of it has) is an error; `union_by_name` or `columns` read such files.
+With `union_by_name`, each file's columns are inferred on their own and DuckDB
 casts them to the combined types, which fails where an element repeats (a LIST) in one file but not in another, or has
 children in one and only text in another: declare such columns with `columns`.
 

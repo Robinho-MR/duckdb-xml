@@ -455,3 +455,19 @@ query III
 SELECT * FROM read_xml('__TEST_DIR__/taken.xml', row_tag='row', columns={'_a': 'INT', '_VALUE': 'VARCHAR', 'b': 'VARCHAR'}, corrupt_record_column='b')
 ----
 1	x	NULL
+
+# attributes named alike but for case are one column, a list of their values
+statement ok
+COPY (SELECT '<r><ROW a="1" A="x" b="2"/><ROW a="5"/></r>' AS c) TO '__TEST_DIR__/case_attributes.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT _a, _b FROM read_xml('__TEST_DIR__/case_attributes.xml')
+----
+[1, x]	2
+[5]	NULL
+
+query I
+SELECT _a FROM read_xml('__TEST_DIR__/case_attributes.xml', columns := {'_a': 'VARCHAR'})
+----
+1
+5

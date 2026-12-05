@@ -35,6 +35,7 @@ How a record maps onto a row:
 | `<book id="bk101">`                            | `_id VARCHAR` (attributes get `attribute_prefix`) |
 | `<title lang="en">Rain</title>`                | `title STRUCT(_lang VARCHAR, _VALUE VARCHAR)`  |
 | `<tag>a</tag><tag>b</tag>`                     | `tag VARCHAR[]` (repeated elements are lists)  |
+| `<a>1</a><A>2</A>`, `<r a="1" A="2">`          | `a BIGINT[]`, `_a BIGINT[]` (column names ignore case, so these repeat) |
 | `<address><city>Paris</city></address>`        | `address STRUCT(city VARCHAR)`                 |
 | `<note/>`, `<note></note>`                     | NULL                                           |
 | `<![CDATA[...]]>`, `&amp;`, `&#65;`, DTD entities | text                                        |

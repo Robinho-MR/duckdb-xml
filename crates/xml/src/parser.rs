@@ -776,7 +776,7 @@ impl<'a> RecordParser<'a> {
         let mut value_attribute = None;
         if spec.has_attributes() && !options.exclude_attributes && !attributes.is_empty() {
             // Once every attribute field has its value, the other attributes need not be read
-            let mut remaining = spec.attribute_count();
+            let mut remaining = if spec.list_attributes { usize::MAX } else { spec.attribute_count() };
             for attribute in attributes.iter() {
                 if remaining == 0 {
                     break;
@@ -786,11 +786,12 @@ impl<'a> RecordParser<'a> {
                     continue;
                 }
                 let Some(index) = spec.attribute(options.element_name(attribute.name)) else { continue };
-                if builder.filled[index] {
+                // Attributes named alike but for case are items of a LIST field, else the first is the value
+                if builder.filled[index] && !matches!(spec.fields[index].spec.kind, Kind::List(_)) {
                     continue;
                 }
                 let value = unescape_attribute(attribute.value, Some(self.entities))?;
-                remaining -= 1;
+                remaining = remaining.saturating_sub(1);
                 if spec.value_field == Some(index) {
                     value_attribute.get_or_insert(value.into_owned());
                     continue;

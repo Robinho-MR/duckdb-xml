@@ -91,6 +91,8 @@ pub struct StructSpec {
     known: NameLookup,
     /// Whether the rest of an element can be skipped once every field has a value: no field collects more of it.
     pub stops_early: bool,
+    /// Whether an attribute field is a LIST, which attributes named alike but for case all go to.
+    pub list_attributes: bool,
 }
 
 /// Name to field index. Most elements have few children, for which a linear scan beats hashing.
@@ -193,6 +195,11 @@ impl StructSpec {
         }
         spec.elements.finish();
         spec.attributes.finish();
+        spec.list_attributes = spec.fields.iter().any(|f| {
+            matches!(f.spec.kind, Kind::List(_))
+                && (f.source == Source::Attribute
+                    || (f.source == Source::Element && options.attribute_prefix.is_empty()))
+        });
         spec.stops_early = spec.value_field.is_none()
             && spec.wildcard_field.is_none()
             && !spec.fields.iter().any(|f| matches!(f.spec.kind, Kind::List(_) | Kind::Variant));

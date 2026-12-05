@@ -282,10 +282,16 @@ impl Inferrer {
         // Where the next field is likely to be: elements mostly have their fields in the same order
         let mut hint = 0;
         if !self.options.exclude_attributes && !attributes.is_empty() {
+            let mut seen: Vec<&[u8]> = Vec::new();
             for attribute in attributes.iter() {
                 let attribute = attribute?;
                 if self.options.is_dropped_attribute(attribute.name) {
                     continue;
+                }
+                // A repeated attribute, which is malformed, counts once
+                let repeated = seen.contains(&attribute.name);
+                if !repeated {
+                    seen.push(attribute.name);
                 }
                 let value = unescape_attribute(attribute.value, Some(entities))?;
                 let fields = promote(target, &mut pending);
@@ -309,13 +315,15 @@ impl Inferrer {
                         fields.position(&self.name).unwrap_or(fields.fields.len() - 1)
                     }
                 };
-                // Counted as a child is: without a prefix, an element of the same name makes the field a list (but
-                // a repeated attribute, which is malformed, counts once)
+                // Counted as a child is: without a prefix, an element of the same name makes the field a list, as
+                // do attributes named alike but for case, which DuckDB's column names do not tell apart
                 let slot = counts_start + index;
                 if self.counts.len() <= slot {
                     self.counts.resize(slot + 1, 0);
                 }
-                self.counts[slot] = 1;
+                if !repeated {
+                    self.counts[slot] += 1;
+                }
             }
         }
         let mut has_text = false;
@@ -654,6 +662,8 @@ mod tests {
         );
         // A repeated attribute (malformed) is not a list
         assert_eq!(infer(&["<r x=\"1\" x=\"2\"/>"]), vec![("_x".to_string(), p(BigInt))]);
+        // Attributes named alike but for case are
+        assert_eq!(infer(&["<r x=\"1\" X=\"2\"/>"]), vec![("_x".to_string(), XmlType::List(Box::new(p(BigInt))))]);
     }
 
     #[test]

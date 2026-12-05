@@ -334,7 +334,9 @@ impl<'a> RecordParser<'a> {
         depth: usize,
     ) -> ParseResult<()> {
         if depth > MAX_DEPTH {
-            return Err(self.error_at(tokenizer, tokenizer.position(), "elements are nested too deeply"));
+            let message =
+                format!("elements are nested more than {MAX_VARIANT_DEPTH} levels deep, more than a VARIANT holds");
+            return Err(self.error_at(tokenizer, tokenizer.position(), message));
         }
         let options = self.options;
         if attributes.is_empty() || options.exclude_attributes {

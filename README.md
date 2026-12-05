@@ -198,7 +198,8 @@ character but tab, newline and carriage return, or U+FFFE or U+FFFF) is an error
 ## Security
 
 External entities are never resolved, and expanding the entities a document declares is bounded in depth and size
-(no "billion laughs").
+(no "billion laughs"). Inference and nested columns follow elements at most 512 levels deep, and a VARIANT 63 levels;
+a record nested deeper is an error, which `ignore_errors` skips (NULL in `from_xml`).
 
 ## Building
 

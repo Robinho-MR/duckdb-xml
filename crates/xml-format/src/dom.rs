@@ -716,13 +716,12 @@ impl Document {
 
     /// The `xmlns` attributes of the ancestors of an element that it does not redeclare, the nearest first.
     fn inherited_namespaces(&self, id: NodeId) -> String {
-        let mut seen: Vec<&str> = self.namespace_declarations(id).map(|(prefix, _)| prefix).collect();
+        let mut seen: HashSet<&str> = self.namespace_declarations(id).map(|(prefix, _)| prefix).collect();
         let mut out = String::new();
         let mut ancestor = self.parent(id);
         while let Some(element) = ancestor.filter(|&a| self.kind(a) == NodeKind::Element) {
             for (prefix, uri) in self.namespace_declarations(element) {
-                if !seen.contains(&prefix) {
-                    seen.push(prefix);
+                if seen.insert(prefix) {
                     out.push_str(if prefix.is_empty() { " xmlns" } else { " xmlns:" });
                     out.push_str(prefix);
                     out.push_str("=\"");

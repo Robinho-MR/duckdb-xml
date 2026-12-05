@@ -271,12 +271,16 @@ impl ReadOptions {
                 }
                 "all_varchar" => types.all_varchar = value.as_bool()?,
                 "prefer_decimal" => types.prefer_decimal = value.as_bool()?,
+                // An empty format is the default, ISO 8601
+                "date_format" if varchar(value)?.is_empty() => {}
                 "date_format" => {
                     let format = StrpFormat::parse_format(&varchar(value)?)
                         .map_err(|e| Error::invalid_input(format!("XML: date_format: {e}")))?;
                     types.date_format = Some(format.clone());
                     options.date_format = Some(format);
                 }
+                // An empty format is the default, ISO 8601
+                "timestamp_format" if varchar(value)?.is_empty() => {}
                 "timestamp_format" => {
                     let format = StrpFormat::parse_format(&varchar(value)?)
                         .map_err(|e| Error::invalid_input(format!("XML: timestamp_format: {e}")))?;

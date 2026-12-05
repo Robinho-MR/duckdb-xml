@@ -71,3 +71,26 @@ FROM read_xml('data/xml/formats/soap.xml', row_tag='//GetPriceResponse', ignore_
 ----
 1.9	Apple
 2.1	Pear
+
+# an empty date or timestamp format is the default, ISO 8601
+statement ok
+COPY (SELECT '<r><ROW><d>2020-01-01</d><t>2020-01-01 10:00:00</t></ROW></r>' AS c) TO '__TEST_DIR__/empty_formats.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT typeof(d), typeof(t) FROM read_xml('__TEST_DIR__/empty_formats.xml', date_format := '', timestamp_format := '')
+----
+DATE	TIMESTAMP
+
+# a custom format replaces ISO 8601, in inference and in conversion
+statement ok
+COPY (SELECT '<r><ROW><d>31/12/2020</d><t>2020.12.31 23:59:58</t><iso>2020-01-01</iso></ROW></r>' AS c) TO '__TEST_DIR__/custom_formats.xml' (FORMAT csv, header false, quote '')
+
+query IIIIII
+SELECT d, typeof(d), t, typeof(t), iso, typeof(iso) FROM read_xml('__TEST_DIR__/custom_formats.xml', date_format := '%d/%m/%Y', timestamp_format := '%Y.%m.%d %H:%M:%S')
+----
+2020-12-31	DATE	2020-12-31 23:59:58	TIMESTAMP	2020-01-01	VARCHAR
+
+statement error
+SELECT * FROM read_xml('__TEST_DIR__/custom_formats.xml', date_format := '%Q')
+----
+unsupported specifier '%Q'

@@ -103,7 +103,7 @@ FROM read_xml('books.xml', single_variant_column = 'book');
 | `ignore_namespaces` | false | Match and name elements by their local names |
 | `trim_whitespace` | true | Trim the text of elements |
 | `null_value` | | A string (or list of strings) read as NULL |
-| `date_format`, `timestamp_format` | ISO 8601 | strptime formats for dates and timestamps |
+| `date_format`, `timestamp_format` | ISO 8601 | strptime formats for dates and timestamps (which replace ISO 8601; empty is ISO 8601) |
 | `ignore_errors` | false | Skip records that are malformed or do not convert |
 | `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode); must not be the name of a field the records have, unless `columns` declares it |
 | `mode` | `FAILFAST` | Spark's: `PERMISSIVE` is `corrupt_record_column = '_corrupt_record'`, `DROPMALFORMED` is `ignore_errors` |

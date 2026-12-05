@@ -420,3 +420,9 @@ query I
 SELECT a FROM read_xml('__TEST_DIR__/timestamp_range.xml', row_tag='row', timestamp_format='%Y-%m-%d %H:%M:%S.%f', columns={'a': 'TIMESTAMP'}, ignore_errors=true)
 ----
 2020-01-01 00:00:00
+
+# TIMESTAMP_S and TIMESTAMP_MS that round past the range are NULL
+query IIII
+SELECT from_xml('<r><a>294247-01-10 04:00:54.7755</a></r>', 'a TIMESTAMP_MS'), from_xml('<r><a>294247-01-10 04:00:54.7755</a></r>', 'a TIMESTAMP_S'), from_xml('<r><a>294247-01-10 04:00:54.775</a></r>', 'a TIMESTAMP_MS'), from_xml('<r><a>294247-01-10 04:00:54.4</a></r>', 'a TIMESTAMP_S')
+----
+NULL	NULL	{'a': '294247-01-10 04:00:54.775'}	{'a': '294247-01-10 04:00:54'}

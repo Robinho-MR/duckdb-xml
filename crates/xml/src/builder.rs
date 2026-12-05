@@ -705,8 +705,15 @@ pub fn append_text(
             };
             b.push(match kind {
                 // Rounded half away from zero, as DuckDB casts
-                Kind::TimestampSec => round_div(micros, 1_000_000),
-                Kind::TimestampMs => round_div(micros, 1_000),
+                // ... and only where they still convert to microseconds
+                Kind::TimestampSec | Kind::TimestampMs => {
+                    let divisor = if matches!(kind, Kind::TimestampSec) { 1_000_000 } else { 1_000 };
+                    let value = round_div(micros, divisor);
+                    match value.checked_mul(divisor) {
+                        Some(v) if v > -i64::MAX && v < i64::MAX => value,
+                        _ => return fail(),
+                    }
+                }
                 Kind::TimestampNs => {
                     let nanos = if context.timestamp_format.is_none() { sub_micro_nanos(text) } else { 0 };
                     // The microseconds were rounded up by these nanoseconds

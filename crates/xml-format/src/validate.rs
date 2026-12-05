@@ -1153,7 +1153,41 @@ impl<'a> Matcher<'a, '_> {
                 }
                 empty
             }
-            Term::All(_) => None,
+            Term::All(particles) => {
+                // Each child to the first member that takes it and has occurrences left
+                let mut counts = vec![0u32; particles.len()];
+                let by_name: Option<HashMap<&str, usize>> =
+                    (particles.len() > 16 && particles.iter().all(|p| matches!(p.term, Term::Element(_)))).then(|| {
+                        let mut names = HashMap::new();
+                        for (i, p) in particles.iter().enumerate().rev() {
+                            if let Term::Element(decl) = &p.term {
+                                names.insert(decl.name.as_str(), i);
+                            }
+                        }
+                        names
+                    });
+                let mut position = position;
+                loop {
+                    let found = match &by_name {
+                        Some(names) => self
+                            .children
+                            .get(position)
+                            .and_then(|child| names.get(child.name).copied())
+                            .filter(|&i| counts[i] < particles[i].max)
+                            .and_then(|i| self.greedy_term(&particles[i].term, position).map(|end| (i, end))),
+                        None => particles.iter().enumerate().find_map(|(i, p)| {
+                            if counts[i] >= p.max {
+                                return None;
+                            }
+                            self.greedy_term(&p.term, position).filter(|&end| end > position).map(|end| (i, end))
+                        }),
+                    };
+                    let Some((member, end)) = found.filter(|&(_, end)| end > position) else { break };
+                    counts[member] += 1;
+                    position = end;
+                }
+                particles.iter().zip(&counts).all(|(p, &c)| c >= p.min).then_some(position)
+            }
         }
     }
 

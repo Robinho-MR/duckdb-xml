@@ -59,7 +59,8 @@ attributes (declared, `required`, `fixed`, of their type), its content model (`s
 `any`, `minOccurs`/`maxOccurs`, mixed, empty and simple content, `nillable`, extensions and restrictions), and its
 values (the built-in types, lists, unions, and the facets `enumeration`, `length`, `minLength`, `maxLength`, the
 inclusive and exclusive bounds, `totalDigits`, `fractionDigits` and `pattern`, whose regular expressions are matched
-in linear time, with Unicode properties approximated). Names are matched by their local part, and a wildcard's `namespace` by namespace URI;
+in linear time, with Unicode properties approximated). Names are matched by their local part, and a wildcard's `namespace` by namespace URI (a record does not have the
+namespace declarations of its ancestors: an element whose prefix the record does not declare matches any wildcard);
 identity constraints and the content of wildcards are not checked. `xml_validate(xml, xsd)` says why a
 document is not valid.
 

@@ -1140,6 +1140,8 @@ struct Child<'a> {
 /// Matches child elements against a content model, as sets of the positions a particle may end at.
 struct Matcher<'a, 'c> {
     doc: &'c Document,
+    /// Whether the document is a record without its ancestors' namespace declarations.
+    fragment: bool,
     children: &'c mut [Child<'a>],
     /// The furthest position some element matched to, for the error.
     furthest: usize,
@@ -1178,7 +1180,7 @@ impl<'a> Matcher<'a, '_> {
             }
             Term::Any(namespaces) => {
                 let child = self.children.get(position)?;
-                namespaces.allows(self.doc.namespace_uri(child.node)).then_some(position + 1)
+                self.allows(namespaces, child.node).then_some(position + 1)
             }
             Term::Sequence(particles) => {
                 particles.iter().try_fold(position, |position, particle| self.greedy(particle, position))
@@ -1232,6 +1234,17 @@ impl<'a> Matcher<'a, '_> {
         }
     }
 
+    /// Whether a wildcard takes an element; in a record, one whose namespace is not declared in it.
+    fn allows(&self, namespaces: &Namespaces, node: NodeId) -> bool {
+        let doc = self.doc;
+        let prefix = doc.prefix(node);
+        match doc.lookup_namespace(node, prefix.unwrap_or("")) {
+            Some(uri) => namespaces.allows(Some(uri)),
+            None if self.fragment && !declares(doc, node, prefix.unwrap_or("")) => true,
+            None => namespaces.allows(None),
+        }
+    }
+
     fn particle(&mut self, particle: &'a Particle, from: &[bool]) -> Vec<bool> {
         let n = from.len();
         let mut result = vec![false; n];
@@ -1277,7 +1290,7 @@ impl<'a> Matcher<'a, '_> {
             }
             Term::Any(namespaces) => {
                 for position in (0..n - 1).filter(|&p| from[p]) {
-                    if !namespaces.allows(self.doc.namespace_uri(self.children[position].node)) {
+                    if !self.allows(namespaces, self.children[position].node) {
                         continue;
                     }
                     result[position + 1] = true;
@@ -1330,6 +1343,18 @@ impl<'a> Matcher<'a, '_> {
         }
         result
     }
+}
+
+/// Whether an element or an ancestor declares a prefix (`""` the default namespace), as `xmlns=""` does too.
+fn declares(doc: &Document, node: NodeId, prefix: &str) -> bool {
+    let mut current = Some(node);
+    while let Some(element) = current.filter(|&e| doc.kind(e) == NodeKind::Element) {
+        if doc.namespace_declarations(element).any(|(p, _)| p == prefix) {
+            return true;
+        }
+        current = doc.parent(element);
+    }
+    false
 }
 
 fn vec_at(n: usize, position: usize) -> Vec<bool> {
@@ -1417,10 +1442,23 @@ impl Validator {
         scratch
             .reparse(xml, &ParseOptions { ignore_namespaces: false, keep_whitespace_text: true })
             .map_err(|e| format!("not well-formed: {e}"))?;
-        self.validate_document(scratch)
+        self.check(scratch, false)
+    }
+
+    /// Validates a record cut from a larger document, whose ancestors' namespace declarations it lacks: a wildcard
+    /// takes an element whose namespace the record does not declare.
+    pub fn validate_record(&self, xml: &[u8], scratch: &mut Document) -> Result<(), String> {
+        scratch
+            .reparse(xml, &ParseOptions { ignore_namespaces: false, keep_whitespace_text: true })
+            .map_err(|e| format!("not well-formed: {e}"))?;
+        self.check(scratch, true)
     }
 
     pub fn validate_document(&self, doc: &Document) -> Result<(), String> {
+        self.check(doc, false)
+    }
+
+    fn check(&self, doc: &Document, fragment: bool) -> Result<(), String> {
         let element = doc.document_element();
         let name = doc.local_name(element);
         let decl = match (&self.row, self.roots.get(name)) {
@@ -1428,7 +1466,7 @@ impl Validator {
             (Some(decl), _) | (None, Some(decl)) => decl,
             (None, None) => return Err(format!("the XSD declares no element <{name}>")),
         };
-        self.element(doc, element, decl, 0, &mut Vec::new())
+        self.element(doc, element, decl, 0, fragment, &mut Vec::new())
     }
 
     /// Validates an element; `stack` holds the children of its ancestors (and is where its own go).
@@ -1438,6 +1476,7 @@ impl Validator {
         id: NodeId,
         decl: &'a ElementDecl,
         depth: usize,
+        fragment: bool,
         stack: &mut Vec<Child<'a>>,
     ) -> Result<(), String> {
         let name = doc.name(id);
@@ -1542,7 +1581,7 @@ impl Validator {
                         let base = stack.len();
                         stack.extend(children().map(|c| Child { node: c, name: doc.local_name(c), decl: None }));
                         let n = stack.len() - base + 1;
-                        let mut matcher = Matcher { doc, children: &mut stack[base..], furthest: 0 };
+                        let mut matcher = Matcher { doc, fragment, children: &mut stack[base..], furthest: 0 };
                         if matcher.greedy(particle, 0) != Some(n - 1) {
                             let ends = if n > MAX_EXACT_MATCH {
                                 // Matching position sets is quadratic in the children: the greedy match decides
@@ -1567,7 +1606,7 @@ impl Validator {
                         for index in base..end {
                             let child = stack[index];
                             if let Some(decl) = child.decl {
-                                if let Err(e) = self.element(doc, child.node, decl, depth + 1, stack) {
+                                if let Err(e) = self.element(doc, child.node, decl, depth + 1, fragment, stack) {
                                     stack.truncate(base);
                                     return Err(e);
                                 }

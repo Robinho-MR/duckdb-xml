@@ -161,3 +161,17 @@ SELECT xml_validate('<t:row xmlns:t="urn:t"><t:x/><t:last/></t:row>', s), xml_va
 FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" elementFormDefault="qualified"><xs:element name="row"><xs:complexType><xs:sequence><xs:any namespace="urn:o ##local" maxOccurs="unbounded" processContents="skip"/><xs:element name="last"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS s)
 ----
 <t:row> has an unexpected child element <t:x>	NULL
+
+# A record lacks its ancestors' namespace declarations: a wildcard takes an element whose namespace it does not declare
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" elementFormDefault="qualified"><xs:element name="row"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/><xs:any namespace="##other" minOccurs="0" processContents="skip"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/wildcard_ns.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<r xmlns="urn:t" xmlns:o="urn:o"><row><a>1</a><o:x/></row><row><a>2</a><x xmlns=""/></row><row xmlns:o="urn:t"><a>3</a><o:x/></row></r>' AS c) TO '__TEST_DIR__/wildcard_ns.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT a, bad IS NOT NULL FROM read_xml('__TEST_DIR__/wildcard_ns.xml', row_tag='row', row_validation_xsd='__TEST_DIR__/wildcard_ns.xsd', columns={'a': 'INT'}, corrupt_record_column='bad')
+----
+1	false
+NULL	true
+NULL	true

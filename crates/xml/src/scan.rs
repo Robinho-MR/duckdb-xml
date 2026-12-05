@@ -1201,7 +1201,7 @@ fn check_object(check: bool, record: &[u8]) -> std::result::Result<(), RecordErr
 /// Checks a record against `row_validation_xsd`.
 fn validate(bind_data: &BindData, record: &[u8], scratch: &mut Document) -> std::result::Result<(), RecordError> {
     match &bind_data.validator {
-        Some(validator) => validator.validate(record, scratch).map_err(RecordError::Invalid),
+        Some(validator) => validator.validate_record(record, scratch).map_err(RecordError::Invalid),
         None => Ok(()),
     }
 }

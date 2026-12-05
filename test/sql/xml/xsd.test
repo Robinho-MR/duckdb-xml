@@ -192,3 +192,20 @@ query I
 SELECT a FROM read_xml('__TEST_DIR__/twice.xml', row_tag := 'r', xsd := '__TEST_DIR__/twice.xsd')
 ----
 [1, x]
+
+# range facets compare dates and times with timezones as instants
+query II
+SELECT xml_validate('<r>2020-01-01T01:00:00+02:00</r>', s), xml_validate('<r>2020-01-01T00:30:00-01:00</r>', s) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:dateTime"><xs:maxInclusive value="2020-01-01T00:00:00Z"/></xs:restriction></xs:simpleType></xs:element></xs:schema>' s)
+----
+NULL	the text of <r> "2020-01-01T00:30:00-01:00" is above the maximum 2020-01-01T00:00:00Z
+
+# NMTOKENS, IDREFS and ENTITIES are lists of names, at least one, and their length counts items
+query IIII
+SELECT xml_valid('<r></r>', s), xml_valid('<r>a,b</r>', s), xml_valid('<r> 1a  b </r>', s), xml_valid('<r>a b c</r>', s) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:NMTOKENS"><xs:maxLength value="2"/></xs:restriction></xs:simpleType></xs:element></xs:schema>' s)
+----
+false	false	true	false
+
+query II
+SELECT xml_valid('<r a="x y"/>', s), xml_valid('<r a="x 1y"/>', s) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:attribute name="a" type="xs:IDREFS"/></xs:complexType></xs:element></xs:schema>' s)
+----
+true	false

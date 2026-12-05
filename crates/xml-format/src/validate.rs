@@ -36,6 +36,10 @@ enum Builtin {
     },
     /// Name characters only.
     NmToken,
+    /// NMTOKENS: one or more NMTOKENs.
+    NmTokens,
+    /// IDREFS, ENTITIES: one or more NCNames.
+    NcNames,
     /// A language tag: `[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*`.
     Language,
     Boolean,
@@ -64,7 +68,9 @@ impl Builtin {
             "anySimpleType" | "anyAtomicType" | "anyURI" | "QName" | "NOTATION" => AnySimple,
             "string" => String,
             "normalizedString" => NormalizedString,
-            "token" | "NMTOKENS" | "IDREFS" | "ENTITIES" => Token,
+            "token" => Token,
+            "NMTOKENS" => NmTokens,
+            "IDREFS" | "ENTITIES" => NcNames,
             "Name" => Name { colon: true },
             "NCName" | "ID" | "IDREF" | "ENTITY" => Name { colon: false },
             "NMTOKEN" => NmToken,
@@ -115,6 +121,8 @@ impl Builtin {
                     && chars.all(|c| is_name_char(c) && (colon || c != ':'))
             }
             NmToken => !value.is_empty() && value.chars().all(is_name_char),
+            NmTokens => !value.is_empty() && value.split(' ').all(|item| NmToken.accepts(item)),
+            NcNames => !value.is_empty() && value.split(' ').all(|item| (Name { colon: false }).accepts(item)),
             Language => {
                 let mut parts = value.split('-');
                 let part = |p: &str, alpha: bool| {
@@ -262,6 +270,65 @@ fn compare_dated(a: &str, b: &str) -> std::cmp::Ordering {
         (false, false) => year.then_with(|| a_rest.cmp(b_rest)),
         (true, true) => year.reverse().then_with(|| a_rest.cmp(b_rest)),
     }
+}
+
+/// A date, dateTime or time with a timezone as minutes since an epoch in UTC, then its seconds as `ss.fff` (without
+/// trailing zeros); `None` without a timezone.
+fn instant(text: &str, builtin: Builtin) -> Option<(i128, String)> {
+    let number = |text: &str| text.parse::<i128>().ok();
+    let (days, rest) = if builtin == Builtin::Time {
+        (0, text)
+    } else {
+        let negative = text.starts_with('-');
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        let length = unsigned.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if length > 30 {
+            return None;
+        }
+        let year = number(&unsigned[..length])?;
+        let year = if negative { -year } else { year };
+        let rest = unsigned[length..].strip_prefix('-')?;
+        let month = number(rest.get(..2)?)?;
+        let day = number(rest.get(3..5)?)?;
+        // Days from 1970-01-01 of the proleptic Gregorian calendar
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = y.div_euclid(400);
+        let year_of_era = y - era * 400;
+        let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        let days = era * 146097 + day_of_era - 719468;
+        let rest = &rest[5..];
+        if builtin == Builtin::DateTime {
+            (days, rest.strip_prefix('T')?)
+        } else {
+            (days, rest)
+        }
+    };
+    let (minutes, seconds, zone) = if builtin == Builtin::Date {
+        (0, String::new(), rest)
+    } else {
+        let hours = number(rest.get(..2)?)?;
+        let minutes = number(rest.get(3..5)?)?;
+        let rest = rest.get(6..)?;
+        let length = rest.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+        let (whole, fraction) = rest[..length].split_once('.').unwrap_or((&rest[..length], ""));
+        let seconds = format!("{whole}.{}", fraction.trim_end_matches('0'));
+        (hours * 60 + minutes, seconds, &rest[length..])
+    };
+    let offset = match zone.as_bytes().first()? {
+        b'Z' => 0,
+        sign @ (b'+' | b'-') => {
+            let value = number(zone.get(1..3)?)? * 60 + number(zone.get(4..6)?)?;
+            if *sign == b'-' {
+                -value
+            } else {
+                value
+            }
+        }
+        _ => return None,
+    };
+    // Whole seconds are two digits, so the text orders as the value
+    Some((days * 1440 + minutes - offset, seconds))
 }
 
 /// The days of a month, in a year given by its digits (`None`: any year, as for `gMonthDay`).
@@ -471,7 +538,9 @@ impl SimpleType {
             return Err("is not one of the values its type enumerates".into());
         }
         let length = match &self.kind {
-            SimpleKind::List(_) => value.split(' ').filter(|p| !p.is_empty()).count(),
+            SimpleKind::List(_) | SimpleKind::Atomic(Builtin::NmTokens | Builtin::NcNames) => {
+                value.split(' ').filter(|p| !p.is_empty()).count()
+            }
             SimpleKind::Atomic(Builtin::HexBinary) => value.len() / 2,
             SimpleKind::Atomic(Builtin::Base64Binary) => {
                 let data: Vec<u8> = value.bytes().filter(|b| *b != b' ').collect();
@@ -535,8 +604,8 @@ impl SimpleType {
         self.equal(&self.normalized(a), &self.normalized(b))
     }
 
-    /// Orders values: numbers by value, dates by year and then their text, times by their text (as ISO 8601 orders
-    /// them, timezones aside).
+    /// Orders values: numbers by value, dates and times with timezones as instants, else dates by year and then
+    /// their text, and times by their text.
     fn compare(&self, a: &str, b: &str) -> Option<std::cmp::Ordering> {
         match self.primitive() {
             Some(builtin) if builtin.is_numeric() => {
@@ -553,9 +622,14 @@ impl SimpleType {
                 }
                 parse(a)?.partial_cmp(&parse(b.trim())?)
             }
-            Some(Builtin::Date | Builtin::DateTime | Builtin::GYear | Builtin::GYearMonth) => {
-                Some(compare_dated(a, b.trim()))
+            Some(builtin @ (Builtin::Date | Builtin::DateTime | Builtin::Time)) => {
+                let b = b.trim();
+                if let (Some(x), Some(y)) = (instant(a, builtin), instant(b, builtin)) {
+                    return Some(x.cmp(&y));
+                }
+                Some(if builtin == Builtin::Time { a.cmp(b) } else { compare_dated(a, b) })
             }
+            Some(Builtin::GYear | Builtin::GYearMonth) => Some(compare_dated(a, b.trim())),
             _ => Some(a.cmp(b.trim())),
         }
     }
@@ -1764,6 +1838,18 @@ mod tests {
         assert_eq!(compare_dated("-0010-01-01", "-0009-01-01"), Less);
         assert_eq!(compare_dated("-0001-01-01", "0001-01-01"), Less);
         assert_eq!(compare_dated("2020-01-02", "2020-01-01"), Greater);
+        let at = |text, builtin| instant(text, builtin).unwrap();
+        assert!(at("2020-01-01T01:00:00+02:00", Builtin::DateTime) < at("2020-01-01T00:00:00Z", Builtin::DateTime));
+        assert_eq!(at("2020-03-01T00:30:00+01:00", Builtin::DateTime), at("2020-02-29T23:30:00Z", Builtin::DateTime));
+        assert_eq!(at("2020-01-01T10:00:05.50Z", Builtin::DateTime), at("2020-01-01T10:00:05.5Z", Builtin::DateTime));
+        assert!(at("2020-01-01T10:00:05Z", Builtin::DateTime) < at("2020-01-01T10:00:05.1Z", Builtin::DateTime));
+        assert!(at("2020-01-01T10:00:09Z", Builtin::DateTime) < at("2020-01-01T10:00:10Z", Builtin::DateTime));
+        assert!(at("1969-12-31T23:59:59Z", Builtin::DateTime) < at("1970-01-01T00:00:00Z", Builtin::DateTime));
+        assert!(at("-0001-12-31T00:00:00Z", Builtin::DateTime) < at("0001-01-01T00:00:00Z", Builtin::DateTime));
+        assert!(at("2020-01-02+14:00", Builtin::Date) < at("2020-01-01-11:00", Builtin::Date));
+        assert!(at("23:00:00-02:00", Builtin::Time) > at("00:30:00Z", Builtin::Time));
+        assert_eq!(at("24:00:00Z", Builtin::Time), at("00:00:00-24:00", Builtin::Time));
+        assert!(instant("2020-01-01T00:00:00", Builtin::DateTime).is_none());
     }
 
     #[test]
@@ -1790,6 +1876,8 @@ mod tests {
                 && !Name { colon: true }.accepts("a b")
         );
         assert!(NmToken.accepts("1a-b") && !NmToken.accepts("a b") && !NmToken.accepts(""));
+        assert!(NmTokens.accepts("1a b") && !NmTokens.accepts("") && !NmTokens.accepts("a,b"));
+        assert!(NcNames.accepts("a b") && !NcNames.accepts("a 1b") && !NcNames.accepts("p:a") && !NcNames.accepts(""));
         assert!(
             Language.accepts("en-US")
                 && Language.accepts("x-1")

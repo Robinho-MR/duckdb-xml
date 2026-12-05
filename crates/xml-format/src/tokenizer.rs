@@ -481,6 +481,53 @@ fn is_name(name: &[u8]) -> bool {
         && name.iter().all(|&b| start(b) || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
+/// The pseudo-attributes of an XML declaration: `version`, then optionally `encoding` and `standalone`.
+fn check_declaration(body: &[u8]) -> Result<(), &'static str> {
+    let mut rest = body;
+    let mut seen = 0;
+    loop {
+        let trimmed = rest.trim_ascii_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.len() == rest.len() {
+            return Err("the pseudo-attributes of the XML declaration must be separated by whitespace");
+        }
+        let name_len = trimmed.iter().position(|b| is_whitespace(*b) || *b == b'=').unwrap_or(trimmed.len());
+        let (name, after) = trimmed.split_at(name_len);
+        let after = after.trim_ascii_start();
+        let Some(after) = after.strip_prefix(b"=") else { return Err("malformed XML declaration") };
+        let after = after.trim_ascii_start();
+        let Some(&quote @ (b'"' | b'\'')) = after.first() else { return Err("malformed XML declaration") };
+        let Some(len) = after[1..].iter().position(|&b| b == quote) else {
+            return Err("malformed XML declaration");
+        };
+        let value = &after[1..1 + len];
+        rest = &after[len + 2..];
+        let (order, ok) = match name {
+            b"version" => (1, value.len() > 2 && value.starts_with(b"1.") && value[2..].iter().all(u8::is_ascii_digit)),
+            b"encoding" => (
+                2,
+                value.first().is_some_and(u8::is_ascii_alphabetic)
+                    && value.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+            ),
+            b"standalone" => (3, value == b"yes" || value == b"no"),
+            _ => return Err("unknown pseudo-attribute in the XML declaration"),
+        };
+        if order <= seen || (seen == 0 && order != 1) {
+            return Err("the XML declaration takes version, then encoding, then standalone");
+        }
+        if !ok {
+            return Err("invalid value in the XML declaration");
+        }
+        seen = order;
+    }
+    if seen == 0 {
+        return Err("the XML declaration needs a version");
+    }
+    Ok(())
+}
+
 /// The lexical rules of XML 1.0 that reading leaves unchecked, for a document that otherwise parses: only legal
 /// characters, no `<` in attribute values, no `--` in comments, no `]]>` in text, and no `<?xml` but the
 /// declaration at the start.
@@ -519,8 +566,15 @@ pub fn check_strict(input: &[u8]) -> XmlResult<()> {
         } else if rest.starts_with(b"<?") {
             let Some(close) = after(2, b"?>") else { return Ok(()) };
             let target_len = rest[2..].iter().position(|b| is_whitespace(*b) || *b == b'?').unwrap_or(0);
-            if rest[2..2 + target_len].eq_ignore_ascii_case(b"xml") && at != declaration {
-                return Err(XmlError::new(at, "an XML declaration is only allowed at the start"));
+            let target = &rest[2..2 + target_len];
+            if target.eq_ignore_ascii_case(b"xml") {
+                if at != declaration {
+                    return Err(XmlError::new(at, "an XML declaration is only allowed at the start"));
+                }
+                if target != b"xml" {
+                    return Err(XmlError::new(at, "the XML declaration must be written <?xml"));
+                }
+                check_declaration(&input[at + 5..close]).map_err(|message| XmlError::new(at, message))?;
             }
             pos = close + 2;
         } else if rest.starts_with(b"<!") {
@@ -592,6 +646,34 @@ mod tests {
             out.push(token);
         }
         out
+    }
+
+    #[test]
+    fn declarations() {
+        for good in [
+            r#"<?xml version="1.0"?><a/>"#,
+            "<?xml version='1.1' encoding='UTF-8' standalone='no' ?><a/>",
+            r#"<?xml version = "1.0"	encoding="ISO-8859-1"?><a/>"#,
+            r#"<?xml-stylesheet href="s"?><a/>"#,
+        ] {
+            assert!(check_strict(good.as_bytes()).is_ok(), "{good}");
+        }
+        for bad in [
+            r#"<?xml version="2.0"?><a/>"#,
+            r#"<?xml version="1."?><a/>"#,
+            r#"<?xml encoding="UTF-8"?><a/>"#,
+            r#"<?xml version="1.0" standalone="maybe"?><a/>"#,
+            r#"<?xml version="1.0" standalone="yes" encoding="UTF-8"?><a/>"#,
+            r#"<?xml version="1.0" version="1.0"?><a/>"#,
+            r#"<?xml version="1.0"encoding="UTF-8"?><a/>"#,
+            r#"<?xml version="1.0" encoding="8bit"?><a/>"#,
+            r#"<?xml version="1.0" foo="x"?><a/>"#,
+            r#"<?xml version="1.0?><a/>"#,
+            "<?xml?><a/>",
+            r#"<?XML version="1.0"?><a/>"#,
+        ] {
+            assert!(check_strict(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

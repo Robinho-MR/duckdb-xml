@@ -41,6 +41,15 @@ fn constant(arguments: &[BindArgument], index: usize) -> Option<&Value> {
     arguments.get(index).and_then(|a| a.value.as_ref()).filter(|v| !v.is_null())
 }
 
+/// The length of a UTF-8 byte order mark at the start of `text`.
+fn bom_length(text: &[u8]) -> usize {
+    if text.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    }
+}
+
 fn parse_document<'d>(doc: &'d mut Document, text: &[u8], function: &str) -> Result<&'d Document> {
     doc.reparse(text, &ParseOptions::default())
         .map_err(|e| invalid(format!("{function}: the XML is not well-formed: {e}")))?;
@@ -446,7 +455,8 @@ impl ScalarFunctionCallbacks for UnaryFunction {
                 }
                 TextFunction::SchemaOf => {
                     let mut inferrer = Inferrer::new(MappingOptions::default());
-                    let (entities, after) = crate::parser::doctype_entities(text).unwrap_or_default();
+                    let (entities, after) = crate::parser::doctype_entities(text)
+                        .unwrap_or_else(|| (EntityMap::default(), bom_length(text)));
                     inferrer
                         .add_record(&text[after..], &entities, after)
                         .map_err(|e| invalid(format!("{}: the XML is not well-formed: {e}", self.name)))?;
@@ -699,7 +709,10 @@ impl ScalarFunctionCallbacks for FromXml {
                     ConvertContext { factory: context.factory(), date_format: None, timestamp_format: None },
                 )
                 .parse_record(&text[after..], after, &bind.spec, &mut local.builder),
-                None => parser.parse_record(text, 0, &bind.spec, &mut local.builder),
+                None => {
+                    let start = bom_length(text);
+                    parser.parse_record(&text[start..], start, &bind.spec, &mut local.builder)
+                }
             };
             if parsed.is_err() {
                 // As Spark's permissive mode: a document that does not fit is NULL

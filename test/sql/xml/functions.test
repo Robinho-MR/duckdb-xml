@@ -80,6 +80,20 @@ SELECT list(xml_well_formed(x) ORDER BY i) FROM (VALUES (1, '<?xml version="1.0"
 ----
 [true, true, true, true, true]
 
+# the XML declaration: version 1.x, then an optional encoding and standalone yes or no
+query I
+SELECT list(xml_well_formed(x) ORDER BY i) FROM (VALUES (1, '<?xml version="2.0"?><r/>'), (2, '<?xml encoding="UTF-8"?><r/>'),
+    (3, '<?xml version="1.0" standalone="maybe"?><r/>'), (4, '<?XML version="1.0"?><r/>'), (5, '<?xml version="1.0" standalone="no" encoding="UTF-8"?><r/>'),
+    (6, '<?xml version=''1.1'' encoding=''ISO-8859-1'' standalone=''yes'' ?><r/>'), (7, chr(65279) || '<?xml version="1.0"?><r/>')) t(i, x)
+----
+[false, false, false, false, false, true, true]
+
+# a byte order mark before the document
+query II
+SELECT from_xml(chr(65279) || '<r><x>1</x></r>', 'x INT'), schema_of_xml(chr(65279) || '<r><x>1</x></r>')
+----
+{'x': 1}	STRUCT(x BIGINT)
+
 query I
 SELECT xml_to_json('<r a="1"><x>1</x><x>2</x><y>t</y></r>')
 ----

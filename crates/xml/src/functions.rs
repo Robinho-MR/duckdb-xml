@@ -446,8 +446,9 @@ impl ScalarFunctionCallbacks for UnaryFunction {
                 }
                 TextFunction::SchemaOf => {
                     let mut inferrer = Inferrer::new(MappingOptions::default());
+                    let (entities, after) = crate::parser::doctype_entities(text).unwrap_or_default();
                     inferrer
-                        .add_record(text, &EntityMap::default(), 0)
+                        .add_record(&text[after..], &entities, after)
                         .map_err(|e| invalid(format!("{}: the XML is not well-formed: {e}", self.name)))?;
                     local.out.push_str(&type_name(context.factory(), &inferrer.record_type)?);
                 }
@@ -691,7 +692,16 @@ impl ScalarFunctionCallbacks for FromXml {
                 continue;
             };
             let before = local.builder.len;
-            if parser.parse_record(text, 0, &bind.spec, &mut local.builder).is_err() {
+            let parsed = match crate::parser::doctype_entities(text) {
+                Some((entities, after)) => RecordParser::new(
+                    &bind.options,
+                    &entities,
+                    ConvertContext { factory: context.factory(), date_format: None, timestamp_format: None },
+                )
+                .parse_record(&text[after..], after, &bind.spec, &mut local.builder),
+                None => parser.parse_record(text, 0, &bind.spec, &mut local.builder),
+            };
+            if parsed.is_err() {
                 // As Spark's permissive mode: a document that does not fit is NULL
                 local.builder.truncate(before);
                 local.builder.push_null();

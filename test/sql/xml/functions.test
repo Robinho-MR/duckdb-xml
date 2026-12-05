@@ -177,3 +177,19 @@ SELECT n, xpath_string(n, 'namespace-uri(/*)') FROM (SELECT unnest(xml_extract('
 ----
 <c xmlns="urn:d" xmlns:p="urn:p"/>	urn:d
 <p:z xmlns:p="urn:q" xmlns="urn:d"/>	urn:q
+
+# a DOCTYPE before the root, with its entities
+query III
+SELECT from_xml('<?xml version="1.0"?><!-- c --><!DOCTYPE r [<!ENTITY e "5"><!ENTITY t "x&lt;y">]><r a="&t;"><x>&e;</x></r>', '_a VARCHAR, x INT'), from_xml('<!DOCTYPE r><r><x>1</x></r>', 'x INT'), from_xml('<!DOCTYPE r><!DOCTYPE r><r><x>1</x></r>', 'x INT')
+----
+{'_a': x<y, 'x': 5}	{'x': 1}	NULL
+
+query I
+SELECT schema_of_xml('<!DOCTYPE r [<!ENTITY e "5">]><r><x>&e;</x></r>')
+----
+STRUCT(x BIGINT)
+
+statement error
+SELECT schema_of_xml('<!DOCTYPE r [<!ENTITY e "&e;">]><r><x>&e;</x></r>')
+----
+entities are nested too deeply

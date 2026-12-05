@@ -90,6 +90,19 @@ struct JsonField {
     done: bool,
 }
 
+/// The entities of a DOCTYPE before the root element of `document`, and the offset just after it.
+pub fn doctype_entities(document: &[u8]) -> Option<(EntityMap, usize)> {
+    let mut tokenizer = Tokenizer::new(document);
+    loop {
+        match tokenizer.next_token() {
+            Ok(Some(Token::Doctype(content))) => return Some((EntityMap::from_doctype(content), tokenizer.position())),
+            Ok(Some(Token::Comment(_) | Token::ProcessingInstruction { .. })) => {}
+            Ok(Some(Token::Text(text))) if is_all_whitespace(text) => {}
+            _ => return None,
+        }
+    }
+}
+
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }

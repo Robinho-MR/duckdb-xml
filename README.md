@@ -165,8 +165,9 @@ bound to, as prefixes cannot be bound; use `*[local-name()='a' and namespace-uri
 ### xml_table
 
 `xml_table` is `XMLTABLE` as PostgreSQL, Oracle and DB2 have it. The columns are written as in PostgreSQL:
-`name type [PATH 'xpath'] [DEFAULT 'value']`, or `name FOR ORDINALITY`. Each column's XPath is evaluated with the row
-node as the context; without a `PATH` a column reads the child element of its name.
+`name type [PATH 'xpath'] [DEFAULT 'value'] [NOT NULL | NULL]`, or `name FOR ORDINALITY`. Each column's XPath is
+evaluated with the row node as the context; without a `PATH` a column reads the child element of its name. A NULL in a
+`NOT NULL` column is an error.
 
 ```sql
 SELECT unnest(xml_table(doc, '/catalog/book',

@@ -97,7 +97,37 @@ the row expression must select nodes
 statement error
 SELECT xml_table('<a/>', '/a', 'id INT PATH ''x'' NOT NULL')
 ----
-unexpected 'NOT NULL' after column id
+NULL is not allowed in column id
+
+statement error
+SELECT xml_table('<a><id/></a>', '/a', 'id INT NOT NULL')
+----
+NULL is not allowed in column id
+
+statement error
+SELECT xml_table('<a/>', '/a', 's STRUCT(x INT) not null')
+----
+NULL is not allowed in column s
+
+query I
+SELECT xml_table('<a><id>1</id></a>', '/a', 'id INT NOT NULL, x INT PATH ''x'' NULL, y INT NOT NULL DEFAULT ''2'', z VARCHAR PATH ''id''NOT NULL')
+----
+[{'id': 1, 'x': NULL, 'y': 2, 'z': 1}]
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT NOT NULL NULL')
+----
+column id has two NULL or NOT NULL clauses
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT NOT')
+----
+unexpected 'NOT' after column id
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT NULLX')
+----
+<REGEX>:.*column id.*
 
 statement error
 SELECT xml_table('<a/>', '/a', 's STRUCT(x INT) DEFAULT ''1''')

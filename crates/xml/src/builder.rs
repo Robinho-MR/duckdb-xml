@@ -326,6 +326,21 @@ impl Builder {
         self.len() == 0
     }
 
+    /// Whether the last value is NULL.
+    pub fn last_is_null(&self) -> bool {
+        let Some(last) = self.len().checked_sub(1) else {
+            return false;
+        };
+        let nulls = each_fixed!(self, b => &b.nulls, other => match other {
+            Builder::Str(s) | Builder::Json(s) => &s.nulls,
+            Builder::Values(v) => return v.values[last].is_none(),
+            Builder::Struct(s) => &s.nulls,
+            Builder::List(l) => &l.nulls,
+            _ => unreachable!(),
+        });
+        nulls.last().is_some_and(|&n| n as usize == last)
+    }
+
     #[inline]
     pub fn push_null(&mut self) {
         each_fixed!(self, b => b.push_null(), other => match other {

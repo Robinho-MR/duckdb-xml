@@ -6,7 +6,7 @@
 //! SELECT unnest(xmltable(doc, '/catalog/book', 'id INTEGER PATH ''@id'', title VARCHAR, n FOR ORDINALITY'), recursive := true)
 //! ```
 //!
-//! The columns are PostgreSQL's: `name type [PATH 'xpath'] [DEFAULT 'value']`, or `name FOR ORDINALITY`. Without a
+//! The columns are PostgreSQL's: `name type [PATH 'xpath'] [DEFAULT 'value'] [NOT NULL | NULL]`, or `name FOR ORDINALITY`. Without a
 //! PATH a column reads the child element of its name. An expression selecting nothing is the DEFAULT, or NULL. A
 //! primitive column takes the string-value of the one node selected (more than one is an error, as in PostgreSQL, but
 //! a LIST column takes them all), and a STRUCT, MAP or VARIANT column reads the element as `from_xml` does.
@@ -37,6 +37,7 @@ struct Column {
     /// `None` for an ordinality column.
     path: Option<XPath>,
     default: Option<String>,
+    not_null: bool,
 }
 
 pub struct XmlTableBind {
@@ -147,9 +148,9 @@ fn parse_column(factory: Factory, options: &MappingOptions, item: &str) -> Resul
     let words: Vec<&str> = rest.split_whitespace().collect();
     if words.len() == 2 && words[0].eq_ignore_ascii_case("FOR") && words[1].eq_ignore_ascii_case("ORDINALITY") {
         let spec = spec_for_type(&factory.bigint()?, options)?;
-        return Ok(Column { name, spec, path: None, default: None });
+        return Ok(Column { name, spec, path: None, default: None, not_null: false });
     }
-    let type_end = keyword_at(rest, &["PATH", "DEFAULT"]).unwrap_or(rest.len());
+    let type_end = keyword_at(rest, &["PATH", "DEFAULT", "NOT", "NULL"]).unwrap_or(rest.len());
     let type_text = rest[..type_end].trim();
     if type_text.is_empty() {
         return Err(invalid(format!("column {name} needs a type")));
@@ -158,10 +159,30 @@ fn parse_column(factory: Factory, options: &MappingOptions, item: &str) -> Resul
         .parse_type(type_text)
         .map_err(|e| invalid(format!("invalid type '{type_text}' of column {name}: {}", e.raw_message)))?;
     let spec = spec_for_type(&logical_type, options)?;
-    let (mut path, mut default) = (None, None);
+    let (mut path, mut default, mut nullability) = (None, None, None);
     let mut rest = &rest[type_end..];
     while !rest.trim().is_empty() {
         let trimmed = rest.trim_start();
+        let null_clause = [("NOT NULL", true), ("NULL", false)].into_iter().find_map(|(clause, not_null)| {
+            let words = clause.split(' ').collect::<Vec<_>>();
+            let mut after = trimmed;
+            for word in words {
+                let next = after.trim_start();
+                let ends = next.as_bytes().get(word.len()).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+                if next.len() < word.len() || !next[..word.len()].eq_ignore_ascii_case(word) || !ends {
+                    return None;
+                }
+                after = &next[word.len()..];
+            }
+            Some((not_null, after))
+        });
+        if let Some((not_null, after)) = null_clause {
+            if nullability.replace(not_null).is_some() {
+                return Err(invalid(format!("column {name} has two NULL or NOT NULL clauses")));
+            }
+            rest = after;
+            continue;
+        }
         let (clause, after) = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("PATH") {
             ("PATH", &trimmed[4..])
         } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("DEFAULT") {
@@ -182,7 +203,7 @@ fn parse_column(factory: Factory, options: &MappingOptions, item: &str) -> Resul
     let path_text = path.unwrap_or_else(|| name.clone());
     let path = XPath::compile(&path_text)
         .map_err(|e| invalid(format!("invalid XPath expression '{path_text}' of column {name}: {e}")))?;
-    Ok(Column { name, spec, path: Some(path), default })
+    Ok(Column { name, spec, path: Some(path), default, not_null: nullability == Some(true) })
 }
 
 fn is_primitive(kind: &Kind) -> bool {
@@ -433,6 +454,9 @@ impl ScalarFunctionCallbacks for XmlTable {
                         &mut local.xml,
                         &convert,
                     )?;
+                    if column.not_null && builder.last_is_null() {
+                        return Err(invalid(format!("NULL is not allowed in column {}", column.name)));
+                    }
                 }
                 structs.len += 1;
             }

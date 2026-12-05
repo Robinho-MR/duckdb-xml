@@ -712,8 +712,9 @@ pub fn append_text(
                     // The microseconds were rounded up by these nanoseconds
                     let nanos = if nanos >= 500 { nanos - 1_000 } else { nanos };
                     match i64::try_from(i128::from(micros) * 1_000 + i128::from(nanos)) {
-                        Ok(v) => v,
-                        Err(_) => return fail(),
+                        // The extremes mean infinity and -infinity
+                        Ok(v) if v > -i64::MAX && v < i64::MAX => v,
+                        _ => return fail(),
                     }
                 }
                 _ => micros,

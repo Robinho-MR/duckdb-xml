@@ -578,15 +578,19 @@ pub fn parse_timestamp(text: &[u8]) -> Option<(i64, bool)> {
     pos += 1;
     let (time, used) = parse_time_prefix(&text[pos..])?;
     pos += used;
-    let mut micros = days as i64 * 86_400_000_000 + time;
+    let micros = (days as i64).checked_mul(86_400_000_000)?.checked_add(time)?;
     let rest = &text[pos..];
     let rest = rest.strip_prefix(b" ").unwrap_or(rest);
     if rest.is_empty() {
-        return Some((micros, false));
+        return finite_timestamp(micros).map(|micros| (micros, false));
     }
     let offset = parse_offset(rest)?;
-    micros -= offset * 1_000_000;
-    Some((micros, true))
+    finite_timestamp(micros.checked_sub(offset * 1_000_000)?).map(|micros| (micros, true))
+}
+
+/// A timestamp DuckDB can hold: the extremes of the range mean infinity and -infinity.
+fn finite_timestamp(micros: i64) -> Option<i64> {
+    (micros > -i64::MAX && micros < i64::MAX).then_some(micros)
 }
 
 /// The date of an ISO 8601 timestamp, as written (an offset does not move it), for columns declared DATE.
@@ -857,7 +861,7 @@ impl StrpFormat {
                 (true, h) => h + 12,
             };
         }
-        if hour > 23 || minute > 59 || second > 60 {
+        if hour > 23 || minute > 59 || second > 59 {
             return None;
         }
         let days = match day_of_year {
@@ -875,11 +879,12 @@ impl StrpFormat {
                 days_from_civil(year, month, day)
             }
         };
-        let mut total =
-            days * 86_400_000_000 + ((hour as i64 * 60 + minute as i64) * 60 + second as i64) * 1_000_000 + micros;
+        let time = ((hour as i64 * 60 + minute as i64) * 60 + second as i64) * 1_000_000 + micros;
+        let mut total = days.checked_mul(86_400_000_000)?.checked_add(time)?;
         if let Some(offset) = offset {
-            total -= offset * 1_000_000;
+            total = total.checked_sub(offset * 1_000_000)?;
         }
+        let total = finite_timestamp(total)?;
         Some(Parsed { micros: total, has_date, has_time, offset_seconds: offset })
     }
 }
@@ -988,6 +993,11 @@ mod tests {
         assert_eq!(parse_time(b"00:00:00.9999995"), Some(1_000_000));
         assert_eq!(parse_time(b"12:34:56.789"), Some(45_296_789_000));
         assert_eq!(parse_time(b"23:59:60"), None);
+        assert_eq!(parse_timestamp(b"294247-01-10T04:00:54.775806"), Some((i64::MAX - 1, false)));
+        assert_eq!(parse_timestamp(b"294247-01-10T04:00:54.775807"), None);
+        assert_eq!(parse_timestamp(b"294247-01-10T04:00:54.775808"), None);
+        assert_eq!(parse_timestamp(b"999999-01-01T00:00:00"), None);
+        assert_eq!(parse_timestamp(b"-999999-01-01T00:00:00Z"), None);
         assert_eq!(parse_timestamp(b"2020-01-01T23:59:60Z"), None);
         assert_eq!(parse_timestamp(b"1970-01-01T00:00:01Z"), Some((1_000_000, true)));
         assert_eq!(parse_timestamp(b"1970-01-01T01:00:00+01:00"), Some((0, true)));

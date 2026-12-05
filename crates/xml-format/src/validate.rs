@@ -610,7 +610,26 @@ enum Term {
     Sequence(Vec<Particle>),
     Choice(Vec<Particle>),
     All(Vec<Particle>),
+    Any(Namespaces),
+}
+
+/// The namespaces a wildcard allows its elements in (`None` is no namespace).
+#[derive(Debug, Clone)]
+enum Namespaces {
     Any,
+    /// `##other`: in a namespace, but not this one, the target namespace.
+    Not(Option<String>),
+    Only(Vec<Option<String>>),
+}
+
+impl Namespaces {
+    fn allows(&self, namespace: Option<&str>) -> bool {
+        match self {
+            Namespaces::Any => true,
+            Namespaces::Not(target) => namespace.is_some() && namespace != target.as_deref(),
+            Namespaces::Only(list) => list.iter().any(|n| n.as_deref() == namespace),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -645,6 +664,7 @@ struct Compiler<'d> {
     /// The types still being compiled: a base that is one of them is a circular definition.
     pending: Vec<NodeId>,
     depth: usize,
+    target_namespace: Option<String>,
 }
 
 fn occurs(doc: &Document, id: NodeId) -> (u32, u32) {
@@ -994,12 +1014,29 @@ impl<'d> Compiler<'d> {
         result
     }
 
+    fn wildcard_namespaces(&self, id: NodeId) -> Namespaces {
+        let target = &self.target_namespace;
+        match self.doc.attribute(id, "namespace").map(str::trim) {
+            None | Some("##any") => Namespaces::Any,
+            Some("##other") => Namespaces::Not(target.clone()),
+            Some(list) => Namespaces::Only(
+                list.split_ascii_whitespace()
+                    .map(|n| match n {
+                        "##targetNamespace" => target.clone(),
+                        "##local" => None,
+                        uri => Some(uri.to_string()),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
     fn particle_inner(&mut self, id: NodeId) -> Result<Particle, String> {
         let doc = self.doc;
         let (min, max) = occurs(doc, id);
         let term = match doc.local_name(id) {
             "element" => Term::Element(Box::new(self.element_decl(id)?)),
-            "any" => Term::Any,
+            "any" => Term::Any(self.wildcard_namespaces(id)),
             "group" => {
                 let group = match doc.attribute(id, "ref") {
                     Some(r) => {
@@ -1088,7 +1125,7 @@ impl<'d> Compiler<'d> {
 
 /// Any number of any elements.
 fn any_content() -> Particle {
-    Particle { term: Term::Any, min: 0, max: u32::MAX }
+    Particle { term: Term::Any(Namespaces::Any), min: 0, max: u32::MAX }
 }
 
 /// A child element being matched against a content model.
@@ -1102,6 +1139,7 @@ struct Child<'a> {
 
 /// Matches child elements against a content model, as sets of the positions a particle may end at.
 struct Matcher<'a, 'c> {
+    doc: &'c Document,
     children: &'c mut [Child<'a>],
     /// The furthest position some element matched to, for the error.
     furthest: usize,
@@ -1138,7 +1176,10 @@ impl<'a> Matcher<'a, '_> {
                 self.furthest = self.furthest.max(position + 1);
                 Some(position + 1)
             }
-            Term::Any => (position < self.children.len()).then_some(position + 1),
+            Term::Any(namespaces) => {
+                let child = self.children.get(position)?;
+                namespaces.allows(self.doc.namespace_uri(child.node)).then_some(position + 1)
+            }
             Term::Sequence(particles) => {
                 particles.iter().try_fold(position, |position, particle| self.greedy(particle, position))
             }
@@ -1234,8 +1275,11 @@ impl<'a> Matcher<'a, '_> {
                     }
                 }
             }
-            Term::Any => {
+            Term::Any(namespaces) => {
                 for position in (0..n - 1).filter(|&p| from[p]) {
+                    if !namespaces.allows(self.doc.namespace_uri(self.children[position].node)) {
+                        continue;
+                    }
                     result[position + 1] = true;
                     self.furthest = self.furthest.max(position + 1);
                 }
@@ -1316,6 +1360,7 @@ impl Validator {
             compiled: HashMap::new(),
             pending: Vec::new(),
             depth: 0,
+            target_namespace: doc.attribute(root, "targetNamespace").map(str::to_string),
         };
         for child in compiler.elements_of(root).collect::<Vec<_>>() {
             let Some(name) = doc.attribute(child, "name") else { continue };
@@ -1497,7 +1542,7 @@ impl Validator {
                         let base = stack.len();
                         stack.extend(children().map(|c| Child { node: c, name: doc.local_name(c), decl: None }));
                         let n = stack.len() - base + 1;
-                        let mut matcher = Matcher { children: &mut stack[base..], furthest: 0 };
+                        let mut matcher = Matcher { doc, children: &mut stack[base..], furthest: 0 };
                         if matcher.greedy(particle, 0) != Some(n - 1) {
                             let ends = if n > MAX_EXACT_MATCH {
                                 // Matching position sets is quadratic in the children: the greedy match decides

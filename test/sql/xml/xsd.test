@@ -148,3 +148,16 @@ query I
 SELECT xml_validate('<row>' || string_agg('<e' || i || '>1</e' || i || '>', '' ORDER BY i DESC) || '</row>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="row"><xs:complexType><xs:all>' || string_agg('<xs:element name="e' || i || '" type="xs:int" minOccurs="0"/>', '') || '</xs:all></xs:complexType></xs:element></xs:schema>') FROM range(3000) t(i)
 ----
 NULL
+
+# A wildcard takes the elements its namespace attribute allows, also past the children the exact matcher takes
+query III
+SELECT xml_validate('<row xmlns:o="urn:o"><o:x/><last/></row>', s), xml_validate('<row><x/><last/></row>', s), xml_validate('<row xmlns:o="urn:o">' || repeat('<o:x/>', 3000) || '<last/></row>', s)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="row"><xs:complexType><xs:sequence><xs:any namespace="##other" maxOccurs="unbounded" processContents="skip"/><xs:element name="last"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS s)
+----
+NULL	<row> has an unexpected child element <x>	NULL
+
+query II
+SELECT xml_validate('<t:row xmlns:t="urn:t"><t:x/><t:last/></t:row>', s), xml_validate('<t:row xmlns:t="urn:t" xmlns:o="urn:o"><o:x/><t:last/></t:row>', s)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" elementFormDefault="qualified"><xs:element name="row"><xs:complexType><xs:sequence><xs:any namespace="urn:o ##local" maxOccurs="unbounded" processContents="skip"/><xs:element name="last"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS s)
+----
+<t:row> has an unexpected child element <t:x>	NULL

@@ -108,7 +108,16 @@ fn read_schema(context: &Context, path: &str) -> Result<Vec<u8>> {
         return Ok(xsd);
     }
     let mut seen = vec![path.to_string()];
-    let mut merged = String::from("<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">");
+    let mut merged = String::from("<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"");
+    // The main schema's target namespace is the one wildcards' ##other and ##targetNamespace mean
+    if let Some(target) = doc.attribute(doc.document_element(), "targetNamespace") {
+        let mut escaped = Vec::new();
+        xml_format::escape::escape_attribute(target.as_bytes(), &mut escaped);
+        merged.push_str(" targetNamespace=\"");
+        merged.push_str(&String::from_utf8_lossy(&escaped));
+        merged.push('"');
+    }
+    merged.push('>');
     merge_schema(context, path, &doc, &mut seen, &mut merged, 0, &[])?;
     merged.push_str("</xs:schema>");
     Ok(merged.into_bytes())

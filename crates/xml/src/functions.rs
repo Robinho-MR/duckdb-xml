@@ -748,6 +748,70 @@ fn value_type(value: &Value) -> Result<LogicalType> {
     Ok(ty)
 }
 
+/// Writes an element named `name` with fields: those with the attribute prefix (holding no nested value) as
+/// attributes, the value tag as its text, the others as child elements.
+fn element_with_fields(
+    factory: Factory,
+    name: &str,
+    entries: &[(String, Value, bool)],
+    options: &MappingOptions,
+    null: Option<&str>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.push(b'<');
+    out.extend_from_slice(name.as_bytes());
+    let prefix = options.attribute_prefix.as_str();
+    let mut attribute_fields = Vec::with_capacity(entries.len());
+    for (field, field_value, _) in entries {
+        let nested = !field_value.is_null() && crate::copy::is_nested(value_type(field_value)?.id());
+        attribute_fields
+            .push(field != &options.value_tag && crate::copy::attribute_name(field, prefix, nested).is_some());
+    }
+    for ((field, field_value, _), &is_attribute) in entries.iter().zip(&attribute_fields) {
+        if is_attribute {
+            let attribute = &field[prefix.len()..];
+            if field_value.is_null() {
+                continue;
+            }
+            if !crate::copy::is_xml_name(attribute) {
+                return Err(invalid(format!("XML: '{attribute}' is not a valid XML name, for an attribute")));
+            }
+            out.push(b' ');
+            out.extend_from_slice(attribute.as_bytes());
+            out.extend_from_slice(b"=\"");
+            escape_attribute(field_value.to_text()?.as_bytes(), out);
+            out.push(b'"');
+        }
+    }
+    let mut content = Vec::new();
+    for ((field, field_value, is_list), &is_attribute) in entries.iter().zip(&attribute_fields) {
+        if is_attribute {
+            continue;
+        }
+        if field_value.is_null() && *is_list {
+            // A NULL list stays omitted: an element holding `null` would read back as a list of one NULL
+            continue;
+        }
+        if field == &options.value_tag {
+            if !field_value.is_null() {
+                escape_text(field_value.to_text()?.as_bytes(), &mut content);
+            }
+        } else {
+            value_xml(factory, field, field_value, options, null, &mut content)?;
+        }
+    }
+    if content.is_empty() {
+        out.extend_from_slice(b"/>");
+    } else {
+        out.push(b'>');
+        out.extend_from_slice(&content);
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'>');
+    }
+    Ok(())
+}
+
 pub(crate) fn value_xml(
     factory: Factory,
     name: &str,
@@ -815,64 +879,17 @@ pub(crate) fn value_xml(
         LogicalTypeId::Struct => {
             let fields = ty.struct_children()?;
             let values = value.children()?;
-            out.push(b'<');
-            out.extend_from_slice(name.as_bytes());
-            let prefix = options.attribute_prefix.as_str();
-            let mut attribute_fields = Vec::with_capacity(fields.len());
-            for ((field, _), field_value) in fields.iter().zip(&values) {
-                let nested = !field_value.is_null() && crate::copy::is_nested(value_type(field_value)?.id());
-                attribute_fields
-                    .push(field != &options.value_tag && crate::copy::attribute_name(field, prefix, nested).is_some());
-            }
-            for (((field, _), field_value), &is_attribute) in fields.iter().zip(&values).zip(&attribute_fields) {
-                if is_attribute {
-                    let attribute = &field[prefix.len()..];
-                    if field_value.is_null() {
-                        continue;
-                    }
-                    if !crate::copy::is_xml_name(attribute) {
-                        return Err(invalid(format!("XML: '{attribute}' is not a valid XML name, for an attribute")));
-                    }
-                    out.push(b' ');
-                    out.extend_from_slice(attribute.as_bytes());
-                    out.extend_from_slice(b"=\"");
-                    escape_attribute(field_value.to_text()?.as_bytes(), out);
-                    out.push(b'"');
-                }
-            }
-            let mut content = Vec::new();
-            for (((field, field_type), field_value), &is_attribute) in fields.iter().zip(&values).zip(&attribute_fields)
-            {
-                if is_attribute {
-                    continue;
-                }
-                let is_list = matches!(field_type.id(), LogicalTypeId::List | LogicalTypeId::Array);
-                if field_value.is_null() && is_list {
-                    // A NULL list stays omitted: an element holding `null` would read back as a list of one NULL
-                    continue;
-                }
-                if field == &options.value_tag {
-                    if !field_value.is_null() {
-                        escape_text(field_value.to_text()?.as_bytes(), &mut content);
-                    }
-                } else {
-                    value_xml(factory, field, field_value, options, null, &mut content)?;
-                }
-            }
-            if content.is_empty() {
-                out.extend_from_slice(b"/>");
-            } else {
-                out.push(b'>');
-                out.extend_from_slice(&content);
-                out.extend_from_slice(b"</");
-                out.extend_from_slice(name.as_bytes());
-                out.push(b'>');
-            }
+            let entries: Vec<(String, Value, bool)> = fields
+                .into_iter()
+                .zip(values)
+                .map(|((field, field_type), v)| {
+                    let is_list = matches!(field_type.id(), LogicalTypeId::List | LogicalTypeId::Array);
+                    (field, v, is_list)
+                })
+                .collect();
+            element_with_fields(factory, name, &entries, options, null, out)?;
         }
         LogicalTypeId::Map => {
-            out.push(b'<');
-            out.extend_from_slice(name.as_bytes());
-            out.push(b'>');
             // The children of a MAP value are its keys and values, alternating (or, from older hosts, entries)
             let children = value.children()?;
             let mut pairs = Vec::new();
@@ -889,12 +906,14 @@ pub(crate) fn value_xml(
                     pairs.push((k, v));
                 }
             }
+            // Keys are written as STRUCT fields are: with the attribute prefix as attributes, the value tag as text
+            let mut entries = Vec::with_capacity(pairs.len());
             for (key, item) in pairs {
-                value_xml(factory, &key.to_text()?, &item, options, null, out)?;
+                let is_list =
+                    !item.is_null() && matches!(value_type(&item)?.id(), LogicalTypeId::List | LogicalTypeId::Array);
+                entries.push((key.to_text()?, item, is_list));
             }
-            out.extend_from_slice(b"</");
-            out.extend_from_slice(name.as_bytes());
-            out.push(b'>');
+            element_with_fields(factory, name, &entries, options, null, out)?;
         }
         _ => {
             out.push(b'<');

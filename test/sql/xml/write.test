@@ -371,3 +371,14 @@ query I
 SELECT to_xml({'_': 1, '_l': [1, 2], '_a': 3})
 ----
 <ROW a="3"><_>1</_><_l>1</_l><_l>2</_l></ROW>
+
+# MAP keys are written as STRUCT fields are: the attribute prefix makes attributes, the value tag text
+query I
+SELECT to_xml({'m': MAP {'_x': '1', 'y': '2', '_VALUE': 't'}})
+----
+<ROW><m x="1"><y>2</y>t</m></ROW>
+
+query I
+SELECT from_xml(to_xml({'m': (from_xml('<r><m a="1"><x>2</x>t</m></r>', 'm MAP(VARCHAR, VARCHAR)')).m}), 'm MAP(VARCHAR, VARCHAR)')
+----
+{'m': {_a=1, x=2, _VALUE=t}}

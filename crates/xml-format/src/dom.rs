@@ -325,15 +325,25 @@ impl Document {
                     let id = b.push_node(NodeKind::Element, parent, name_span, Span::default())?;
                     let attr_start = b.attrs.len();
                     raw_names.clear();
+                    // Past a few attributes, the names seen are looked up in sets rather than scanned
+                    let mut raw_set: Option<HashSet<&[u8]>> = None;
+                    let mut stored_set: Option<HashSet<&[u8]>> = None;
                     for attribute in attributes.iter() {
                         let attribute = attribute?;
                         let raw_name = attribute.name;
                         let raw_start = offset_in(input, raw_name);
-                        let duplicate = if raw_names.len() < 32 {
-                            raw_names.iter().any(|&(s, e)| &input[s..e] == raw_name)
-                        } else {
-                            let set: HashSet<&[u8]> = raw_names.iter().map(|&(s, e)| &input[s..e]).collect();
-                            set.contains(raw_name)
+                        let duplicate = match &mut raw_set {
+                            Some(set) => !set.insert(raw_name),
+                            None => {
+                                let duplicate = raw_names.iter().any(|&(s, e)| &input[s..e] == raw_name);
+                                if !duplicate && raw_names.len() >= 32 {
+                                    let mut set: HashSet<&[u8]> =
+                                        raw_names.iter().map(|&(s, e)| &input[s..e]).collect();
+                                    set.insert(raw_name);
+                                    raw_set = Some(set);
+                                }
+                                duplicate
+                            }
                         };
                         if duplicate {
                             return Err(XmlError::new(
@@ -352,11 +362,30 @@ impl Document {
                         }
                         if ignore_ns {
                             // `a:x` and `x` both become `x`: keep the first
-                            let buf = &b.buf;
-                            if b.attrs[attr_start..]
-                                .iter()
-                                .any(|a| &buf[a.name.start as usize..a.name.end as usize] == stored)
-                            {
+                            let repeated = match &mut stored_set {
+                                Some(set) => !set.insert(stored),
+                                None => {
+                                    let buf = &b.buf;
+                                    let names = &b.attrs[attr_start..];
+                                    let repeated = names
+                                        .iter()
+                                        .any(|a| &buf[a.name.start as usize..a.name.end as usize] == stored);
+                                    if !repeated && names.len() >= 32 {
+                                        // The names before this one, as `names` holds them
+                                        let earlier = &raw_names[..raw_names.len() - 1];
+                                        let mut set: HashSet<&[u8]> = earlier
+                                            .iter()
+                                            .map(|&(s, e)| &input[s..e])
+                                            .filter(|n| !is_namespace_decl(n))
+                                            .map(strip_prefix)
+                                            .collect();
+                                        set.insert(stored);
+                                        stored_set = Some(set);
+                                    }
+                                    repeated
+                                }
+                            };
+                            if repeated {
                                 continue;
                             }
                         }
@@ -909,6 +938,23 @@ mod tests {
         for window in children.windows(2) {
             assert!(window[0] < window[1]);
         }
+    }
+
+    #[test]
+    fn many_attributes() {
+        let names: Vec<String> = (0..40).map(|i| format!("a{i}='{i}'")).collect();
+        let attrs = names.join(" ");
+        assert!(Document::parse(format!("<r {attrs} a39='x'/>").as_bytes(), &ParseOptions::default()).is_err());
+        assert!(Document::parse(format!("<r {attrs} a40='x'/>").as_bytes(), &ParseOptions::default()).is_ok());
+        // Without namespaces, `x:a5` repeats `a5` and is dropped, `x:b` is kept once
+        let options = ParseOptions { ignore_namespaces: true, ..Default::default() };
+        let input = format!("<r {attrs} xmlns:x='u' x:a5='y' x:b='1' y:b='2' xmlns:y='v'/>");
+        let doc = Document::parse(input.as_bytes(), &options).unwrap();
+        let r = doc.document_element();
+        let kept: Vec<_> = doc.attributes(r).collect();
+        assert_eq!(kept.len(), 41);
+        assert_eq!(kept[5], ("a5", "5"));
+        assert_eq!(kept[40], ("b", "1"));
     }
 
     #[test]

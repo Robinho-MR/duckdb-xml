@@ -1,0 +1,16 @@
+<orders>
+  <order id="1" date="2024-01-05T10:00:00">
+    <customer><name>Ann</name><address><city>Paris</city><zip>75001</zip></address></customer>
+    <items>
+      <item sku="A1" qty="2"><price currency="EUR">10.5</price></item>
+      <item sku="B2" qty="1"><price currency="EUR">3</price></item>
+    </items>
+    <note><![CDATA[Leave at <door>]]></note>
+  </order>
+  <order id="2" date="2024-01-06T11:30:00">
+    <customer><name>Bob</name><address><city>Rome</city><zip>00100</zip></address></customer>
+    <items>
+      <item sku="C3" qty="5"><price currency="USD">1.25</price></item>
+    </items>
+  </order>
+</orders>

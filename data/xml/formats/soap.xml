@@ -1,0 +1,7 @@
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:m="urn:x">
+ <soap:Header/>
+ <soap:Body>
+  <m:GetPriceResponse><m:Price>1.90</m:Price><m:Item>Apple</m:Item></m:GetPriceResponse>
+  <m:GetPriceResponse><m:Price>2.10</m:Price><m:Item>Pear</m:Item></m:GetPriceResponse>
+ </soap:Body>
+</soap:Envelope>

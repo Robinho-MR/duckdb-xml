@@ -1,0 +1,16 @@
+[package]
+name = "xml"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+duckdb-ext = { path = "../duckdb-ext" }
+xml-format = { path = "../xml-format" }
+memchr = "2"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+zstd = "0.13"
+bzip2 = "0.5"

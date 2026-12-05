@@ -1,0 +1,209 @@
+# name: test/sql/xml/functions.test
+# description: XPath and the other XML scalar functions
+# group: [xml]
+
+require xml
+
+query IIII
+SELECT xpath('<a><b>1</b><b>2</b></a>', '//b'), xpath_string('<a><b>1</b><b>2</b></a>', '/a/b'), xpath_int('<a><b>1</b><b>2</b></a>', 'sum(//b)'), xpath_double('<a><b>1.5</b></a>', '/a/b * 2')
+----
+[1, 2]	1	3	3.0
+
+query IIII
+SELECT xpath_boolean('<a><b>1</b></a>', 'count(//b) = 1'), xpath_exists('<a/>', '//b'), xpath_count('<a><b/><b/></a>', '//b'), xpath_long('<a/>', '//b')
+----
+true	false	2	0
+
+# as in Spark, a value that is not a number is NaN, or 0 for the integer results
+query IIII
+SELECT xpath_int('<a>x</a>', '/a'), xpath_double('<a>x</a>', '/a'), xpath_float('<a>x</a>', '/a'), xpath_int('<a>1e30</a>', 'number(/a) * 1')
+----
+0	nan	nan	0
+
+# a number out of the range of an integer result is NULL
+query II
+SELECT xpath_int('<a>9999999999</a>', '/a'), xpath_short('<a>-99999</a>', '/a')
+----
+NULL	NULL
+
+# 2^63 is just out of range, -2^63 just in
+query II
+SELECT xpath_bigint('<a/>', '9223372036854775808'), xpath_bigint('<a/>', '-9223372036854775808')
+----
+NULL	-9223372036854775808
+
+query I
+SELECT xpath('<a x="1" y="2"/>', '/a/@*')
+----
+[1, 2]
+
+query I
+SELECT xml_extract('<a><b x="1">t</b><c/></a>', '/a/*')
+----
+['<b x="1">t</b>', <c/>]
+
+# the path is per row
+query I
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', p) FROM (VALUES ('/a/b'), ('/a/c'), (NULL)) t(p)
+----
+1
+2
+NULL
+
+statement error
+SELECT xpath('<a/>', '/a[')
+----
+invalid XPath expression
+
+statement error
+SELECT xpath('<a>', '/a')
+----
+not well-formed
+
+query IIII
+SELECT xml_valid('<a/>'), xml_valid('<a>'), xml_valid('text'), xml_valid(NULL)
+----
+true	false	false	NULL
+
+# The lexical rules that reading lets pass: legal characters, no < in attribute values, no -- in comments, no ]]> in
+# text, valid names, and an XML declaration only at the start
+query I
+SELECT list(xml_well_formed(x) ORDER BY i) FROM (VALUES (1, '<r a="<"/>'), (2, '<r><!-- a -- b --></r>'), (3, '<r>]]></r>'),
+    (4, '<r><''x/></r>'), (5, '<r><?xml version="1.0"?></r>'), (6, '<r>' || chr(1) || '</r>'), (7, '<r>' || chr(65534) || '</r>'),
+    (8, '<r><a 1x="1"/></r>')) t(i, x)
+----
+[false, false, false, false, false, false, false, false]
+
+query I
+SELECT list(xml_well_formed(x) ORDER BY i) FROM (VALUES (1, '<?xml version="1.0"?><r a="]]>" b=''-- x ]]> --''/>'), (2, '<r><!----><![CDATA[]]]]>]</r>'),
+    (3, '<r xml:lang="en" a.b-c="1" _d="2"><é/></r>'), (4, '<r>a]] ]]b &amp; x&gt;y</r>'), (5, '<r><?pi xml?><?xml-stylesheet x?></r>')) t(i, x)
+----
+[true, true, true, true, true]
+
+# the XML declaration: version 1.x, then an optional encoding and standalone yes or no
+query I
+SELECT list(xml_well_formed(x) ORDER BY i) FROM (VALUES (1, '<?xml version="2.0"?><r/>'), (2, '<?xml encoding="UTF-8"?><r/>'),
+    (3, '<?xml version="1.0" standalone="maybe"?><r/>'), (4, '<?XML version="1.0"?><r/>'), (5, '<?xml version="1.0" standalone="no" encoding="UTF-8"?><r/>'),
+    (6, '<?xml version=''1.1'' encoding=''ISO-8859-1'' standalone=''yes'' ?><r/>'), (7, chr(65279) || '<?xml version="1.0"?><r/>')) t(i, x)
+----
+[false, false, false, false, false, true, true]
+
+# a byte order mark before the document
+query II
+SELECT from_xml(chr(65279) || '<r><x>1</x></r>', 'x INT'), schema_of_xml(chr(65279) || '<r><x>1</x></r>')
+----
+{'x': 1}	STRUCT(x BIGINT)
+
+query I
+SELECT xml_to_json('<r a="1"><x>1</x><x>2</x><y>t</y></r>')
+----
+{"r":{"@a":"1","x":["1","2"],"y":"t"}}
+
+query I
+SELECT schema_of_xml('<r a="1"><x>1</x><x>2</x><y>t</y></r>')
+----
+STRUCT(_a BIGINT, x BIGINT[], y VARCHAR)
+
+query II
+SELECT xml_escape('a<"b">&'), xml_unescape('&lt;x&gt;&#65;')
+----
+a&lt;&quot;b&quot;&gt;&amp;	<x>A
+
+# A character XML 1.0 cannot represent is an error, as in to_xml
+statement error
+SELECT xml_escape('a' || chr(1))
+----
+U+0001, which XML 1.0 cannot represent
+
+query II
+SELECT from_xml('<r a="1"><x>1</x><x>2</x><y>t</y></r>', '_a INT, x INT[], y VARCHAR') v, typeof(v)
+----
+{'_a': 1, 'x': [1, 2], 'y': t}	STRUCT(_a INTEGER, x INTEGER[], y VARCHAR)
+
+# a document that does not fit the schema is NULL
+query I
+SELECT from_xml('<r><x>nope</x></r>', 'x INT')
+----
+NULL
+
+statement error
+SELECT from_xml('<r/>', 'x NOT_A_TYPE')
+----
+invalid schema
+
+query II
+SELECT to_xml({'_id': 1, 'name': 'x<y', 'tags': ['a', 'b'], 'nested': {'k': 2}}), to_xml({'a': 1}, 'item')
+----
+<ROW id="1"><name>x&lt;y</name><tags>a</tags><tags>b</tags><nested><k>2</k></nested></ROW>	<item><a>1</a></item>
+
+# to_xml and from_xml round trip
+query I
+SELECT from_xml(to_xml({'_id': 7, 'name': 'n', 'v': [1.5, 2.5]}), '_id INT, name VARCHAR, v DOUBLE[]')
+----
+{'_id': 7, 'name': n, 'v': [1.5, 2.5]}
+
+# Expressions and documents nested too deeply for recursion are errors, not crashes
+statement error
+SELECT xpath_string('<a/>', repeat('(', 1000) || '1' || repeat(')', 1000))
+----
+nests more than 128 deep
+
+statement error
+SELECT xpath_string('<a/>', repeat('-', 1000) || '1')
+----
+nests more than 128 deep
+
+statement error
+SELECT xpath_string('<a/>', repeat('1+', 5000) || '1')
+----
+too long
+
+statement error
+SELECT xml_to_json(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000))
+----
+nested too deeply
+
+query I
+SELECT xpath_count(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000), '//a')
+----
+100000
+
+# Only XML whitespace is trimmed: a no-break or line separator space is text
+query I
+SELECT xml_to_json('<r><b>&#x2028;</b><c>&#xA0;y&#xA0;</c><d> z </d></r>') = '{"r":{"b":"' || chr(8232) || '","c":"' || chr(160) || 'y' || chr(160) || '","d":"z"}}'
+----
+true
+
+# a list of fields whose first name starts with STRUCT, and a type that is not a STRUCT
+query I
+SELECT from_xml('<r><structure>1</structure></r>', 'structure INT')
+----
+{'structure': 1}
+
+statement error
+SELECT from_xml('<r/>', 'INT[]')
+----
+the schema must be a STRUCT, VARIANT or JSON, not INTEGER[]
+
+# an extracted element carries the namespace declarations it inherits, so that it means the same on its own
+query II
+SELECT n, xpath_string(n, 'namespace-uri(/*)') FROM (SELECT unnest(xml_extract('<r xmlns="urn:d" xmlns:p="urn:p"><p:a><c/></p:a><q xmlns:p="urn:q"><p:z/></q></r>', '//*[local-name()="c" or local-name()="z"]')) AS n)
+----
+<c xmlns="urn:d" xmlns:p="urn:p"/>	urn:d
+<p:z xmlns:p="urn:q" xmlns="urn:d"/>	urn:q
+
+# a DOCTYPE before the root, with its entities
+query III
+SELECT from_xml('<?xml version="1.0"?><!-- c --><!DOCTYPE r [<!ENTITY e "5"><!ENTITY t "x&lt;y">]><r a="&t;"><x>&e;</x></r>', '_a VARCHAR, x INT'), from_xml('<!DOCTYPE r><r><x>1</x></r>', 'x INT'), from_xml('<!DOCTYPE r><!DOCTYPE r><r><x>1</x></r>', 'x INT')
+----
+{'_a': x<y, 'x': 5}	{'x': 1}	NULL
+
+query I
+SELECT schema_of_xml('<!DOCTYPE r [<!ENTITY e "5">]><r><x>&e;</x></r>')
+----
+STRUCT(x BIGINT)
+
+statement error
+SELECT schema_of_xml('<!DOCTYPE r [<!ENTITY e "&e;">]><r><x>&e;</x></r>')
+----
+entities are nested too deeply

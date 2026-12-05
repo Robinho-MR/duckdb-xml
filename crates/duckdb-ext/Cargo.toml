@@ -1,0 +1,8 @@
+[package]
+name = "duckdb-ext"
+version = "0.1.0"
+edition = "2021"
+description = "Safe Rust wrapper over DuckDB's unstable C extension API (v2), for loadable extensions"
+
+[dependencies]
+duckdb-capi-sys = { path = "../duckdb-capi-sys" }

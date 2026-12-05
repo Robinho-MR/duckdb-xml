@@ -1,0 +1,473 @@
+# name: test/sql/xml/read.test
+# description: read_xml schema inference, options and formats
+# group: [xml]
+
+require xml
+
+query IIIIIIIII
+FROM read_xml('data/xml/books.xml')
+----
+bk101	true	Gambardella, Matthew	XML Developer's Guide	Computer	44.95	2000-10-01	An in-depth look at creating applications with XML.	{'tag': [xml, programming]}
+bk102	false	Ralls, Kim	Midnight Rain	Fantasy	5.95	2000-12-16	A former architect battles corporate zombies & more.	{'tag': [fantasy]}
+bk103	NULL	Corets, Eva	Maeve <Ascendant>	Fantasy	5.0	2000-11-17	NULL	NULL
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('data/xml/books.xml'))
+----
+_id	VARCHAR
+_available	BOOLEAN
+author	VARCHAR
+title	VARCHAR
+genre	VARCHAR
+price	DOUBLE
+publish_date	DATE
+description	VARCHAR
+tags	STRUCT(tag VARCHAR[])
+
+# the replacement scan
+query I
+SELECT count(*) FROM 'data/xml/books.xml'
+----
+3
+
+# declared columns replace inference
+query III
+FROM read_xml('data/xml/books.xml', columns={'_id': 'VARCHAR', 'title': 'VARCHAR', 'price': 'DECIMAL(10,2)'})
+----
+bk101	XML Developer's Guide	44.95
+bk102	Midnight Rain	5.95
+bk103	Maeve <Ascendant>	5.00
+
+query I
+SELECT typeof(price) FROM read_xml('data/xml/books.xml', column_types={'price': 'DECIMAL(6,2)'}) LIMIT 1
+----
+DECIMAL(6,2)
+
+query I
+SELECT typeof(price) FROM read_xml('data/xml/books.xml', all_varchar=true) LIMIT 1
+----
+VARCHAR
+
+query I
+SELECT _VALUE FROM read_xml('data/xml/books.xml', row_tag='tag')
+----
+xml
+programming
+fantasy
+
+query II
+SELECT "@id", author FROM read_xml('data/xml/books.xml', attribute_prefix='@') LIMIT 1
+----
+bk101	Gambardella, Matthew
+
+query I
+SELECT count(*) FROM (DESCRIBE FROM read_xml('data/xml/books.xml', exclude_attributes=true)) WHERE column_name LIKE '\_%' ESCAPE '\'
+----
+0
+
+# encodings
+query II
+SELECT _id, author FROM read_xml('data/xml/books_latin1.xml') LIMIT 1
+----
+bk101	Gambardella, Matthew
+
+query I
+SELECT count(*) FROM read_xml('data/xml/books_utf16.xml')
+----
+3
+
+# characters of four UTF-8 bytes across small reads
+foreach parallel true false
+
+query II
+SELECT count(*), count(*) FILTER (a = file_row_number || '😀é' AND b._x = '😀' || file_row_number) FROM read_xml('data/xml/emoji_utf16.xml', columns := {'a': 'VARCHAR', 'b': 'STRUCT(_x VARCHAR)'}, file_row_number := true, buffer_size := 4096, parallel := ${parallel})
+----
+500	500
+
+endloop
+
+# compression, detected and declared
+foreach ext gz zst bz2
+
+query II
+SELECT _id, customer.address.city FROM read_xml('data/xml/nested.xml.${ext}')
+----
+1	Paris
+2	Rome
+
+endloop
+
+query I
+SELECT count(*) FROM read_xml('data/xml/nested.xml.gz', compression='gzip')
+----
+2
+
+# row tags as paths
+query II
+FROM read_xml('data/xml/nested.xml', row_tag='/orders/order/customer/address')
+----
+Paris	75001
+Rome	00100
+
+query II
+FROM read_xml('data/xml/nested.xml', row_tag='//price')
+----
+EUR	10.5
+EUR	3.0
+USD	1.25
+
+# CDATA, timestamps and lists of structs
+query IIII
+SELECT _id, _date, note, len(items.item) FROM read_xml('data/xml/nested.xml')
+----
+1	2024-01-05 10:00:00	Leave at <door>	2
+2	2024-01-06 11:30:00	NULL	1
+
+# namespaces
+query IIII
+SELECT id, title._type, "geo:lat", "geo:long" FROM read_xml('data/xml/namespaces.xml')
+----
+1	text	52.37	4.89
+2	html	40.71	-74.0
+
+query II
+SELECT lat, long FROM read_xml('data/xml/namespaces.xml', ignore_namespaces=true)
+----
+52.37	4.89
+40.71	-74.0
+
+# mixed content and declared entities
+query III
+FROM read_xml('data/xml/mixed.xml')
+----
+en	world	Hello  from ACME Corp
+nl	NULL	Hallo
+NULL	NULL	NULL
+
+# multiple files
+query II
+SELECT count(*), count(DISTINCT filename) FROM read_xml(['data/xml/books.xml', 'data/xml/books_latin1.xml'], filename=true)
+----
+6	2
+
+query I
+SELECT max(file_row_number) FROM read_xml('data/xml/books.xml')
+----
+2
+
+# an empty element of a STRUCT column is NULL, unless it has attributes
+statement ok
+COPY (SELECT '<rows><r><a><x>1</x></a></r><r><a/></r><r><a></a></r><r><a y="2"/></r></rows>') TO '__TEST_DIR__/empty_struct.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/empty_struct.xml')
+----
+{'x': 1, '_y': NULL}
+NULL
+NULL
+{'x': NULL, '_y': 2}
+
+# MAP columns read the attributes and child elements of an element by name
+statement ok
+COPY (SELECT '<rows><r id="1"><props a="x"><color>red</color><size>10</size></props><m><k1>1</k1><k2>2</k2></m></r><r id="2"><props/><m><k3>3</k3></m><n><a><x>1</x></a><b><x>2</x></b></n></r></rows>') TO '__TEST_DIR__/map.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query IIII
+FROM read_xml('__TEST_DIR__/map.xml', columns={'_id': 'INT', 'props': 'MAP(VARCHAR, VARCHAR)', 'm': 'MAP(VARCHAR, INT)', 'n': 'MAP(VARCHAR, STRUCT(x INT))'})
+----
+1	{_a=x, color=red, size=10}	{k1=1, k2=2}	NULL
+2	NULL	{k3=3}	{a={'x': 1}, b={'x': 2}}
+
+query II
+SELECT m['k3'], props['color'] FROM read_xml('__TEST_DIR__/map.xml', columns={'props': 'MAP(VARCHAR, VARCHAR)', 'm': 'MAP(VARCHAR, INT)'})
+----
+NULL	red
+3	NULL
+
+statement error
+FROM read_xml('__TEST_DIR__/map.xml', columns={'m': 'MAP(INT[], INT)'})
+----
+cannot be nested
+
+# MAP keys are unique: the first occurrence wins, and a LIST value collects the repeats next to it
+query I
+SELECT from_xml('<r><m a="9"><a>1</a><b>3</b><a>2</a></m></r>', 'm MAP(VARCHAR, BIGINT)')
+----
+{'m': {_a=9, a=1, b=3}}
+
+query I
+SELECT from_xml('<r><m><a>1</a><a>2</a><b/><c><i>5</i><i>6</i></c><a>7</a></m></r>', 'm MAP(VARCHAR, BIGINT[])')
+----
+{'m': {a=[1, 2], b=[NULL], c=[5, 6]}}
+
+query I
+SELECT from_xml('<r><m><a><x>1</x></a><a><x>2</x></a></m></r>', 'm MAP(VARCHAR, STRUCT(x INT)[])')
+----
+{'m': {a=[{'x': 1}, {'x': 2}]}}
+
+statement ok
+COPY (SELECT i, MAP {'k': [i, i + 1], 'e': []} AS m FROM range(2) t(i)) TO '__TEST_DIR__/map_list.xml' (FORMAT xml)
+
+query II
+FROM read_xml('__TEST_DIR__/map_list.xml', columns={'i': 'BIGINT', 'm': 'MAP(VARCHAR, BIGINT[])'})
+----
+0	{k=[0, 1]}
+1	{k=[1, 2]}
+
+# a wildcard column collects the child elements no other column reads, as XML (Spark's wildcardColName)
+statement ok
+COPY (SELECT '<rows><r id="1"><a>1</a><b>x</b><extra k="v">e1</extra><more/></r><r id="2"><a>2</a><b>y</b></r><r id="3"><a>3</a><s><other><n>5</n></other><y>1</y></s></r></rows>') TO '__TEST_DIR__/wildcard.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query III
+FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'_id': 'INT', 'a': 'INT', 'xs_any': 'VARCHAR'}, wildcard_column='xs_any')
+----
+1	1	<b>x</b><extra k="v">e1</extra><more/>
+2	2	<b>y</b>
+3	3	<s><other><n>5</n></other><y>1</y></s>
+
+# columns a query does not read are not collected either
+query I
+SELECT xs_any FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'a': 'INT', 'b': 'VARCHAR', 'xs_any': 'VARCHAR[]'}, wildcard_column='xs_any')
+----
+['<extra k="v">e1</extra>', <more/>]
+NULL
+[<s><other><n>5</n></other><y>1</y></s>]
+
+# also within STRUCTs; without a declared wildcard column, a VARCHAR one is added
+query II
+SELECT s, rest FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'a': 'INT', 's': 'STRUCT(y INT, rest VARCHAR)', 'b': 'VARCHAR', 'extra': 'VARCHAR', 'more': 'VARCHAR'}, wildcard_column='rest')
+----
+NULL	NULL
+NULL	NULL
+{'y': 1, 'rest': <other><n>5</n></other>}	NULL
+
+query I
+SELECT rest FROM read_xml('__TEST_DIR__/wildcard.xml', sample_size=1, wildcard_column='rest')
+----
+NULL
+NULL
+<s><other><n>5</n></other><y>1</y></s>
+
+statement error
+FROM read_xml('__TEST_DIR__/wildcard.xml', columns={'a': 'INT', 'w': 'INT'}, wildcard_column='w')
+----
+must be a VARCHAR or VARCHAR[]
+
+# prefer_decimal infers DECIMAL for numbers with a fractional part (Spark's prefersDecimal)
+statement ok
+COPY (SELECT '<r><x><p>5.95</p><q>1</q><z>1.5</z></x><x><p>12345.25</p><q>2.25</q><z>1e3</z></x></r>') TO '__TEST_DIR__/decimal.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query III
+SELECT typeof(p), typeof(q), typeof(z) FROM read_xml('__TEST_DIR__/decimal.xml', prefer_decimal=true) LIMIT 1
+----
+DECIMAL(18,2)	DECIMAL(21,2)	DOUBLE
+
+query III
+FROM read_xml('__TEST_DIR__/decimal.xml', prefer_decimal=true)
+----
+5.95	1.00	1.5
+12345.25	2.25	1000.0
+
+# reading stops at the last field a query needs; what comes after is skipped, not read
+statement ok
+COPY (SELECT '<rows><r><a>1</a><a>2</a><s><x>3</x><y>4</y><x>5</x></s><t>t<u>6</u>v</t><a>7</a></r></rows>') TO '__TEST_DIR__/early.xml' (FORMAT csv, HEADER false, QUOTE '')
+
+query III
+SELECT a, s, t FROM read_xml('__TEST_DIR__/early.xml', columns={'a': 'INT', 's': 'STRUCT(x INT)', 't': 'STRUCT(u INT, _VALUE VARCHAR)'})
+----
+1	{'x': 3}	{'u': 6, '_VALUE': tv}
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/early.xml', columns={'a': 'INT[]', 's': 'VARCHAR'})
+----
+[1, 2, 7]
+
+# Names that differ in case only are one column or field, named as first seen: DuckDB's names are case-insensitive
+query II
+SELECT s, list FROM read_xml('data/xml/case.xml')
+----
+{'_attr1': 1, '_VALUE': 1}	[{'_attr2': 2, '_VALUE': 2}, {'_attr2': 3, '_VALUE': 3}, {'_attr2': 4, '_VALUE': 4}]
+{'_attr1': 5, '_VALUE': 5}	NULL
+
+# text converts to integers as DuckDB casts it, rounding a fraction half away from zero
+query IIIIII
+SELECT from_xml('<r><i>1.5</i></r>', 'i INT').i, from_xml('<r><i>-2.5</i></r>', 'i BIGINT').i, from_xml('<r><i>0.4</i></r>', 'i SMALLINT').i, from_xml('<r><i>1.5e0</i></r>', 'i INT').i, from_xml('<r><i>12345678901234567.5</i></r>', 'i BIGINT').i, from_xml('<r><i>1.x</i></r>', 'i INT').i
+----
+2	-3	0	2	12345678901234568	NULL
+
+# TIMESTAMP_NS keeps the nanoseconds
+query I
+SELECT from_xml('<r><t>2024-01-01 10:00:00.1234567</t><u>1969-12-31T23:59:59.999999999Z</u></r>', 't TIMESTAMP_NS, u TIMESTAMP_NS')
+----
+{'t': '2024-01-01 10:00:00.1234567', 'u': '1969-12-31 23:59:59.999999999'}
+
+# A child element named like an attribute column, as inference reads it, fills that column
+query II
+SELECT schema_of_xml('<r><_id>1</_id></r>'), from_xml('<r><_id>1</_id></r>', '_id INT')
+----
+STRUCT(_id BIGINT)	{'_id': 1}
+
+statement ok
+COPY (SELECT [1, 2] AS _id, {'x': 1} AS _s) TO '__TEST_DIR__/prefixed_nested.xml' (FORMAT xml)
+
+query II
+FROM read_xml('__TEST_DIR__/prefixed_nested.xml')
+----
+[1, 2]	{'x': 1}
+
+# Fractions beyond microseconds round as DuckDB's casts do; an XML Schema date may carry a timezone
+query IIII
+SELECT s, s.a = '2020-01-01 10:00:00.9999999'::TIMESTAMP, s.b = '10:00:00.9999995'::TIME, s.d = '2020-01-01 10:00:00.1234565'::TIMESTAMP_NS
+FROM (SELECT from_xml('<r><a>2020-01-01 10:00:00.9999999</a><b>10:00:00.9999995</b><c>2020-01-01 10:00:00.1234567891</c><d>2020-01-01T10:00:00.1234565</d></r>', 'a TIMESTAMP, b TIME, c TIMESTAMP_NS, d TIMESTAMP_NS') s)
+----
+{'a': '2020-01-01 10:00:01', 'b': '10:00:01', 'c': '2020-01-01 10:00:00.123456789', 'd': '2020-01-01 10:00:00.1234565'}	true	true	true
+
+query II
+SELECT from_xml('<r><a>2020-01-01Z</a><b>2020-01-01-05:00</b><c>2020-01-01+14:00</c></r>', 'a DATE, b DATE, c DATE'), schema_of_xml('<r><a>2020-01-01Z</a></r>')
+----
+{'a': 2020-01-01, 'b': 2020-01-01, 'c': 2020-01-01}	STRUCT(a DATE)
+
+# Text and attributes read into a MAP with LIST values, and into a list of lists, are complete items
+query IIII
+SELECT from_xml('<r x="1"/>', '_x MAP(VARCHAR, INT[])'), from_xml('<r><m k="1">5<a>2</a><a>3</a></m></r>', 'm MAP(VARCHAR, INT[])'),
+    from_xml('<r x="1"/>', '_x INT[][]'), from_xml('<r><m k="1"/><m>4</m></r>', 'm MAP(VARCHAR, INT[][])[]')
+----
+{'_x': {_VALUE=[1]}}	{'m': {_k=[1], a=[2, 3], _VALUE=[5]}}	{'_x': [[1]]}	{'m': [{_k=[[1]]}, {_VALUE=[[4]]}]}
+
+# text in the element of a nested list is one item, as for a plain list
+statement ok
+COPY (SELECT '<rows><row><a>2</a><a><item>1</item><item>3</item></a><a> </a></row></rows>' AS x) TO '__TEST_DIR__/nested_list_text.xml' (FORMAT csv, header false, quote '')
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/nested_list_text.xml', row_tag='row', columns={'a': 'INT[][]'})
+----
+[[2], [1, 3], []]
+
+query I
+SELECT from_xml('<r><a>2</a><a><![CDATA[7]]></a></r>', 'a INT[][]')
+----
+{'a': [[2], [7]]}
+
+# without an attribute prefix, an attribute and a child element of the same name infer a list of both
+statement ok
+COPY (SELECT '<rows><row a="1"><a>2</a><b c="3"><c>4</c></b></row><row a="5"/></rows>' AS x) TO '__TEST_DIR__/attribute_element.xml' (FORMAT csv, header false, quote '')
+
+query II
+FROM read_xml('__TEST_DIR__/attribute_element.xml', attribute_prefix='')
+----
+[1, 2]	{'c': [3, 4]}
+[5]	NULL
+
+# namespace declarations are not attributes, also when namespaces are kept
+statement ok
+COPY (SELECT '<rows xmlns="urn:d"><row id="2"><a>3</a><q:b xmlns:q="urn:q">4</q:b></row></rows>' AS x) TO '__TEST_DIR__/namespace_declarations.xml' (FORMAT csv, header false, quote '')
+
+query III
+FROM read_xml('__TEST_DIR__/namespace_declarations.xml')
+----
+2	3	4
+
+# with trim_whitespace = false, whitespace-only text is the value of an element without children, as of one without
+# attributes; between child elements it is layout
+statement ok
+COPY (SELECT '  ' AS _VALUE, 1 AS _a) TO '__TEST_DIR__/ws_value.xml' (FORMAT xml, pretty false, declaration false)
+
+query II
+SELECT _a, '[' || _VALUE || ']' FROM read_xml('__TEST_DIR__/ws_value.xml', trim_whitespace=false)
+----
+1	[  ]
+
+query II
+SELECT _a, '[' || _VALUE || ']' FROM read_xml('__TEST_DIR__/ws_value.xml', trim_whitespace=false, columns={'_a': 'INT', '_VALUE': 'VARCHAR'})
+----
+1	[  ]
+
+statement ok
+COPY (SELECT '<R><r><s k="1">  </s><t k="2"> <u>x</u> </t></r></R>' AS c) TO '__TEST_DIR__/ws_struct.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT s, t FROM read_xml('__TEST_DIR__/ws_struct.xml', row_tag='r', trim_whitespace=false)
+----
+{'_k': 1, '_VALUE': '  '}	{'_k': 2, 'u': x}
+
+# a TIMESTAMP_NS keeps its nanoseconds with an offset too
+query I
+SELECT from_xml('<r><a>2020-01-01T00:00:00.123456789+01:00</a><b>2020-01-01T00:00:00.123456789</b></r>', 'a TIMESTAMP_NS, b TIMESTAMP_NS')
+----
+{'a': '2019-12-31 23:00:00.123456789', 'b': '2020-01-01 00:00:00.123456789'}
+
+# TIMESTAMP_S and TIMESTAMP_MS round half away from zero, as DuckDB casts; a DATE is the date written in a timestamp
+query I
+SELECT from_xml('<r><s>2020-01-01 00:00:00.5</s><n>1969-12-31 23:59:59.5</n><m>2020-01-01 00:00:00.0005</m><d>2020-01-01 23:00:00-05:00</d><e>2020-01-01 23:59:59.9999999</e></r>', 's TIMESTAMP_S, n TIMESTAMP_S, m TIMESTAMP_MS, d DATE, e DATE')
+----
+{'s': '2020-01-01 00:00:01', 'n': '1969-12-31 23:59:59', 'm': '2020-01-01 00:00:00.001', 'd': 2020-01-01, 'e': 2020-01-01}
+
+# An attribute whose prefixed name is the value tag fills the value column of an element without text
+statement ok
+COPY (SELECT '<r><row id="1">t<id>2</id></row><row id="3"/></r>' AS c) TO '__TEST_DIR__/value_attribute.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT * FROM read_xml('__TEST_DIR__/value_attribute.xml', row_tag='row', value_tag='_id')
+----
+t	2
+3	NULL
+
+# Seconds go up to 59, as in DuckDB's casts; 24:00:00 is the end of the day
+query IIII
+SELECT from_xml('<r><a>23:59:60</a></r>', 'a TIME'), from_xml('<r><a>2020-01-01 23:59:60</a></r>', 'a TIMESTAMP'), from_xml('<r><a>24:00:00</a></r>', 'a TIME'), schema_of_xml('<r><a>23:59:60</a></r>')
+----
+NULL	NULL	{'a': '24:00:00'}	STRUCT(a VARCHAR)
+
+# A timestamp past DuckDB's range is NULL, not infinity or a wrapped-around value
+query IIII
+SELECT from_xml('<r><a>294247-01-10 04:00:54.775806</a></r>', 'a TIMESTAMP'), from_xml('<r><a>294247-01-10 04:00:54.775807</a></r>', 'a TIMESTAMP'), from_xml('<r><a>294247-01-10 04:00:54.775808</a></r>', 'a TIMESTAMP'), from_xml('<r><a>2262-04-11 23:47:16.854775807</a></r>', 'a TIMESTAMP_NS')
+----
+{'a': '294247-01-10 04:00:54.775806'}	NULL	NULL	NULL
+
+statement ok
+COPY (SELECT '<r><row><a>294247-01-10 04:00:54.775807</a></row><row><a>294247-01-10 04:00:54.775808</a></row><row><a>2020-01-01 23:59:60.000000</a></row><row><a>2020-01-01 00:00:00.000000</a></row></r>' AS c) TO '__TEST_DIR__/timestamp_range.xml' (FORMAT csv, header false, quote '')
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/timestamp_range.xml', row_tag='row', timestamp_format='%Y-%m-%d %H:%M:%S.%f', columns={'a': 'TIMESTAMP'}, ignore_errors=true)
+----
+2020-01-01 00:00:00
+
+# TIMESTAMP_S and TIMESTAMP_MS that round past the range are NULL
+query IIII
+SELECT from_xml('<r><a>294247-01-10 04:00:54.7755</a></r>', 'a TIMESTAMP_MS'), from_xml('<r><a>294247-01-10 04:00:54.7755</a></r>', 'a TIMESTAMP_S'), from_xml('<r><a>294247-01-10 04:00:54.775</a></r>', 'a TIMESTAMP_MS'), from_xml('<r><a>294247-01-10 04:00:54.4</a></r>', 'a TIMESTAMP_S')
+----
+NULL	NULL	{'a': '294247-01-10 04:00:54.775'}	{'a': '294247-01-10 04:00:54'}
+
+# The wildcard and corrupt record columns must not take over a field of the records
+statement ok
+COPY (SELECT '<r><row a="1">x<b>t</b></row></r>' AS c) TO '__TEST_DIR__/taken.xml' (FORMAT csv, header false, quote '')
+
+statement error
+SELECT * FROM read_xml('__TEST_DIR__/taken.xml', row_tag='row', corrupt_record_column='b')
+----
+the records have a field "b", which corrupt_record_column would hide
+
+statement error
+SELECT * FROM read_xml('__TEST_DIR__/taken.xml', row_tag='row', wildcard_column='_VALUE')
+----
+the records have a field "_VALUE", which wildcard_column would hide
+
+query III
+SELECT * FROM read_xml('__TEST_DIR__/taken.xml', row_tag='row', columns={'_a': 'INT', '_VALUE': 'VARCHAR', 'b': 'VARCHAR'}, corrupt_record_column='b')
+----
+1	x	NULL
+
+# attributes named alike but for case are one column, a list of their values
+statement ok
+COPY (SELECT '<r><ROW a="1" A="x" b="2"/><ROW a="5"/></r>' AS c) TO '__TEST_DIR__/case_attributes.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT _a, _b FROM read_xml('__TEST_DIR__/case_attributes.xml')
+----
+[1, x]	2
+[5]	NULL
+
+query I
+SELECT _a FROM read_xml('__TEST_DIR__/case_attributes.xml', columns := {'_a': 'VARCHAR'})
+----
+1
+5

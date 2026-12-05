@@ -1,0 +1,145 @@
+# name: test/sql/xml/xmltable.test
+# description: xml_table, SQL/XML's XMLTABLE: rows and columns given by XPath expressions
+# group: [xml]
+
+require xml
+
+statement ok
+CREATE TABLE docs AS SELECT 1 AS k, '<catalog><book id="1" lang="en"><title>Rain</title><price>5.95</price><tag>a</tag><tag>b</tag><author><first>Ann</first><last>Lee</last></author></book><book id="2"><title>Sun &amp; Moon</title><price/></book></catalog>' AS doc
+UNION ALL SELECT 2, '<catalog/>'
+UNION ALL SELECT 3, NULL
+
+# Attributes, child elements, a DEFAULT, a list, a struct, an expression, and the ordinality
+query IIIIIIIIII
+SELECT k, unnest(xml_table(doc, '/catalog/book', 'n FOR ORDINALITY, id INTEGER PATH ''@id'', lang VARCHAR PATH ''@lang'' DEFAULT ''xx'', title VARCHAR, price DECIMAL(10,2), tags VARCHAR[] PATH ''tag'', author STRUCT(first VARCHAR, last VARCHAR), ntags INTEGER PATH ''count(tag)'''), recursive := true)
+FROM docs ORDER BY ALL
+----
+1	1	1	en	Rain	5.95	[a, b]	Ann	Lee	2
+1	2	2	xx	Sun & Moon	NULL	NULL	NULL	NULL	0
+
+# No rows is an empty list, a NULL document NULL
+query II
+SELECT k, xml_table(doc, '/catalog/book', 'id INTEGER PATH ''@id''') FROM docs ORDER BY k
+----
+1	[{'id': 1}, {'id': 2}]
+2	[]
+3	NULL
+
+query I
+SELECT typeof(xml_table(doc, '//book', 'id INT PATH ''@id'', "a b" VARCHAR PATH ''title'', d DATE')) FROM docs LIMIT 1
+----
+STRUCT(id INTEGER, "a b" VARCHAR, d DATE)[]
+
+# Rows can be attributes; '.' is the row itself
+query I
+SELECT xml_table('<r><x v="1"/><x v="2"/></r>', '//@v', 'v INTEGER PATH ''.''')
+----
+[{'v': 1}, {'v': 2}]
+
+# A STRUCT column reads the element as from_xml does; a list of them, each element
+query I
+SELECT xml_table('<r><p id="7"><q>1</q><q>2</q></p><p id="8"/></r>', '/r', 'ps STRUCT(_id INTEGER, q INTEGER[])[] PATH ''p''')
+----
+[{'ps': [{'_id': 7, 'q': [1, 2]}, {'_id': 8, 'q': NULL}]}]
+
+# Empty text is NULL, but for VARCHAR
+query I
+SELECT xml_table('<r><a></a></r>', '/r', 'a VARCHAR, b INTEGER PATH ''a''')
+----
+[{'a': '', 'b': NULL}]
+
+# Namespaced names, as written
+query I
+SELECT xml_table('<f xmlns:m="urn:m"><m:e m:k="1">x</m:e></f>', '/f/m:e', 'k INTEGER PATH ''@m:k'', v VARCHAR PATH ''.''')
+----
+[{'k': 1, 'v': x}]
+
+statement error
+SELECT xml_table(doc, '//book', 'tag VARCHAR') FROM docs
+----
+selects 2 nodes, more than one: give the column a LIST type
+
+statement error
+SELECT xml_table(doc, '//book', 'id INT PATH ''title''') FROM docs
+----
+could not convert 'Rain' of column id to INTEGER
+
+statement error
+SELECT xml_table('<a', '/a', 'id INT')
+----
+the XML is not well-formed
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id')
+----
+column id needs a type
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT PATH ''@id'' PATH ''x''')
+----
+column id has two PATH clauses
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT, ID VARCHAR')
+----
+column ID is defined twice
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT PATH ''[''')
+----
+invalid XPath expression '['
+
+statement error
+SELECT xml_table('<a/>', 'count(/a)', 'id INT')
+----
+the row expression must select nodes
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT PATH ''x'' NOT NULL')
+----
+NULL is not allowed in column id
+
+statement error
+SELECT xml_table('<a><id/></a>', '/a', 'id INT NOT NULL')
+----
+NULL is not allowed in column id
+
+statement error
+SELECT xml_table('<a/>', '/a', 's STRUCT(x INT) not null')
+----
+NULL is not allowed in column s
+
+query I
+SELECT xml_table('<a><id>1</id></a>', '/a', 'id INT NOT NULL, x INT PATH ''x'' NULL, y INT NOT NULL DEFAULT ''2'', z VARCHAR PATH ''id''NOT NULL')
+----
+[{'id': 1, 'x': NULL, 'y': 2, 'z': 1}]
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT NOT NULL NULL')
+----
+column id has two NULL or NOT NULL clauses
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT NOT')
+----
+unexpected 'NOT' after column id
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT NULLX')
+----
+<REGEX>:.*column id.*
+
+statement error
+SELECT xml_table('<a/>', '/a', 's STRUCT(x INT) DEFAULT ''1''')
+----
+DEFAULT is only supported for columns of primitive types
+
+statement error
+SELECT xml_table('<a/>', '/a', 'id INT PATH ''x')
+----
+unterminated quote
+
+statement error
+SELECT xml_table(doc, k::VARCHAR, 'id INT') FROM docs
+----
+the row expression must be a constant VARCHAR

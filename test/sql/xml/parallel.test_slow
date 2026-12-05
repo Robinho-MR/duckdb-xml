@@ -1,0 +1,271 @@
+# name: test/sql/xml/parallel.test_slow
+# description: threads splitting a file (or its decompressed stream) themselves agree with a sequential split
+# group: [xml]
+
+require xml
+
+statement ok
+SET threads=8
+
+# records with comments and CDATA sections holding the row tag, other elements among the records, and a footer
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE
+		WHEN i % 997 = 0 THEN '<!-- <row><a>bogus</a></row> --><row><a>' || i || '</a></row>'
+		WHEN i % 1499 = 0 THEN '<row><a>' || i || '</a><c><![CDATA[ <row><a>no</a></row> ]]></c></row>'
+		WHEN i % 3001 = 0 THEN repeat('<note><a>-1</a></note>', 200) || '<row><a>' || i || '</a></row>'
+		ELSE '<row><a>' || i || '</a></row>'
+	END FROM range(300000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '<footer><a>-2</a></footer></root>'
+) TO '__TEST_DIR__/tricky.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+foreach buffer_size 4096 65536 1000000
+
+query III
+SELECT count(*), count(a), sum(a) FROM read_xml('__TEST_DIR__/tricky.xml', columns={'a': 'BIGINT', 'c': 'VARCHAR'}, buffer_size=${buffer_size})
+----
+319801	319801	44999830198
+
+endloop
+
+query III
+SELECT count(*), count(a), sum(a) FROM read_xml('__TEST_DIR__/tricky.xml', columns={'a': 'BIGINT', 'c': 'VARCHAR'}, buffer_size=4096, parallel=false)
+----
+319801	319801	44999830198
+
+# compressed files are split the same way, by offsets of the decompressed stream
+statement ok
+COPY (FROM read_text('__TEST_DIR__/tricky.xml')) TO '__TEST_DIR__/tricky.xml.gz' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', COMPRESSION gzip)
+
+foreach file tricky.xml.gz
+
+foreach buffer_size 4096 65536 1000000
+
+query III
+SELECT count(*), count(a), sum(a) FROM read_xml('__TEST_DIR__/${file}', columns={'a': 'BIGINT', 'c': 'VARCHAR'}, buffer_size=${buffer_size})
+----
+319801	319801	44999830198
+
+endloop
+
+query I
+SELECT count(*) FROM (SELECT a, lag(a) OVER () AS prev FROM read_xml('__TEST_DIR__/${file}', columns={'a': 'BIGINT'}, row_tag='row', buffer_size=4096)) WHERE a < prev
+----
+0
+
+endloop
+
+# the records of the first buffer are all <note>s, and the ranges at the end hold none: every one of those is read
+# again from where the range before ended, which threads still running must not miss
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE
+		WHEN i < 1000 THEN '<note><a>-1</a></note>'
+		WHEN i < 200000 AND i % 10 = 0 THEN '<note><a>-1</a></note><row><a>' || i || '</a></row>'
+		ELSE '<row><a>' || i || '</a></row>'
+	END FROM range(220000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '<footer><a>-2</a></footer></root>'
+) TO '__TEST_DIR__/notes.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement ok
+COPY (FROM read_text('__TEST_DIR__/notes.xml')) TO '__TEST_DIR__/notes.xml.gz' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', COMPRESSION gzip)
+
+foreach file notes.xml notes.xml.gz
+
+loop i 0 5
+
+query II
+SELECT count(*), sum(a) FROM read_xml('__TEST_DIR__/${file}', columns={'a': 'BIGINT'}, buffer_size=4096)
+----
+239901	24199369598
+
+endloop
+
+endloop
+
+# bzip2 files of many streams (as the writer makes them, like pbzip2) are decoded in parallel
+statement ok
+COPY (SELECT i AS a, 'name ' || i AS b FROM range(300000) t(i)) TO '__TEST_DIR__/streams.xml.bz2' (FORMAT xml, batch_size 5000)
+
+foreach buffer_size 4096 1000000
+
+query III
+SELECT count(*), sum(a), count(DISTINCT b) FROM read_xml('__TEST_DIR__/streams.xml.bz2', buffer_size=${buffer_size})
+----
+300000	44999850000	300000
+
+query I
+SELECT count(*) FROM (SELECT a, lag(a) OVER () AS prev FROM read_xml('__TEST_DIR__/streams.xml.bz2', buffer_size=${buffer_size}, parallel=false)) WHERE a < prev
+----
+0
+
+endloop
+
+# insertion order is kept
+query I
+SELECT count(*) FROM (SELECT a, lag(a) OVER () AS prev FROM read_xml('__TEST_DIR__/tricky.xml', columns={'a': 'BIGINT'}, row_tag='row', buffer_size=4096)) WHERE a < prev
+----
+0
+
+# nested elements of the row tag cannot be told apart from the bytes: an error, never wrong rows
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i > 50000 AND i % 500 = 0 THEN '<row><a>' || i || '</a><row><a>0</a></row></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/nested_rows.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement error
+SELECT count(*) FROM read_xml('__TEST_DIR__/nested_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096)
+----
+could not be split in parallel
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/nested_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, parallel=false)
+----
+200000
+
+# also when a record read from inside another one does not convert: the split is what is wrong
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i > 50000 AND i % 500 = 0 THEN '<row><a>' || i || '</a><p>' || repeat('x', 5000) || '</p><row><a>inner</a></row></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/nested_text.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+foreach buffer_size 4096 65536
+
+statement error
+SELECT count(a) FROM read_xml('__TEST_DIR__/nested_text.xml', columns={'a': 'BIGINT'}, buffer_size=${buffer_size})
+----
+could not be split in parallel
+
+endloop
+
+# records that are malformed or do not convert, in ranges split in parallel
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i % 1000 = 7 THEN '<row><a>' || i || '</b></row>' WHEN i % 1000 = 9 THEN '<row><a>bad' || i || '</a></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/bad_rows.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+foreach parallel true false
+
+query III
+SELECT count(*), count(a), count(bad) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, corrupt_record_column='bad', parallel=${parallel})
+----
+200000	199600	400
+
+query II
+SELECT count(*), sum(a) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, ignore_errors=true, parallel=${parallel})
+----
+199600	19960096800
+
+statement error
+SELECT count(*) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, parallel=${parallel})
+----
+end tag </b> does not match <a>
+
+endloop
+
+# file row numbers in parallel: each range is numbered once the ranges before it are, from where their records end,
+# so they are exact even where the row tag appears inside comments, CDATA sections or other records
+foreach file tricky.xml notes.xml.gz nested_rows.xml streams.xml.bz2
+
+foreach buffer_size 4096 65536
+
+query I
+SELECT max(file_row_number) + 1 = count(*) AND count(*) > 100000
+FROM read_xml_objects('__TEST_DIR__/${file}', file_row_number=true, buffer_size=${buffer_size})
+----
+true
+
+query I
+SELECT count(*) FROM (
+	FROM read_xml_objects('__TEST_DIR__/${file}', file_row_number=true, buffer_size=${buffer_size})
+	EXCEPT
+	FROM read_xml_objects('__TEST_DIR__/${file}', file_row_number=true, parallel=false)
+)
+----
+0
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/bad_rows.xml', columns={'a': 'BIGINT'}, buffer_size=4096, ignore_errors=true, file_row_number=true)
+WHERE a = file_row_number
+----
+199600
+
+# Inference over the whole file runs on several threads, with the result of a sequential one: fields in the order
+# they first appear, wherever that is
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT '<row a="' || i || '">' || CASE WHEN i = 150000 THEN '<late>x</late>' ELSE '' END || CASE WHEN i % 3 = 0 THEN '<b>' || i || '.5</b>' ELSE '' END || '<c>' || i || '</c>' || CASE WHEN i = 199999 THEN '<c>2</c><z k="1"/>' ELSE '' END || '</row>' FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/infer.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement ok
+SET threads=8
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('__TEST_DIR__/infer.xml', sample_size=-1, buffer_size=4096))
+----
+_a	BIGINT
+b	DOUBLE
+c	BIGINT[]
+late	VARCHAR
+z	STRUCT(_k BIGINT)
+
+statement ok
+SET threads=1
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('__TEST_DIR__/infer.xml', sample_size=-1, buffer_size=4096))
+----
+_a	BIGINT
+b	DOUBLE
+c	BIGINT[]
+late	VARCHAR
+z	STRUCT(_k BIGINT)
+
+statement ok
+SET threads=8
+
+# A record that is not well-formed is reported, or skipped
+statement ok
+COPY (
+	SELECT '<root>' AS line
+	UNION ALL
+	(SELECT CASE WHEN i = 180000 THEN '<row><a x="1></a></row>' ELSE '<row><a>' || i || '</a></row>' END FROM range(200000) t(i) ORDER BY i)
+	UNION ALL
+	SELECT '</root>'
+) TO '__TEST_DIR__/infer_bad.xml' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\t', PRESERVE_ORDER true)
+
+statement error
+DESCRIBE FROM read_xml('__TEST_DIR__/infer_bad.xml', sample_size=-1, buffer_size=4096)
+----
+is not well-formed
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('__TEST_DIR__/infer_bad.xml', sample_size=-1, buffer_size=4096, ignore_errors=true))
+----
+a	BIGINT

@@ -1,0 +1,211 @@
+# name: test/sql/xml/xsd.test
+# description: Columns from an XML Schema: read_xml's xsd option and schema_of_xsd
+# group: [xml]
+
+require xml
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd'))
+----
+_id	VARCHAR
+_available	BOOLEAN
+author	VARCHAR
+title	VARCHAR
+genre	VARCHAR
+price	DECIMAL(8,2)
+publish_date	DATE
+description	VARCHAR
+tags	STRUCT(tag VARCHAR[])
+
+query IIIII
+SELECT _id, _available, price, publish_date, tags FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd')
+----
+bk101	true	44.95	2000-10-01	{'tag': [xml, programming]}
+bk102	false	5.95	2000-12-16	{'tag': [fantasy]}
+bk103	NULL	5.00	2000-11-17	NULL
+
+# The row tag names the declaration; column_types overrides a declared type
+query II
+SELECT typeof(price), typeof(_id) FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', row_tag='book', column_types={price: 'DOUBLE'}) LIMIT 1
+----
+DOUBLE	VARCHAR
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', row_tag='nope')
+----
+the XSD declares no element <nope>
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', column_types={nope: 'INT'})
+----
+which the xsd does not declare
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xml')
+----
+not <xs:schema>
+
+statement error
+FROM read_xml('data/xml/books.xml', xsd='data/xml/books.xsd', columns={a: 'INT'})
+----
+xsd cannot be combined
+
+query I
+SELECT schema_of_xsd(content, 'book') FROM read_text('data/xml/books.xsd')
+----
+STRUCT("_id" VARCHAR, "_available" BOOLEAN, "author" VARCHAR, "title" VARCHAR, "genre" VARCHAR, "price" DECIMAL(8,2), "publish_date" DATE, "description" VARCHAR, "tags" STRUCT("tag" VARCHAR[]))
+
+# Named and inline types, references, groups, extensions, repeated particles and recursion
+query I
+SELECT schema_of_xsd('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="rows"><xs:complexType><xs:sequence><xs:element name="row" type="Derived" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element>
+  <xs:complexType name="Base"><xs:sequence><xs:element name="a" type="xs:long"/><xs:element ref="n"/></xs:sequence><xs:attribute name="k" type="xs:string"/></xs:complexType>
+  <xs:complexType name="Derived"><xs:complexContent><xs:extension base="Base">
+    <xs:choice maxOccurs="unbounded"><xs:element name="b" type="xs:double"/><xs:group ref="G"/></xs:choice>
+    <xs:attributeGroup ref="AG"/>
+  </xs:extension></xs:complexContent></xs:complexType>
+  <xs:element name="n"><xs:complexType><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="unit"/></xs:extension></xs:simpleContent></xs:complexType></xs:element>
+  <xs:group name="G"><xs:sequence><xs:element name="c" type="xs:boolean"/><xs:element name="self" type="Derived"/></xs:sequence></xs:group>
+  <xs:attributeGroup name="AG"><xs:attribute name="when" type="xs:dateTime"/></xs:attributeGroup>
+</xs:schema>')
+----
+STRUCT("_k" VARCHAR, "a" BIGINT, "n" STRUCT("_unit" VARCHAR, "_VALUE" INTEGER), "_when" TIMESTAMP, "b" DOUBLE[], "c" BOOLEAN[], "self" VARCHAR[])
+
+statement error
+SELECT schema_of_xsd('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="a"/><xs:element name="b"/></xs:schema>')
+----
+several global elements
+
+statement error
+SELECT schema_of_xsd('<xs:schema xmlns:xs="x"><xs:element name="r">' || repeat('<xs:complexType><xs:sequence><xs:element name="e">', 5000) || repeat('</xs:element></xs:sequence></xs:complexType>', 5000) || '</xs:element></xs:schema>', 'r')
+----
+nests declarations more than 128 deep
+
+# the text of a complex type with mixed content is the value tag column, as reading without a schema infers it
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="ROWS"><xs:complexType><xs:sequence><xs:element name="ROW" maxOccurs="unbounded"><xs:complexType mixed="true"><xs:sequence><xs:element name="b" type="xs:string" minOccurs="0"/></xs:sequence><xs:attribute name="id" type="xs:int"/></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/mixed.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<ROWS><ROW id="1">Hello <b>world</b></ROW><ROW id="2">plain</ROW></ROWS>' AS c) TO '__TEST_DIR__/mixed.xml' (FORMAT csv, header false, quote '')
+
+query I
+SELECT schema_of_xsd(content, 'ROW') FROM read_text('__TEST_DIR__/mixed.xsd')
+----
+STRUCT("_id" INTEGER, "b" VARCHAR, "_VALUE" VARCHAR)
+
+query III
+FROM read_xml('__TEST_DIR__/mixed.xml', xsd='__TEST_DIR__/mixed.xsd')
+----
+1	world	Hello
+2	NULL	plain
+
+# a schema's includes, imports and redefines are read from their schemaLocation, relative to it, cycles once
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="inc_types.xsd"/><xs:element name="ROWS"><xs:complexType><xs:sequence><xs:element name="ROW" type="T" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/inc_main.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"><xsd:include schemaLocation="./inc_main.xsd"/><xsd:simpleType name="Money"><xsd:restriction base="xsd:decimal"><xsd:totalDigits value="9"/><xsd:fractionDigits value="2"/></xsd:restriction></xsd:simpleType><xsd:complexType name="T"><xsd:sequence><xsd:element name="a" type="xsd:int"/><xsd:element name="m" type="Money"/></xsd:sequence></xsd:complexType></xsd:schema>' AS c) TO '__TEST_DIR__/inc_types.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<ROWS><ROW><a>1</a><m>2.50</m></ROW><ROW><a>x</a><m>1</m></ROW></ROWS>' AS c) TO '__TEST_DIR__/inc.xml' (FORMAT csv, header false, quote '')
+
+query IIII
+SELECT typeof(a), typeof(m), a, m FROM read_xml('__TEST_DIR__/inc.xml', xsd='__TEST_DIR__/inc_main.xsd', ignore_errors=true)
+----
+INTEGER	DECIMAL(9,2)	1	2.50
+
+query II
+SELECT a, _corrupt_record FROM read_xml('__TEST_DIR__/inc.xml', row_validation_xsd='__TEST_DIR__/inc_main.xsd', mode='PERMISSIVE', columns={'a': 'VARCHAR', '_corrupt_record': 'VARCHAR'})
+----
+1	NULL
+NULL	<ROW><a>x</a><m>1</m></ROW>
+
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="missing.xsd"/></xs:schema>' AS c) TO '__TEST_DIR__/inc_missing.xsd' (FORMAT csv, header false, quote '')
+
+statement error
+FROM read_xml('__TEST_DIR__/inc.xml', xsd='__TEST_DIR__/inc_missing.xsd')
+----
+<REGEX>:.*the schema "missing.xsd" that .*inc_missing.xsd" names.*
+
+# a redefinition replaces the definition it redefines, and builds on the original
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:complexType name="T"><xs:sequence><xs:element name="a" type="xs:int"/></xs:sequence></xs:complexType></xs:schema>' AS c) TO '__TEST_DIR__/rd_base.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:redefine schemaLocation="rd_base.xsd"><xs:complexType name="T"><xs:complexContent><xs:extension base="T"><xs:sequence><xs:element name="b" type="xs:string"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType></xs:redefine><xs:element name="ROWS"><xs:complexType><xs:sequence><xs:element name="ROW" type="T" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/rd_main.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<ROWS><ROW><a>1</a><b>x</b></ROW></ROWS>' AS c) TO '__TEST_DIR__/rd.xml' (FORMAT csv, header false, quote '')
+
+query II
+FROM read_xml('__TEST_DIR__/rd.xml', xsd='__TEST_DIR__/rd_main.xsd', row_validation_xsd='__TEST_DIR__/rd_main.xsd', mode='FAILFAST')
+----
+1	x
+
+# An xs:all matches its members in any order, also past the children the exact matcher takes
+query I
+SELECT xml_validate('<row>' || string_agg('<e' || i || '>1</e' || i || '>', '' ORDER BY i DESC) || '</row>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="row"><xs:complexType><xs:all>' || string_agg('<xs:element name="e' || i || '" type="xs:int" minOccurs="0"/>', '') || '</xs:all></xs:complexType></xs:element></xs:schema>') FROM range(3000) t(i)
+----
+NULL
+
+# A wildcard takes the elements its namespace attribute allows, also past the children the exact matcher takes
+query III
+SELECT xml_validate('<row xmlns:o="urn:o"><o:x/><last/></row>', s), xml_validate('<row><x/><last/></row>', s), xml_validate('<row xmlns:o="urn:o">' || repeat('<o:x/>', 3000) || '<last/></row>', s)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="row"><xs:complexType><xs:sequence><xs:any namespace="##other" maxOccurs="unbounded" processContents="skip"/><xs:element name="last"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS s)
+----
+NULL	<row> has an unexpected child element <x>	NULL
+
+query II
+SELECT xml_validate('<t:row xmlns:t="urn:t"><t:x/><t:last/></t:row>', s), xml_validate('<t:row xmlns:t="urn:t" xmlns:o="urn:o"><o:x/><t:last/></t:row>', s)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" elementFormDefault="qualified"><xs:element name="row"><xs:complexType><xs:sequence><xs:any namespace="urn:o ##local" maxOccurs="unbounded" processContents="skip"/><xs:element name="last"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS s)
+----
+<t:row> has an unexpected child element <t:x>	NULL
+
+# A record lacks its ancestors' namespace declarations: a wildcard takes an element whose namespace it does not declare
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" elementFormDefault="qualified"><xs:element name="row"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/><xs:any namespace="##other" minOccurs="0" processContents="skip"/></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/wildcard_ns.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<r xmlns="urn:t" xmlns:o="urn:o"><row><a>1</a><o:x/></row><row><a>2</a><x xmlns=""/></row><row xmlns:o="urn:t"><a>3</a><o:x/></row></r>' AS c) TO '__TEST_DIR__/wildcard_ns.xml' (FORMAT csv, header false, quote '')
+
+query II
+SELECT a, bad IS NOT NULL FROM read_xml('__TEST_DIR__/wildcard_ns.xml', row_tag='row', row_validation_xsd='__TEST_DIR__/wildcard_ns.xsd', columns={'a': 'INT'}, corrupt_record_column='bad')
+----
+1	false
+NULL	true
+NULL	true
+
+# an element declared twice with different types holds the values of both
+query I
+SELECT schema_of_xsd('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>', 'r')
+----
+STRUCT("a" VARCHAR[])
+
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="rows"><xs:complexType><xs:sequence><xs:element name="r" maxOccurs="unbounded"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/twice.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<rows><r><a>1</a><a>x</a></r></rows>' AS c) TO '__TEST_DIR__/twice.xml' (FORMAT csv, header false, quote '')
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/twice.xml', row_tag := 'r', xsd := '__TEST_DIR__/twice.xsd')
+----
+[1, x]
+
+# range facets compare dates and times with timezones as instants
+query II
+SELECT xml_validate('<r>2020-01-01T01:00:00+02:00</r>', s), xml_validate('<r>2020-01-01T00:30:00-01:00</r>', s) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:dateTime"><xs:maxInclusive value="2020-01-01T00:00:00Z"/></xs:restriction></xs:simpleType></xs:element></xs:schema>' s)
+----
+NULL	the text of <r> "2020-01-01T00:30:00-01:00" is above the maximum 2020-01-01T00:00:00Z
+
+# NMTOKENS, IDREFS and ENTITIES are lists of names, at least one, and their length counts items
+query IIII
+SELECT xml_valid('<r></r>', s), xml_valid('<r>a,b</r>', s), xml_valid('<r> 1a  b </r>', s), xml_valid('<r>a b c</r>', s) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:NMTOKENS"><xs:maxLength value="2"/></xs:restriction></xs:simpleType></xs:element></xs:schema>' s)
+----
+false	false	true	false
+
+query II
+SELECT xml_valid('<r a="x y"/>', s), xml_valid('<r a="x 1y"/>', s) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:attribute name="a" type="xs:IDREFS"/></xs:complexType></xs:element></xs:schema>' s)
+----
+true	false

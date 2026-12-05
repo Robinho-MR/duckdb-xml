@@ -1,0 +1,16 @@
+<catalog>
+  <book id="1" lang="en">
+    <title>Rain &amp; Sun</title>
+    <price>5.95</price>
+    <tag>a</tag><tag>b</tag>
+    <author><first>Ann</first><last>Lee</last></author>
+    <note type="x">hello</note>
+    <empty/>
+  </book>
+  <book id="2">
+    <title>Two</title>
+    <price>7</price>
+    <tag>c</tag>
+    <flag>true</flag>
+  </book>
+</catalog>

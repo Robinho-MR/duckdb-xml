@@ -1,0 +1,6 @@
+<!DOCTYPE r [ <!ENTITY co "ACME Corp"> ]>
+<r>
+  <p lang="en">Hello <b>world</b> from &co;</p>
+  <p lang="nl">  Hallo  </p>
+  <p/>
+</r>

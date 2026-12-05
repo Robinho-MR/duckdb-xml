@@ -1,0 +1,12 @@
+<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.10/" version="0.10" xml:lang="en">
+  <siteinfo><sitename>Wikipedia</sitename></siteinfo>
+  <page>
+    <title>AccessibleComputing</title><ns>0</ns><id>10</id>
+    <redirect title="Computer accessibility" />
+    <revision><id>1002250816</id><timestamp>2021-01-23T15:15:01Z</timestamp><contributor><username>Elli</username><id>20842734</id></contributor><text bytes="111" xml:space="preserve">#REDIRECT [[Computer accessibility]]</text></revision>
+  </page>
+  <page>
+    <title>Anarchism</title><ns>0</ns><id>12</id>
+    <revision><id>1</id><timestamp>2021-01-23T15:15:01Z</timestamp><contributor><ip>1.2.3.4</ip></contributor><text bytes="5" xml:space="preserve">'''Anarchism''' &amp; more</text></revision>
+  </page>
+</mediawiki>

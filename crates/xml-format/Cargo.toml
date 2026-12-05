@@ -1,0 +1,9 @@
+[package]
+name = "xml-format"
+version = "0.1.0"
+edition = "2021"
+description = "XML tokenizing, schema inference, XPath and writing primitives, independent of DuckDB"
+
+[dependencies]
+memchr = "2"
+encoding_rs = "0.8"

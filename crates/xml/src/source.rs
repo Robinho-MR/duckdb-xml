@@ -152,6 +152,11 @@ pub fn open_stream(raw: FileReader, path: &str, compression: Compression, encodi
                 Detected::Other { encoding, bom }
             }
         }
+        _ if xml_format::encoding::is_utf32(&decoded.head) => {
+            return Err(Error::invalid_input(format!(
+                "XML: \"{path}\" is UTF-32, which is not supported; convert it to UTF-8 or UTF-16"
+            )))
+        }
         _ => detect(&decoded.head),
     };
     Ok(match detected {

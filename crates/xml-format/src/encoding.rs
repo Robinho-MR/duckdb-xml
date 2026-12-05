@@ -22,6 +22,11 @@ pub fn encoding_for_label(label: &str) -> Option<&'static Encoding> {
     Encoding::for_label(label.as_bytes())
 }
 
+/// Whether a document starts as UTF-32 does (a byte order mark, or `<` as four bytes), which is not read.
+pub fn is_utf32(prefix: &[u8]) -> bool {
+    [b"\xFF\xFE\0\0", b"\0\0\xFE\xFF", b"<\0\0\0", b"\0\0\0<"].iter().any(|start| prefix.starts_with(*start))
+}
+
 /// Detects the encoding from the first bytes of a document (a few hundred bytes are enough for the declaration).
 pub fn detect(prefix: &[u8]) -> Detected {
     if prefix.starts_with(b"\xEF\xBB\xBF") {
@@ -138,6 +143,7 @@ mod tests {
         assert_eq!(detect(b"<?xml version='1.0'?><a/>"), Detected::Utf8 { bom: false });
         assert_eq!(detect(b"\xEF\xBB\xBF<a/>"), Detected::Utf8 { bom: true });
         assert!(matches!(detect(b"\xFF\xFE<\0"), Detected::Other { bom: 2, .. }));
+        assert!(is_utf32(b"\xFF\xFE\0\0<\0\0\0") && is_utf32(b"\0\0\0<") && !is_utf32(b"\xFF\xFE<\0"));
         let latin = detect(b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>");
         assert!(matches!(latin, Detected::Other { encoding, bom: 0 } if encoding.name() == "windows-1252"));
     }

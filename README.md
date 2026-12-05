@@ -104,7 +104,7 @@ FROM read_xml('books.xml', single_variant_column = 'book');
 | `xsd` | | An XML Schema file to take the columns from, as Spark's `XSDToSchema` derives them (see below) |
 | `row_validation_xsd` | | An XML Schema file to validate the records against; invalid ones are bad records (see below) |
 | `single_variant_column` | | Read each record as one VARIANT column of this name, instead of inferring columns |
-| `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise |
+| `encoding` | detected | The encoding of the file (UTF-8, UTF-16, Latin-1, Shift_JIS, ...); detected from the byte order mark and the XML declaration otherwise; UTF-32 is not supported |
 | `compression` | `auto` | `none`, `gzip`, `zstd`, `bzip2`; detected from the file name and its first bytes otherwise |
 | `maximum_record_size` | 256 MiB | Bound of a record, at least 1024 bytes |
 | `buffer_size` | 4 MiB | Size of the reads, and of the pieces of a file the threads take |

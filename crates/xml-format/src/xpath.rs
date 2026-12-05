@@ -1344,6 +1344,15 @@ impl<'a> Eval<'a> {
         Ok(false)
     }
 
+    /// The first node of the following axis.
+    fn following_start(&self, node: XNode) -> u32 {
+        match node {
+            XNode::Node(id) => self.doc.subtree_end(id),
+            // The owner's children follow its attributes
+            XNode::Attribute(owner, _) => owner.0 + 1,
+        }
+    }
+
     fn eval_steps(&self, start: Vec<XNode>, steps: &'a [Step]) -> Result<Vec<XNode>, String> {
         let mut current = start;
         let mut next = Vec::new();
@@ -1373,6 +1382,18 @@ impl<'a> Eval<'a> {
             let mut push = |node: XNode| {
                 out.push(node);
                 false
+            };
+            // The following (preceding) nodes of the earliest (latest) context include those of all the others
+            let input = match step.axis {
+                Axis::Following => match input.iter().min_by_key(|&&n| self.following_start(n)) {
+                    Some(n) => std::slice::from_ref(n),
+                    None => input,
+                },
+                Axis::Preceding => match input.iter().max_by_key(|&&n| preceding_anchor(n)) {
+                    Some(n) => std::slice::from_ref(n),
+                    None => input,
+                },
+                _ => input,
             };
             for &node in input {
                 if skip_nested {
@@ -1596,20 +1617,12 @@ impl<'a> Eval<'a> {
                 }
             }
             Axis::Following => {
-                let start = match node {
-                    XNode::Node(id) => doc.subtree_end(id),
-                    // The owner's children follow its attributes
-                    XNode::Attribute(owner, _) => owner.0 + 1,
-                };
-                for i in start..doc.node_count() as u32 {
+                for i in self.following_start(node)..doc.node_count() as u32 {
                     visit!(NodeId(i));
                 }
             }
             Axis::Preceding => {
-                let anchor = match node {
-                    XNode::Node(id) => id.0,
-                    XNode::Attribute(owner, _) => owner.0,
-                };
+                let anchor = preceding_anchor(node);
                 // Nodes before the anchor whose subtree ends before it; the others are ancestors
                 for i in (1..anchor).rev() {
                     if doc.subtree_end(NodeId(i)) <= anchor {
@@ -1904,6 +1917,14 @@ impl<'a> Eval<'a> {
     }
 }
 
+/// The node the preceding axis looks back from.
+fn preceding_anchor(node: XNode) -> u32 {
+    match node {
+        XNode::Node(id) => id.0,
+        XNode::Attribute(owner, _) => owner.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2086,6 +2107,17 @@ mod tests {
         assert_eq!(names(&d, "//*//*"), "a,a1,a2,x,b,b1,b2,b3,c,c1");
         assert_eq!(names(&d, "//a/descendant-or-self::node()/descendant-or-self::*"), "a,a1,a2,x");
         assert_eq!(names(&d, "//a2/following::* | //a2/preceding::*"), "a1,b,b1,b2,b3,c,c1");
+    }
+
+    #[test]
+    fn following_and_preceding_of_many() {
+        let d = parse("<r><a x='1'><b/><c/></a><d><e/></d><f/></r>");
+        assert_eq!(names(&d, "(//b|//e)/following::*"), "c,d,e,f");
+        assert_eq!(names(&d, "//*/following::*"), "c,d,e,f");
+        assert_eq!(names(&d, "//@x/following::*"), "b,c,d,e,f");
+        assert_eq!(names(&d, "(//b|//c|//e)/preceding::*"), "a,b,c");
+        assert_eq!(names(&d, "(//e|//@x)/preceding::*"), "a,b,c");
+        assert_eq!(names(&d, "(//b|//e)/following::*[1]"), "c,f");
     }
 
     #[test]

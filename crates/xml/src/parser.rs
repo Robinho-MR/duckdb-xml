@@ -4,6 +4,7 @@
 //! the columns a query does not read) are skipped without being converted, and text is only unescaped and converted
 //! for the fields that want it.
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use xml_format::escape::{unescape_attribute, unescape_into, EntityMap};
 use xml_format::infer::{MappingOptions, MAX_DEPTH};
@@ -50,6 +51,28 @@ pub struct RecordParser<'a> {
 fn close_list(spec: &Spec, builder: &mut Builder) {
     if let (Kind::List(_), Builder::List(list)) = (&spec.kind, builder) {
         list.close();
+    }
+}
+
+/// The keys a MAP has read, and the last one.
+#[derive(Default)]
+struct SeenKeys {
+    keys: HashSet<Vec<u8>>,
+    last: Option<Vec<u8>>,
+}
+
+impl SeenKeys {
+    fn contains(&self, key: &[u8]) -> bool {
+        self.keys.contains(key)
+    }
+
+    fn push(&mut self, key: Vec<u8>) {
+        self.keys.insert(key.clone());
+        self.last = Some(key);
+    }
+
+    fn last(&self) -> Option<&Vec<u8>> {
+        self.last.as_ref()
     }
 }
 
@@ -448,6 +471,17 @@ impl<'a> RecordParser<'a> {
                 json.extend_from_slice(b"null");
             }
         } else {
+            // For each child element, the next one of the same name (repeated child elements are an array)
+            let mut next_same = vec![usize::MAX; fields.len()];
+            let mut later: HashMap<&[u8], usize> = HashMap::new();
+            for i in (0..fields.len()).rev() {
+                if fields[i].element {
+                    if let Some(next) = later.insert(&json[fields[i].key..fields[i].key_end], i) {
+                        next_same[i] = next;
+                    }
+                }
+            }
+            drop(later);
             // The object is written after the pieces, then moved down over them
             let object = json.len();
             json.push(b'{');
@@ -462,30 +496,19 @@ impl<'a> RecordParser<'a> {
                 json.push(b'"');
                 crate::variant::escape_json_within(json, field.key, field.key_end);
                 json.extend_from_slice(b"\":");
-                let key = &json[field.key..field.key_end];
-                // Repeated child elements are an array
-                let mut repeated = false;
-                if field.element {
-                    for other in &fields[i + 1..] {
-                        if other.element && json[other.key..other.key_end] == *key {
-                            repeated = true;
-                            break;
-                        }
-                    }
-                }
-                if !repeated {
+                if next_same[i] == usize::MAX {
                     json.extend_from_within(field.key_end..field.end);
                     continue;
                 }
                 json.push(b'[');
                 json.extend_from_within(field.key_end..field.end);
-                for other in fields[i + 1..].iter_mut() {
-                    if other.element && !other.done && json[other.key..other.key_end] == json[field.key..field.key_end]
-                    {
-                        json.push(b',');
-                        json.extend_from_within(other.key_end..other.end);
-                        other.done = true;
-                    }
+                let mut next = next_same[i];
+                while next != usize::MAX {
+                    let other = &mut fields[next];
+                    json.push(b',');
+                    json.extend_from_within(other.key_end..other.end);
+                    other.done = true;
+                    next = next_same[next];
                 }
                 json.push(b']');
             }
@@ -526,7 +549,7 @@ impl<'a> RecordParser<'a> {
         let Builder::Struct(entries) = list.child.as_mut() else { unreachable!() };
         let mut count = 0usize;
         // A MAP has unique keys: the first occurrence wins, but repeats of a LIST value's key next to it are its items
-        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let mut seen = SeenKeys::default();
         if !options.exclude_attributes {
             for attribute in attributes.iter() {
                 let attribute = attribute?;
@@ -579,7 +602,7 @@ impl<'a> RecordParser<'a> {
                                     continue;
                                 }
                             }
-                            if seen.iter().any(|k| k == key) {
+                            if seen.contains(key) {
                                 if !self_closing {
                                     tokenizer.skip_element_of(child)?;
                                 }
@@ -613,7 +636,7 @@ impl<'a> RecordParser<'a> {
                                 values.nulls.pop();
                             }
                             values.open = Some(last.offset);
-                        } else if seen.iter().any(|k| k == key) {
+                        } else if seen.contains(key) {
                             if !self_closing {
                                 tokenizer.skip_element_of(child)?;
                             }
@@ -678,7 +701,7 @@ impl<'a> RecordParser<'a> {
         }
         let text = std::mem::take(&mut self.text);
         let value = trim_whitespace(&text[text_start..]);
-        if !value.is_empty() && !seen.iter().any(|k| k == options.value_tag.as_bytes()) {
+        if !value.is_empty() && !seen.contains(options.value_tag.as_bytes()) {
             let key = options.value_tag.clone();
             self.convert_text(field_name, key_spec, &mut entries.fields[0], key.as_bytes())?;
             self.convert_text(field_name, value_spec, &mut entries.fields[1], value)?;

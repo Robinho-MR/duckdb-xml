@@ -165,6 +165,13 @@ fn merge_schema(
                 included_doc.reparse(&text, &xml_format::dom::ParseOptions::default()).map_err(|e| {
                     Error::invalid_input(format!("XML: the schema \"{included}\" is not well-formed: {e}"))
                 })?;
+                let included_root = included_doc.document_element();
+                if included_doc.local_name(included_root) != "schema" {
+                    return Err(Error::invalid_input(format!(
+                        "XML: \"{location}\", which \"{path}\" names as a schema, is a <{}> document, not <xs:schema>",
+                        included_doc.name(included_root)
+                    )));
+                }
                 let definitions: Vec<_> =
                     doc.children(child).filter(|&c| doc.kind(c) == xml_format::dom::NodeKind::Element).collect();
                 let names: Vec<String> = definitions

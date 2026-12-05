@@ -209,3 +209,15 @@ query II
 SELECT xml_valid('<r a="x y"/>', s), xml_valid('<r a="x 1y"/>', s) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:attribute name="a" type="xs:IDREFS"/></xs:complexType></xs:element></xs:schema>' s)
 ----
 true	false
+
+# a schemaLocation naming a document that is not a schema
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="not_a_schema.xml"/><xs:element name="ROW" type="xs:string"/></xs:schema>' AS c) TO '__TEST_DIR__/inc_not_schema.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<rows><ROW>1</ROW></rows>' AS c) TO '__TEST_DIR__/not_a_schema.xml' (FORMAT csv, header false, quote '')
+
+statement error
+SELECT * FROM read_xml('__TEST_DIR__/not_a_schema.xml', row_tag := 'ROW', xsd := '__TEST_DIR__/inc_not_schema.xsd')
+----
+is a <rows> document, not <xs:schema>

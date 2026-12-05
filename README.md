@@ -204,6 +204,9 @@ character but tab, newline and carriage return, or U+FFFE or U+FFFF) is an error
 | `compression` | from the file name | `none`, `gzip`, `zstd`, `bzip2` |
 | `batch_size` | 100000 | Rows rendered (and compressed) per thread at a time |
 
+`PARTITION_BY` writes a file per partition. The rows of a file are written in order, so `PER_THREAD_OUTPUT` still
+writes one file, and `FILE_SIZE_BYTES` is not supported (the C API's copy functions cannot start a new file).
+
 ## Security
 
 External entities are never resolved, and expanding the entities a document declares is bounded in depth and size

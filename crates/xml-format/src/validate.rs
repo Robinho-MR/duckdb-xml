@@ -2,7 +2,8 @@
 //!
 //! Supported: element and attribute declarations (by name, `type`, inline or `ref`), `minOccurs`/`maxOccurs`,
 //! `sequence`, `choice`, `all`, `group` and `any`, `attributeGroup`, `anyAttribute`, required and fixed attributes,
-//! `nillable`, mixed, empty and simple content, extensions and restrictions, the built-in simple types and the facets
+//! `nillable`, `xsi:type`, substitution groups, mixed, empty and simple content, extensions and restrictions, the
+//! built-in simple types and the facets
 //! `enumeration`, `length`, `minLength`, `maxLength`, `minInclusive`, `maxInclusive`, `minExclusive`, `maxExclusive`,
 //! `totalDigits`, `fractionDigits` and `pattern`, lists and unions. Names are matched by their local part; identity
 //! constraints and `processContents` of wildcards (whose content is not checked) are not.
@@ -19,6 +20,58 @@ const MAX_OCCURS: u32 = 1 << 20;
 /// Children beyond which content that the greedy match rejects is not matched exactly.
 const MAX_EXACT_MATCH: usize = 2048;
 const XSI_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+/// The names of the built-in types, as `Builtin::from_name` takes them.
+const BUILTIN_NAMES: &[&str] = &[
+    "anySimpleType",
+    "anyAtomicType",
+    "anyURI",
+    "QName",
+    "NOTATION",
+    "string",
+    "normalizedString",
+    "token",
+    "NMTOKENS",
+    "IDREFS",
+    "ENTITIES",
+    "Name",
+    "NCName",
+    "ID",
+    "IDREF",
+    "ENTITY",
+    "NMTOKEN",
+    "language",
+    "boolean",
+    "decimal",
+    "integer",
+    "nonNegativeInteger",
+    "positiveInteger",
+    "nonPositiveInteger",
+    "negativeInteger",
+    "byte",
+    "short",
+    "int",
+    "long",
+    "unsignedByte",
+    "unsignedShort",
+    "unsignedInt",
+    "unsignedLong",
+    "float",
+    "double",
+    "date",
+    "dateTime",
+    "dateTimeStamp",
+    "time",
+    "duration",
+    "dayTimeDuration",
+    "yearMonthDuration",
+    "gYear",
+    "gYearMonth",
+    "gMonth",
+    "gMonthDay",
+    "gDay",
+    "hexBinary",
+    "base64Binary",
+];
 
 fn local(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
@@ -721,6 +774,8 @@ pub struct Validator {
     roots: HashMap<String, ElementDecl>,
     /// The declaration of the row tag, which records are validated against.
     row: Option<ElementDecl>,
+    /// The named types, built-in ones too, that `xsi:type` can name.
+    named: HashMap<String, TypeId>,
 }
 
 /// The schema document, while it is compiled.
@@ -739,6 +794,8 @@ struct Compiler<'d> {
     pending: Vec<NodeId>,
     depth: usize,
     target_namespace: Option<String>,
+    /// The global elements of each substitution group, by the head's name.
+    substitutes: HashMap<&'d str, Vec<NodeId>>,
 }
 
 fn occurs(doc: &Document, id: NodeId) -> (u32, u32) {
@@ -796,6 +853,47 @@ impl<'d> Compiler<'d> {
             fixed: doc.attribute(declaration, "fixed").map(str::to_string),
             default: doc.attribute(declaration, "default").map(str::to_string),
         })
+    }
+
+    /// An element particle: its declaration, or for the head of a substitution group, a choice of the head (unless
+    /// abstract) and the members of the group.
+    fn element_term(&mut self, id: NodeId) -> Result<Term, String> {
+        let doc = self.doc;
+        let head = doc.attribute(id, "ref").map(local).filter(|r| self.substitutes.contains_key(r));
+        let Some(head) = head else { return Ok(Term::Element(Box::new(self.element_decl(id)?))) };
+        let abstract_ = |node: NodeId| doc.attribute(node, "abstract").map(str::trim) == Some("true");
+        let one = |term| Particle { term, min: 1, max: 1 };
+        let mut choices = Vec::new();
+        if !self.elements.get(head).is_some_and(|&h| abstract_(h)) {
+            choices.push(one(Term::Element(Box::new(self.element_decl(id)?))));
+        }
+        // A member without a type of its own has the type of its head
+        let untyped = |node: NodeId| {
+            doc.attribute(node, "type").is_none()
+                && !doc.children(node).any(|c| {
+                    doc.kind(c) == NodeKind::Element && matches!(doc.local_name(c), "complexType" | "simpleType")
+                })
+        };
+        let head_type = self.element_decl(id)?.ty;
+        let (mut queue, mut seen) = (vec![(head, head_type)], vec![head]);
+        while let Some((name, name_type)) = queue.pop() {
+            for member in self.substitutes.get(name).cloned().unwrap_or_default() {
+                let Some(member_name) = doc.attribute(member, "name") else { continue };
+                if seen.contains(&member_name) {
+                    continue;
+                }
+                seen.push(member_name);
+                let mut decl = self.element_decl(member)?;
+                if untyped(member) {
+                    decl.ty = name_type;
+                }
+                queue.push((member_name, decl.ty));
+                if !abstract_(member) {
+                    choices.push(one(Term::Element(Box::new(decl))));
+                }
+            }
+        }
+        Ok(Term::Choice(choices))
     }
 
     fn element_type(&mut self, id: NodeId) -> Result<TypeId, String> {
@@ -1109,7 +1207,7 @@ impl<'d> Compiler<'d> {
         let doc = self.doc;
         let (min, max) = occurs(doc, id);
         let term = match doc.local_name(id) {
-            "element" => Term::Element(Box::new(self.element_decl(id)?)),
+            "element" => self.element_term(id)?,
             "any" => Term::Any(self.wildcard_namespaces(id)),
             "group" => {
                 let group = match doc.attribute(id, "ref") {
@@ -1460,6 +1558,7 @@ impl Validator {
             pending: Vec::new(),
             depth: 0,
             target_namespace: doc.attribute(root, "targetNamespace").map(str::to_string),
+            substitutes: HashMap::new(),
         };
         for child in compiler.elements_of(root).collect::<Vec<_>>() {
             let Some(name) = doc.attribute(child, "name") else { continue };
@@ -1473,6 +1572,14 @@ impl Validator {
                 _ => continue,
             };
             map.entry(name).or_insert(child);
+            if doc.local_name(child) == "element" {
+                if let Some(head) = doc.attribute(child, "substitutionGroup") {
+                    // XSD 1.1 allows several heads
+                    for head in head.split_ascii_whitespace() {
+                        compiler.substitutes.entry(local(head)).or_default().push(child);
+                    }
+                }
+            }
         }
         let mut roots = HashMap::new();
         let mut row = None;
@@ -1508,7 +1615,14 @@ impl Validator {
                 }
             }
         }
-        Ok(Validator { types: compiler.types, roots, row })
+        let mut named = HashMap::new();
+        let names: Vec<&str> = compiler.complex_types.keys().chain(compiler.simple_types.keys()).copied().collect();
+        for name in names.into_iter().chain(BUILTIN_NAMES.iter().copied()).chain(["anyType"]) {
+            if let Ok(ty) = compiler.named_type(name) {
+                named.entry(name.to_string()).or_insert(ty);
+            }
+        }
+        Ok(Validator { types: compiler.types, roots, row, named })
     }
 
     /// Validates an XML document (a record): its document element against the declaration of its name.
@@ -1558,6 +1672,7 @@ impl Validator {
             return Err(format!("<{name}> nests elements more than {MAX_NESTING} deep"));
         }
         let mut nil = false;
+        let mut ty = decl.ty;
         for index in doc.attribute_indices(id) {
             let attribute = doc.attribute_name(index);
             if is_xsi(doc, index) && local(attribute) == "nil" {
@@ -1566,8 +1681,15 @@ impl Validator {
                     return Err(format!("<{name}> is nil, but not nillable"));
                 }
             }
+            if is_xsi(doc, index) && local(attribute) == "type" {
+                let type_name = doc.attribute_value(index).trim();
+                ty = *self
+                    .named
+                    .get(local(type_name))
+                    .ok_or_else(|| format!("<{name}> has an xsi:type {type_name} the XSD does not define"))?;
+            }
         }
-        let ty = &self.types[decl.ty];
+        let ty = &self.types[ty];
         let children = || doc.children(id).filter(|&c| doc.kind(c) == NodeKind::Element);
         if nil && (children().next().is_some() || !doc.string_value(id).trim().is_empty()) {
             return Err(format!("<{name}> is nil, but has content"));
@@ -1742,6 +1864,30 @@ mod tests {
     fn check(xsd: &str, xml: &str) -> Result<(), String> {
         let validator = Validator::new(xsd.as_bytes(), None)?;
         validator.validate(xml.as_bytes(), &mut Document::default())
+    }
+
+    #[test]
+    fn substitution_groups_and_xsi_type() {
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="h" type="xs:string" abstract="true"/>
+  <xs:element name="s" substitutionGroup="h" type="xs:int"/>
+  <xs:element name="t" substitutionGroup="s"/>
+  <xs:element name="u" substitutionGroup="u"/>
+  <xs:complexType name="B"><xs:sequence><xs:element name="a"/></xs:sequence></xs:complexType>
+  <xs:complexType name="D"><xs:complexContent><xs:extension base="B"><xs:sequence><xs:element name="b"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>
+  <xs:element name="r"><xs:complexType><xs:sequence>
+    <xs:element ref="h" maxOccurs="2"/><xs:element name="v" type="B" minOccurs="0"/>
+  </xs:sequence></xs:complexType></xs:element>
+</xs:schema>"#;
+        let xsi = r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
+        assert!(check(xsd, "<r><s>1</s><t>2</t></r>").is_ok());
+        assert!(check(xsd, "<r><h>x</h></r>").is_err(), "an abstract head is not an element");
+        assert!(check(xsd, "<r><t>x</t></r>").is_err(), "t has the type of s");
+        assert!(check(xsd, "<r><s>1</s><s>2</s><s>3</s></r>").is_err());
+        assert!(check(xsd, &format!("<r><s {xsi} xsi:type='xs:string'>x</s></r>")).is_ok());
+        assert!(check(xsd, &format!("<r><s>1</s><v {xsi} xsi:type='D'><a/><b/></v></r>")).is_ok());
+        assert!(check(xsd, "<r><s>1</s><v><a/><b/></v></r>").is_err());
+        assert!(check(xsd, &format!("<r><s>1</s><v {xsi} xsi:type='Nope'><a/></v></r>")).is_err());
     }
 
     #[test]

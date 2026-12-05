@@ -60,7 +60,8 @@ With `row_validation_xsd` (Spark's `rowValidationXSDPath`), every record is vali
 that is not valid is a bad record: an error, skipped with `ignore_errors`, or kept as text in the
 `corrupt_record_column`. The record is checked against the declaration of the row tag (or of its own name): its
 attributes (declared, `required`, `fixed`, of their type), its content model (`sequence`, `choice`, `all`, `group`,
-`any`, `minOccurs`/`maxOccurs`, mixed, empty and simple content, `nillable`, extensions and restrictions), and its
+`any`, `minOccurs`/`maxOccurs`, substitution groups, mixed, empty and simple content, `nillable`, `xsi:type`,
+extensions and restrictions), and its
 values (the built-in types, lists, unions, and the facets `enumeration`, `length`, `minLength`, `maxLength`, the
 inclusive and exclusive bounds, `totalDigits`, `fractionDigits` and `pattern`, whose regular expressions are matched
 in linear time, with Unicode properties approximated). Names are matched by their local part, and a wildcard's `namespace` by namespace URI (a record does not have the

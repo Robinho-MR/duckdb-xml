@@ -426,3 +426,22 @@ query IIII
 SELECT from_xml('<r><a>294247-01-10 04:00:54.7755</a></r>', 'a TIMESTAMP_MS'), from_xml('<r><a>294247-01-10 04:00:54.7755</a></r>', 'a TIMESTAMP_S'), from_xml('<r><a>294247-01-10 04:00:54.775</a></r>', 'a TIMESTAMP_MS'), from_xml('<r><a>294247-01-10 04:00:54.4</a></r>', 'a TIMESTAMP_S')
 ----
 NULL	NULL	{'a': '294247-01-10 04:00:54.775'}	{'a': '294247-01-10 04:00:54'}
+
+# The wildcard and corrupt record columns must not take over a field of the records
+statement ok
+COPY (SELECT '<r><row a="1">x<b>t</b></row></r>' AS c) TO '__TEST_DIR__/taken.xml' (FORMAT csv, header false, quote '')
+
+statement error
+SELECT * FROM read_xml('__TEST_DIR__/taken.xml', row_tag='row', corrupt_record_column='b')
+----
+the records have a field "b", which corrupt_record_column would hide
+
+statement error
+SELECT * FROM read_xml('__TEST_DIR__/taken.xml', row_tag='row', wildcard_column='_VALUE')
+----
+the records have a field "_VALUE", which wildcard_column would hide
+
+query III
+SELECT * FROM read_xml('__TEST_DIR__/taken.xml', row_tag='row', columns={'_a': 'INT', '_VALUE': 'VARCHAR', 'b': 'VARCHAR'}, corrupt_record_column='b')
+----
+1	x	NULL

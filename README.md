@@ -98,9 +98,9 @@ FROM read_xml('books.xml', single_variant_column = 'book');
 | `null_value` | | A string (or list of strings) read as NULL |
 | `date_format`, `timestamp_format` | ISO 8601 | strptime formats for dates and timestamps |
 | `ignore_errors` | false | Skip records that are malformed or do not convert |
-| `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode) |
+| `corrupt_record_column` | | Keep such records instead, as text in a VARCHAR column of this name, with the other columns NULL (Spark's PERMISSIVE mode); must not be the name of a field the records have, unless `columns` declares it |
 | `mode` | `FAILFAST` | Spark's: `PERMISSIVE` is `corrupt_record_column = '_corrupt_record'`, `DROPMALFORMED` is `ignore_errors` |
-| `wildcard_column` | | A VARCHAR (or VARCHAR[]) column, or STRUCT field, of this name collects the child elements no other column reads, as XML (Spark's `wildcardColName`); added as VARCHAR when not declared |
+| `wildcard_column` | | A VARCHAR (or VARCHAR[]) column, or STRUCT field, of this name collects the child elements no other column reads, as XML (Spark's `wildcardColName`); added as VARCHAR when not declared, which a field the records have must not be |
 | `xsd` | | An XML Schema file to take the columns from, as Spark's `XSDToSchema` derives them (see below) |
 | `row_validation_xsd` | | An XML Schema file to validate the records against; invalid ones are bad records (see below) |
 | `single_variant_column` | | Read each record as one VARIANT column of this name, instead of inferring columns |

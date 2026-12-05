@@ -589,6 +589,27 @@ impl TableFunctionCallbacks for XmlScan {
         } else {
             infer_columns(context, &bind_data)?
         };
+        // Columns read from the data, which the wildcard and corrupt record columns must not take over
+        let found_in_data = if bind_data.options.columns.is_none() && !self.objects {
+            bind_data.options.mapping.single_variant_column.is_none()
+        } else {
+            false
+        };
+        let taken = |name: &str, columns: &[(String, LogicalType)], option: &str| -> Result<()> {
+            if found_in_data && columns.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                return Err(Error::invalid_input(format!(
+                    "XML: the records have a field \"{name}\", which {option} would hide; choose another name, or \
+                     declare the columns"
+                )));
+            }
+            Ok(())
+        };
+        if let Some(wildcard) = &bind_data.options.mapping.wildcard_column {
+            taken(wildcard, &bind_data.columns, "wildcard_column")?;
+        }
+        if let Some(corrupt) = &bind_data.options.corrupt_record_column {
+            taken(corrupt, &bind_data.columns, "corrupt_record_column")?;
+        }
         if bind_data.columns.is_empty() {
             // No records, or only empty ones: one column for their text
             bind_data.columns.push((bind_data.options.mapping.value_tag.clone(), factory.varchar()?));

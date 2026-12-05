@@ -175,3 +175,20 @@ SELECT a, bad IS NOT NULL FROM read_xml('__TEST_DIR__/wildcard_ns.xml', row_tag=
 1	false
 NULL	true
 NULL	true
+
+# an element declared twice with different types holds the values of both
+query I
+SELECT schema_of_xsd('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>', 'r')
+----
+STRUCT("a" VARCHAR[])
+
+statement ok
+COPY (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="rows"><xs:complexType><xs:sequence><xs:element name="r" maxOccurs="unbounded"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int"/><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element></xs:schema>' AS c) TO '__TEST_DIR__/twice.xsd' (FORMAT csv, header false, quote '')
+
+statement ok
+COPY (SELECT '<rows><r><a>1</a><a>x</a></r></rows>' AS c) TO '__TEST_DIR__/twice.xml' (FORMAT csv, header false, quote '')
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/twice.xml', row_tag := 'r', xsd := '__TEST_DIR__/twice.xsd')
+----
+[1, x]

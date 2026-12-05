@@ -21,6 +21,33 @@ pub enum SchemaType {
     Struct(Vec<(String, SchemaType)>),
 }
 
+/// A type that holds the values of both, for an element declared twice: VARCHAR when they differ, the fields of both
+/// for two STRUCTs.
+fn unify(a: SchemaType, b: SchemaType) -> SchemaType {
+    match (a, b) {
+        (a, b) if a == b => a,
+        (SchemaType::Struct(mut fields), SchemaType::Struct(others)) => {
+            for (name, ty) in others {
+                match fields.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, existing)) => {
+                        let old = std::mem::replace(existing, SchemaType::varchar());
+                        *existing = match (old, ty) {
+                            (SchemaType::List(x), SchemaType::List(y)) => SchemaType::List(Box::new(unify(*x, *y))),
+                            (SchemaType::List(x), y) | (y, SchemaType::List(x)) => {
+                                SchemaType::List(Box::new(unify(*x, y)))
+                            }
+                            (x, y) => unify(x, y),
+                        };
+                    }
+                    None => fields.push((name, ty)),
+                }
+            }
+            SchemaType::Struct(fields)
+        }
+        _ => SchemaType::varchar(),
+    }
+}
+
 impl SchemaType {
     fn varchar() -> SchemaType {
         SchemaType::Scalar("VARCHAR".into())
@@ -312,9 +339,12 @@ impl<'d> Schema<'d> {
             match fields.iter_mut().find(|(n, _)| *n == name) {
                 // An element declared twice (in a choice, or around others) is repeated
                 Some((_, existing)) => {
-                    if !matches!(existing, SchemaType::List(_)) {
-                        *existing = SchemaType::List(Box::new(existing.clone()));
-                    }
+                    let item = |ty: SchemaType| match ty {
+                        SchemaType::List(item) => *item,
+                        other => other,
+                    };
+                    let old = item(std::mem::replace(existing, SchemaType::varchar()));
+                    *existing = SchemaType::List(Box::new(unify(old, item(ty))));
                 }
                 None => fields.push((name, ty)),
             }
@@ -515,6 +545,16 @@ mod tests {
         // The root is the global element nothing refers to, and its records its only child
         assert_eq!(columns(BOOKS, None), expected);
         assert!(schema_columns(BOOKS.as_bytes(), Some("nope"), &MappingOptions::default()).is_err());
+    }
+
+    #[test]
+    fn element_declared_twice() {
+        let xsd = r#"<schema xmlns="http://www.w3.org/2001/XMLSchema"><element name="r"><complexType><sequence>
+  <element name="a" type="int"/><element name="b" type="int"/><element name="a" type="string"/><element name="b" type="int"/>
+  <element name="s"><complexType><sequence><element name="x" type="int"/></sequence></complexType></element>
+  <element name="s"><complexType><sequence><element name="x" type="int" maxOccurs="2"/><element name="y" type="date"/></sequence></complexType></element>
+</sequence></complexType></element></schema>"#;
+        assert_eq!(columns(xsd, Some("r")), "a VARCHAR[], b INTEGER[], s STRUCT(\"x\" INTEGER[], \"y\" DATE)[]");
     }
 
     #[test]

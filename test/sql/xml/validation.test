@@ -158,3 +158,9 @@ query IIII
 SELECT xml_validate('<r><s>1</s></r>', x), xml_validate('<r><h>1</h></r>', x), xml_validate('<r><s xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xs:string">a</s></r>', x), xml_validate('<r><s xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="T">a</s></r>', x) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="h" type="xs:string" abstract="true"/><xs:element name="s" substitutionGroup="h" type="xs:int"/><xs:element name="r"><xs:complexType><xs:sequence><xs:element ref="h"/></xs:sequence></xs:complexType></xs:element></xs:schema>' x)
 ----
 NULL	<r> has an unexpected child element <h>	NULL	<s> has an xsi:type T the XSD does not define
+
+# a pattern that is not a regular expression is an error, not a facet left out
+statement error
+SELECT xml_valid('<r>zzz</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="[a-c"/></xs:restriction></xs:simpleType></xs:element></xs:schema>')
+----
+invalid pattern "[a-c"

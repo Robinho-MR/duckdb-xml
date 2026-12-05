@@ -420,6 +420,12 @@ fn emit(node: &Node, program: &mut Vec<Instruction>) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether an error of `Regex::new` is a limit of this engine (an unsupported property, a pattern too large or
+/// too deeply nested) rather than a pattern that is not a regular expression.
+pub fn is_unsupported(error: &str) -> bool {
+    error.starts_with("unsupported property") || error.ends_with("too large") || error.ends_with("too deeply")
+}
+
 impl Regex {
     pub fn new(pattern: &str) -> Result<Regex, String> {
         let mut parser = Parser { chars: pattern.chars().peekable(), classes: Vec::new(), depth: 0 };

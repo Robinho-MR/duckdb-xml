@@ -1050,7 +1050,8 @@ impl<'d> Compiler<'d> {
                 }
                 "pattern" => match Regex::new(value) {
                     Ok(regex) => facets.patterns.push(regex),
-                    Err(_) => unsupported_pattern = true,
+                    Err(e) if crate::xsd_regex::is_unsupported(&e) => unsupported_pattern = true,
+                    Err(e) => return Err(format!("the XSD has an invalid pattern \"{value}\": {e}")),
                 },
                 _ => {}
             }
@@ -1864,6 +1865,23 @@ mod tests {
     fn check(xsd: &str, xml: &str) -> Result<(), String> {
         let validator = Validator::new(xsd.as_bytes(), None)?;
         validator.validate(xml.as_bytes(), &mut Document::default())
+    }
+
+    #[test]
+    fn invalid_and_unsupported_patterns() {
+        let schema = |p: &str| {
+            format!(
+                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType>
+                <xs:restriction base="xs:string"><xs:pattern value="{p}"/></xs:restriction></xs:simpleType></xs:element></xs:schema>"#
+            )
+        };
+        for bad in ["[a", "(a", "*", "a**", "a??", "[z-a]"] {
+            let error = Validator::new(schema(bad).as_bytes(), None).unwrap_err();
+            assert!(error.contains("invalid pattern"), "{bad}: {error}");
+        }
+        // A property this engine does not know leaves the pattern unchecked
+        assert!(check(&schema(r"\p{IsThai}+"), "<r>abc</r>").is_ok());
+        assert!(check(&schema("[a-c]+"), "<r>abd</r>").is_err());
     }
 
     #[test]

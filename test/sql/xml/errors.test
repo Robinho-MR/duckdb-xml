@@ -253,3 +253,14 @@ query II
 SELECT count(*), sum(i) FROM read_xml('__TEST_DIR__/record_sizes.xml', columns={'i': 'INT', 't': 'VARCHAR'}, maximum_record_size=1024, parallel=true, buffer_size=4096, ignore_errors=true)
 ----
 3000	5997000
+
+# The offset of invalid UTF-8 is that of the byte in the file
+statement error
+FROM read_xml('data/xml/books_latin1.xml', encoding='utf-8')
+----
+<REGEX>:.*invalid UTF-8.*\(at byte 476\).*
+
+statement error
+FROM read_xml('data/xml/books_latin1.xml', encoding='utf-8', parallel=false)
+----
+<REGEX>:.*invalid UTF-8.*\(at byte 476\).*

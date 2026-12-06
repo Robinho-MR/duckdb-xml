@@ -204,7 +204,8 @@ character but tab, newline and carriage return, or U+FFFE or U+FFFF) is an error
 | `compression` | from the file name | `none`, `gzip`, `zstd`, `bzip2` |
 | `batch_size` | 100000 | Rows rendered (and compressed) per thread at a time |
 
-`PARTITION_BY` writes a file per partition. The rows of a file are written in order, so `PER_THREAD_OUTPUT` still
+`PARTITION_BY` writes a file per partition, named `.xml` whatever the compression: `FILE_EXTENSION 'xml.gz'` names
+(and so compresses) them otherwise. The rows of a file are written in order, so `PER_THREAD_OUTPUT` still
 writes one file, and `FILE_SIZE_BYTES` is not supported (the C API's copy functions cannot start a new file).
 
 ## Security

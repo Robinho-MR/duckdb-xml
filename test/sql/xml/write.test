@@ -398,3 +398,18 @@ SELECT i, _VALUE, c FROM read_xml('__TEST_DIR__/mixed_rows.xml', trim_whitespace
 1	t	u
 2	NULL	v
 3	w	NULL
+
+# Each file is compressed as its own name asks, also the files PARTITION_BY names
+statement ok
+COPY (SELECT range % 2 AS k, range AS v FROM range(6)) TO '__TEST_DIR__/xml_partitions_gz' (FORMAT xml, PARTITION_BY k, FILE_EXTENSION 'xml.gz')
+
+query II
+SELECT regexp_extract(filename, '[^/]*$'), left(hex(content), 4) FROM read_blob('__TEST_DIR__/xml_partitions_gz/*/*') ORDER BY filename
+----
+data_0.xml.gz	1F8B
+data_0.xml.gz	1F8B
+
+query II
+SELECT count(*), sum(v) FROM read_xml('__TEST_DIR__/xml_partitions_gz/*/*.xml.gz')
+----
+6	15

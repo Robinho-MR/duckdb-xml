@@ -48,7 +48,8 @@ struct WriteOptions {
     declaration: bool,
     pretty: bool,
     null_value: Option<String>,
-    compression: WriteCompression,
+    /// None: from the name of each file written
+    compression: Option<WriteCompression>,
     batch_rows: usize,
 }
 
@@ -100,7 +101,21 @@ fn as_bool(factory: Factory, value: &Value) -> Result<bool> {
     value.cast(factory, &factory.boolean()?)?.as_bool()
 }
 
-fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) -> Result<WriteOptions> {
+/// The compression a file name asks for.
+fn compression_of(path: &str) -> WriteCompression {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".gz") {
+        WriteCompression::Gzip
+    } else if lower.ends_with(".zst") {
+        WriteCompression::Zstd
+    } else if lower.ends_with(".bz2") {
+        WriteCompression::Bzip2
+    } else {
+        WriteCompression::None
+    }
+}
+
+fn parse_options(factory: Factory, options: Vec<(String, Value)>) -> Result<WriteOptions> {
     let mut result = WriteOptions {
         root_tag: "ROWS".into(),
         root_attributes: String::new(),
@@ -109,19 +124,10 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
         declaration: true,
         pretty: true,
         null_value: None,
-        compression: WriteCompression::None,
+        compression: None,
         batch_rows: DEFAULT_BATCH_ROWS,
     };
-    let lower = path.to_ascii_lowercase();
-    let mut compression = if lower.ends_with(".gz") {
-        WriteCompression::Gzip
-    } else if lower.ends_with(".zst") {
-        WriteCompression::Zstd
-    } else if lower.ends_with(".bz2") {
-        WriteCompression::Bzip2
-    } else {
-        WriteCompression::None
-    };
+    let mut compression = None;
     for (name, value) in options {
         let key = name.to_ascii_lowercase();
         // A flag without a value, `(PRETTY)`, is true
@@ -141,11 +147,11 @@ fn parse_options(factory: Factory, path: &str, options: Vec<(String, Value)>) ->
             }
             "compression" => {
                 compression = match as_text(factory, &value)?.to_ascii_lowercase().as_str() {
-                    "auto" | "auto_detect" => compression,
-                    "none" | "uncompressed" => WriteCompression::None,
-                    "gzip" | "gz" => WriteCompression::Gzip,
-                    "zstd" | "zst" => WriteCompression::Zstd,
-                    "bzip2" | "bz2" => WriteCompression::Bzip2,
+                    "auto" | "auto_detect" => None,
+                    "none" | "uncompressed" => Some(WriteCompression::None),
+                    "gzip" | "gz" => Some(WriteCompression::Gzip),
+                    "zstd" | "zst" => Some(WriteCompression::Zstd),
+                    "bzip2" | "bz2" => Some(WriteCompression::Bzip2),
                     other => {
                         return Err(Error::binder(format!(
                             "XML: unknown compression '{other}'; expected one of auto, none, gzip, zstd, bzip2"
@@ -229,6 +235,7 @@ struct FileState {
 struct WriteInitData {
     state: Mutex<FileState>,
     rows: AtomicU64,
+    compression: WriteCompression,
 }
 
 struct WriteBatchData {
@@ -787,7 +794,7 @@ impl CopyToFunctionCallbacks for Xml {
         for index in 0..bind_info.option_count()? {
             options.push(bind_info.get_option(index)?);
         }
-        let options = parse_options(factory, &bind_info.file_path()?, options)?;
+        let options = parse_options(factory, options)?;
         let names = bind_info.column_names()?;
         let types = bind_info.column_types()?;
         let prefix = options.mapping.attribute_prefix.as_str();
@@ -817,7 +824,9 @@ impl CopyToFunctionCallbacks for Xml {
 
     fn init(&self, context: &Context, bind_data: &WriteBindData, file_path: &str) -> Result<WriteInitData> {
         let file = context.file_system()?.open_with_flags(file_path, &[FileFlag::Write, FileFlag::CreateNew])?;
-        let init = WriteInitData { state: Mutex::new(FileState { file, written: 0 }), rows: AtomicU64::new(0) };
+        let compression = bind_data.options.compression.unwrap_or_else(|| compression_of(file_path));
+        let state = Mutex::new(FileState { file, written: 0 });
+        let init = WriteInitData { state, rows: AtomicU64::new(0), compression };
         let options = &bind_data.options;
         let mut header = Vec::new();
         if options.declaration {
@@ -831,7 +840,7 @@ impl CopyToFunctionCallbacks for Xml {
         if options.pretty {
             header.push(b'\n');
         }
-        self.write(&init, &compress(&header, options.compression)?)?;
+        self.write(&init, &compress(&header, init.compression)?)?;
         Ok(init)
     }
 
@@ -854,10 +863,10 @@ impl CopyToFunctionCallbacks for Xml {
             check_representable(&text[start..])?;
         }
         init_data.rows.fetch_add(rows as u64, Ordering::Relaxed);
-        let bytes = if bind_data.options.compression == WriteCompression::None {
+        let bytes = if init_data.compression == WriteCompression::None {
             text
         } else {
-            compress(&text, bind_data.options.compression)?
+            compress(&text, init_data.compression)?
         };
         Ok(WriteBatchData { bytes })
     }
@@ -882,7 +891,7 @@ impl CopyToFunctionCallbacks for Xml {
         let mut footer = Vec::new();
         push_tag(&mut footer, true, &bind_data.options.root_tag);
         footer.push(b'\n');
-        self.write(init_data, &compress(&footer, bind_data.options.compression)?)?;
+        self.write(init_data, &compress(&footer, init_data.compression)?)?;
         let mut state = init_data.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.file.sync()?;
         state.file.close()

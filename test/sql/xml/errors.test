@@ -15,6 +15,20 @@ FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, ig
 1	x
 3	z
 
+# A record is skipped whichever of its columns the query reads
+query I
+SELECT b FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, ignore_errors=true)
+----
+x
+z
+
+query II
+SELECT b, file_row_number FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, mode='PERMISSIVE')
+----
+x	0
+NULL	1
+z	2
+
 statement error
 FROM read_xml('data/xml/malformed.xml', column_types={'a': 'INT'})
 ----

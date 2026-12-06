@@ -661,8 +661,8 @@ impl TableFunctionCallbacks for XmlScan {
                 ScanColumn::Virtual(VirtualColumn::FileRowNumber) => Output::FileRowNumber,
             });
         }
-        if outputs.iter().any(|o| matches!(o, Output::CorruptRecord)) {
-            // Whether a record is corrupt depends on all of its columns, read or not
+        if bind_data.options.skips_bad_records() {
+            // Whether a record is bad depends on all of its columns, read or not
             for column in 0..bind_data.columns.len() {
                 if !is_corrupt_column(bind_data, column) && !projection.contains(&column) {
                     projection.push(column);

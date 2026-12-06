@@ -235,8 +235,10 @@ impl<'a> CopyToBatchInput<'a> {
     );
 
     state_ref!(
-        /// The init data of the output file planted with [`CopyToInitInput::set_init_data`]. Other batches are
-        /// prepared concurrently: synchronize mutation inside it.
+        /// The init data planted with [`CopyToInitInput::set_init_data`], of one of the files the COPY writes:
+        /// with `PARTITION_BY`, the batches of every file are prepared with the first file's, so state of the file
+        /// itself belongs in the flush callback. Other batches are prepared concurrently: synchronize mutation
+        /// inside it.
         init_data,
         "init data",
         sys::duckdb_v2_copy_to_batch_get_init_data

@@ -240,6 +240,7 @@ struct WriteInitData {
 
 struct WriteBatchData {
     bytes: Vec<u8>,
+    rows: u64,
 }
 
 fn compress(data: &[u8], compression: WriteCompression) -> Result<Vec<u8>> {
@@ -862,13 +863,12 @@ impl CopyToFunctionCallbacks for Xml {
             rows += self.render_chunk(factory, bind_data, &chunk, &mut text)?;
             check_representable(&text[start..])?;
         }
-        init_data.rows.fetch_add(rows as u64, Ordering::Relaxed);
         let bytes = if init_data.compression == WriteCompression::None {
             text
         } else {
             compress(&text, init_data.compression)?
         };
-        Ok(WriteBatchData { bytes })
+        Ok(WriteBatchData { bytes, rows: rows as u64 })
     }
 
     fn batch_size(&self, _context: &Context, bind_data: &WriteBindData) -> Result<Option<NonZeroUsize>> {
@@ -884,6 +884,8 @@ impl CopyToFunctionCallbacks for Xml {
         batch_data: &mut WriteBatchData,
     ) -> Result<()> {
         let bytes = std::mem::take(&mut batch_data.bytes);
+        // Counted here: a batch may be prepared with the init data of another file of the COPY
+        init_data.rows.fetch_add(batch_data.rows, Ordering::Relaxed);
         self.write(init_data, &bytes)
     }
 

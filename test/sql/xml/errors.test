@@ -7,13 +7,23 @@ require xml
 statement error
 FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'})
 ----
-<REGEX>:.*record 2 of.*could not convert "oops" in field "a" to INTEGER.*
+<REGEX>:.*record 2 of.*could not convert "oops" in field "a" to INTEGER. Set ignore_errors = true to skip such records.*
 
 query II
 FROM read_xml('data/xml/malformed.xml', columns={'a': 'INT', 'b': 'VARCHAR'}, ignore_errors=true)
 ----
 1	x
 3	z
+
+statement error
+FROM read_xml('data/xml/malformed.xml', column_types={'a': 'INT'})
+----
+<REGEX>:.*could not convert "oops" in field "a" to INTEGER. Set ignore_errors = true to skip such records.*
+
+statement error
+FROM read_xml('data/xml/malformed.xml', sample_size=1)
+----
+<REGEX>:.*could not convert "oops" in field "a" to BIGINT. Declare the column with column_types.*
 
 # inference falls back to VARCHAR
 query I

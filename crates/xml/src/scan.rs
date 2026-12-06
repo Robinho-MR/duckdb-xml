@@ -847,7 +847,7 @@ impl TableFunctionCallbacks for XmlScan {
                                         let error =
                                             xml_format::XmlError::new(0, "unexpected end of input inside a record");
                                         return Err(record_error(
-                                            &bind_data.path,
+                                            bind_data,
                                             offset,
                                             None,
                                             RecordError::Malformed(error),
@@ -855,7 +855,7 @@ impl TableFunctionCallbacks for XmlScan {
                                     }
                                     Err(error) => {
                                         return Err(record_error(
-                                            &bind_data.path,
+                                            bind_data,
                                             offset,
                                             None,
                                             RecordError::Malformed(error),
@@ -1188,7 +1188,7 @@ impl Rows<'_> {
             Err(error) => {
                 self.builder.truncate(rows_before);
                 if !options.ignore_errors {
-                    return Err(record_error(&bind_data.path, offset, number.map(|n| n + 1), error));
+                    return Err(record_error(bind_data, offset, number.map(|n| n + 1), error));
                 }
             }
         }
@@ -1239,7 +1239,8 @@ fn is_corrupt_column(bind_data: &BindData, column: usize) -> bool {
     corrupt.is_some_and(|c| c.eq_ignore_ascii_case(&bind_data.columns[column].0))
 }
 
-fn record_error(path: &str, offset: u64, record: Option<u64>, error: RecordError) -> Error {
+fn record_error(bind_data: &BindData, offset: u64, record: Option<u64>, error: RecordError) -> Error {
+    let path = &bind_data.path;
     let record = match record {
         Some(number) => format!("record {number} of \"{path}\""),
         None => format!("a record of \"{path}\""),
@@ -1264,9 +1265,17 @@ fn record_error(path: &str, offset: u64, record: Option<u64>, error: RecordError
                 value.truncate(cut);
                 value.push_str("...");
             }
+            let options = &bind_data.options;
+            let declared = options.columns.is_some()
+                || options.xsd.is_some()
+                || options.column_types.iter().any(|(name, _)| name.eq_ignore_ascii_case(&field));
+            let hint = if declared {
+                "Set ignore_errors = true to skip such records"
+            } else {
+                "Declare the column with column_types, raise sample_size so inference sees the value, or set ignore_errors = true"
+            };
             Error::conversion(format!(
-                "XML: {record} (at byte {offset}): could not convert \"{value}\" in field \"{field}\" to {type_name}{}. \
-                 Declare the column with column_types, raise sample_size so inference sees the value, or set ignore_errors = true",
+                "XML: {record} (at byte {offset}): could not convert \"{value}\" in field \"{field}\" to {type_name}{}. {hint}",
                 message.map(|m| format!(" ({m})")).unwrap_or_default()
             ))
         }

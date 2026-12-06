@@ -40,8 +40,8 @@ How a record maps onto a row:
 | `<note/>`, `<note></note>`                     | NULL                                           |
 | `<![CDATA[...]]>`, `&amp;`, `&#65;`, DTD entities | text                                        |
 
-Types are inferred from a sample of records: BIGINT, HUGEINT, DOUBLE, BOOLEAN, DATE, TIMESTAMP and TIMESTAMPTZ, else
-VARCHAR. Numbers with leading zeros (`00100`) stay VARCHAR. Declared types can be any DuckDB type, including DECIMAL,
+Types are inferred from a sample of records: BIGINT, HUGEINT, DOUBLE, BOOLEAN, DATE, TIME, TIMESTAMP and TIMESTAMPTZ,
+else VARCHAR. Numbers with leading zeros (`00100`) stay VARCHAR. Declared types can be any DuckDB type, including DECIMAL,
 UUID, the TIME types, BLOB, nested STRUCTs and LISTs, and MAPs, which read the attributes and child elements of an
 element by name (for elements whose children vary; a name that repeats keeps its first value, or for a LIST value collects them all); a VARCHAR column for an element with children holds its inner XML.
 

@@ -117,7 +117,9 @@ FROM read_xml('books.xml', single_variant_column = 'book');
 | `buffer_size` | 4 MiB | Size of the reads, and of the pieces of a file the threads take |
 | `parallel` | true | Let threads split a file themselves (see below) |
 
-Errors name the file, the record and the byte offset:
+Errors name the file, the record and the byte offset. The elements of a record that no column reads are skipped
+by counting their tags, so a mistake inside them (an end tag that does not match, a malformed attribute) is only
+found with `ignore_errors` or a `corrupt_record_column`, which check every record in full:
 
 ```
 Conversion Error: XML: record 2 of "rows.xml" (at byte 39): could not convert "oops" in field "a" to INTEGER.

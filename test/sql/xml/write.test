@@ -382,3 +382,19 @@ query I
 SELECT from_xml(to_xml({'m': (from_xml('<r><m a="1"><x>2</x>t</m></r>', 'm MAP(VARCHAR, VARCHAR)')).m}), 'm MAP(VARCHAR, VARCHAR)')
 ----
 {'m': {_a=1, x=2, _VALUE=t}}
+
+# A row with both text and child elements is written unindented, so it reads back the same
+statement ok
+COPY (SELECT * FROM (VALUES (1, 't', 'u'), (2, NULL, 'v'), (3, 'w', NULL)) v(i, _VALUE, c)) TO '__TEST_DIR__/mixed_rows.xml' (FORMAT xml)
+
+query I
+SELECT replace(content, chr(10), '|') FROM read_text('__TEST_DIR__/mixed_rows.xml')
+----
+<?xml version="1.0" encoding="UTF-8"?>|<ROWS>|  <ROW>t<i>1</i><c>u</c></ROW>|  <ROW>|    <i>2</i>|    <c>v</c>|  </ROW>|  <ROW>w<i>3</i></ROW>|</ROWS>|
+
+query III
+SELECT i, _VALUE, c FROM read_xml('__TEST_DIR__/mixed_rows.xml', trim_whitespace=false) ORDER BY i
+----
+1	t	u
+2	NULL	v
+3	w	NULL

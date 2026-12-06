@@ -725,17 +725,20 @@ impl Xml {
                 out.push(b'"');
             }
             content.clear();
+            for (column, node) in bind.columns.iter().zip(&columns) {
+                if let (Role::Value, Node::Leaf(cells)) = (column.role, node) {
+                    cell_text(cells, row, false, &mut content)?;
+                }
+            }
+            // Indenting the children of a row with text would add to its text
+            let indent = options.pretty && content.is_empty();
             let mut has_children = false;
             for (column, node) in bind.columns.iter().zip(&columns) {
                 match (column.role, node) {
-                    (Role::Attribute, _) => {}
-                    (Role::Value, Node::Leaf(cells)) => {
-                        cell_text(cells, row, false, &mut content)?;
-                    }
-                    (Role::Value, _) => {}
+                    (Role::Attribute | Role::Value, _) => {}
                     (Role::Element, node) => {
                         let start = content.len();
-                        if options.pretty {
+                        if indent {
                             content.extend_from_slice(b"\n    ");
                         }
                         let written = content.len();
@@ -753,7 +756,7 @@ impl Xml {
             } else {
                 out.push(b'>');
                 out.extend_from_slice(&content);
-                if options.pretty && has_children {
+                if indent && has_children {
                     out.extend_from_slice(b"\n  ");
                 }
                 push_tag(out, true, &options.row_tag);
@@ -789,7 +792,6 @@ impl CopyToFunctionCallbacks for Xml {
         let types = bind_info.column_types()?;
         let prefix = options.mapping.attribute_prefix.as_str();
         let mut columns = Vec::with_capacity(names.len());
-        let mut has_value = false;
         for (name, ty) in names.iter().zip(&types) {
             let nested = matches!(
                 ty.id(),
@@ -802,23 +804,13 @@ impl CopyToFunctionCallbacks for Xml {
             } else {
                 (Role::Element, name.clone())
             };
-            if role == Role::Value {
-                if nested {
-                    return Err(Error::binder(format!("XML: the value column \"{name}\" cannot be a nested type")));
-                }
-                has_value = true;
+            if role == Role::Value && nested {
+                return Err(Error::binder(format!("XML: the value column \"{name}\" cannot be a nested type")));
             }
             check_name("column", &tag)
                 .map_err(|_| Error::binder(format!("XML: column \"{name}\" is not a valid XML name")))?;
             check_field_names(name, ty, &options.mapping)?;
             columns.push(Column { tag, role });
-        }
-        if has_value && columns.iter().any(|c| c.role == Role::Element) {
-            // Mixed content would not read back as the same columns
-            let value = &options.mapping.value_tag;
-            return Err(Error::binder(format!(
-                "XML: the value column \"{value}\" can only be combined with attribute columns, not with elements"
-            )));
         }
         Ok(WriteBindData { types, columns, options })
     }

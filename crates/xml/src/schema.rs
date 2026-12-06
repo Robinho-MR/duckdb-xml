@@ -168,6 +168,8 @@ impl StructSpec {
             match field.source {
                 Source::Value => {
                     spec.value_field.get_or_insert(index);
+                    // A child element of the value tag's name, as inference reads it, maps to it too
+                    spec.elements.insert(field.name.as_bytes(), index);
                     let prefix = options.attribute_prefix.as_bytes();
                     if let Some(name) = field.name.as_bytes().strip_prefix(prefix).filter(|n| !n.is_empty()) {
                         spec.attributes.insert(name, index);

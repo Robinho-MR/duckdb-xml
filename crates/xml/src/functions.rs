@@ -457,9 +457,12 @@ impl ScalarFunctionCallbacks for UnaryFunction {
                     let mut inferrer = Inferrer::new(MappingOptions::default());
                     let (entities, after) = crate::parser::doctype_entities(text)
                         .unwrap_or_else(|| (EntityMap::default(), bom_length(text)));
-                    inferrer
-                        .add_record(&text[after..], &entities, after)
-                        .map_err(|e| invalid(format!("{}: the XML is not well-formed: {e}", self.name)))?;
+                    inferrer.add_record(&text[after..], &entities, after).map_err(|e| {
+                        // The depth limit is not a well-formedness error
+                        let what =
+                            if e.message.contains("nested too deeply") { "" } else { "the XML is not well-formed: " };
+                        invalid(format!("{}: {what}{e}", self.name))
+                    })?;
                     local.out.push_str(&type_name(context.factory(), &inferrer.record_type)?);
                 }
                 TextFunction::Escape => {

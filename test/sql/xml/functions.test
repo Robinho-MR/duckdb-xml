@@ -163,6 +163,11 @@ SELECT xml_to_json(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000))
 ----
 nested too deeply
 
+statement error
+SELECT schema_of_xml(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000))
+----
+<REGEX>:.*schema_of_xml: elements are nested too deeply at byte.*
+
 query I
 SELECT xpath_count(repeat('<a>', 100000) || 'x' || repeat('</a>', 100000), '//a')
 ----

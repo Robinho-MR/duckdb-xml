@@ -34,6 +34,12 @@ FROM read_xml('data/xml/malformed.xml', column_types={'a': 'INT'})
 ----
 <REGEX>:.*could not convert "oops" in field "a" to INTEGER. Set ignore_errors = true to skip such records.*
 
+# also for a field nested in a declared column
+statement error
+FROM read_xml('data/xml/books.xml', column_types={'tags': 'STRUCT(tag INT[])'})
+----
+<REGEX>:.*could not convert "xml" in field "tag" to INTEGER. Set ignore_errors = true to skip such records.*
+
 statement error
 FROM read_xml('data/xml/malformed.xml', sample_size=1)
 ----

@@ -1270,7 +1270,10 @@ fn record_error(bind_data: &BindData, offset: u64, record: Option<u64>, error: R
             let options = &bind_data.options;
             let declared = options.columns.is_some()
                 || options.xsd.is_some()
-                || options.column_types.iter().any(|(name, _)| name.eq_ignore_ascii_case(&field));
+                || options
+                    .column_types
+                    .iter()
+                    .any(|(name, ty)| name.eq_ignore_ascii_case(&field) || declares(ty, &field));
             let hint = if declared {
                 "Set ignore_errors = true to skip such records"
             } else {
@@ -1281,6 +1284,18 @@ fn record_error(bind_data: &BindData, offset: u64, record: Option<u64>, error: R
                 message.map(|m| format!(" ({m})")).unwrap_or_default()
             ))
         }
+    }
+}
+
+/// Whether a declared type has a field named `field`, at any depth: a value of the field has a declared type.
+fn declares(logical_type: &LogicalType, field: &str) -> bool {
+    match logical_type.id() {
+        LogicalTypeId::Struct => logical_type.struct_children().is_ok_and(|children| {
+            children.iter().any(|(name, child)| name.eq_ignore_ascii_case(field) || declares(child, field))
+        }),
+        LogicalTypeId::List => logical_type.list_child().is_ok_and(|child| declares(&child, field)),
+        LogicalTypeId::Map => logical_type.map_value().is_ok_and(|value| declares(&value, field)),
+        _ => false,
     }
 }
 

@@ -482,3 +482,13 @@ SELECT _a FROM read_xml('__TEST_DIR__/case_attributes.xml', columns := {'_a': 'V
 ----
 1
 5
+
+# Infinities and NaN infer as DOUBLE in every spelling, including DuckDB's, which COPY writes
+statement ok
+COPY (SELECT * FROM (VALUES ('inf'::DOUBLE, 'nan'::DOUBLE), ('-inf'::DOUBLE, 1.5)) t(a, b)) TO '__TEST_DIR__/float_specials.xml' (FORMAT xml)
+
+query IIII
+SELECT typeof(a), typeof(b), a, b FROM read_xml('__TEST_DIR__/float_specials.xml')
+----
+DOUBLE	DOUBLE	inf	nan
+DOUBLE	DOUBLE	-inf	1.5

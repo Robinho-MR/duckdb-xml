@@ -75,7 +75,7 @@ impl InferTypes {
             return Primitive::Boolean;
         }
         let first = text[0];
-        if first.is_ascii_digit() || matches!(first, b'-' | b'+' | b'.') || first == b'N' || first == b'I' {
+        if first.is_ascii_digit() || matches!(first, b'-' | b'+' | b'.') || matches!(first, b'N' | b'I' | b'n' | b'i') {
             if is_integer(text) {
                 if parse_i64(text).is_some() {
                     return Primitive::BigInt;
@@ -184,7 +184,8 @@ pub fn is_float(text: &[u8]) -> bool {
         b'-' | b'+' => &text[1..],
         _ => text,
     };
-    if body == b"NaN" || body == b"Infinity" || body == b"INF" || body == b"inf" {
+    // XML Schema's spellings, Spark's, and DuckDB's, which COPY writes
+    if matches!(body, b"NaN" | b"Infinity" | b"INF" | b"inf" | b"nan") {
         return true;
     }
     let mut pos = 0;
@@ -940,6 +941,10 @@ mod tests {
         assert_eq!(c("10:30:00"), Primitive::Time);
         assert_eq!(c("hello"), Primitive::Varchar);
         assert_eq!(c("Infinity"), Primitive::Double);
+        for text in ["inf", "-inf", "nan", "-nan", "+INF"] {
+            assert_eq!(c(text), Primitive::Double, "{text}");
+        }
+        assert_eq!(c("info"), Primitive::Varchar);
     }
 
     #[test]

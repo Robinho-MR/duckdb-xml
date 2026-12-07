@@ -413,3 +413,17 @@ query II
 SELECT count(*), sum(v) FROM read_xml('__TEST_DIR__/xml_partitions_gz/*/*.xml.gz')
 ----
 6	15
+
+# The value column is text: its name need not be an XML name, as at the top level so in STRUCTs
+statement ok
+COPY (SELECT 1 AS "@id", 'v' AS "#text", {'@k': 2, '#text': 'w'} AS s) TO '__TEST_DIR__/value_name.xml' (FORMAT xml, attribute_prefix '@', value_tag '#text', pretty false, declaration false)
+
+query I
+SELECT trim(content, chr(10)) FROM read_text('__TEST_DIR__/value_name.xml')
+----
+<ROWS><ROW id="1">v<s k="2">w</s></ROW></ROWS>
+
+query III
+SELECT "@id", "#text", s FROM read_xml('__TEST_DIR__/value_name.xml', attribute_prefix='@', value_tag='#text')
+----
+1	v	{'@k': 2, '#text': w}

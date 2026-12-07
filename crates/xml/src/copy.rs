@@ -815,8 +815,11 @@ impl CopyToFunctionCallbacks for Xml {
             if role == Role::Value && nested {
                 return Err(Error::binder(format!("XML: the value column \"{name}\" cannot be a nested type")));
             }
-            check_name("column", &tag)
-                .map_err(|_| Error::binder(format!("XML: column \"{name}\" is not a valid XML name")))?;
+            // The value column is text, not a name in the XML
+            if role != Role::Value {
+                check_name("column", &tag)
+                    .map_err(|_| Error::binder(format!("XML: column \"{name}\" is not a valid XML name")))?;
+            }
             check_field_names(name, ty, &options.mapping)?;
             columns.push(Column { tag, role });
         }

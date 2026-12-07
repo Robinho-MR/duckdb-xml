@@ -492,3 +492,23 @@ SELECT typeof(a), typeof(b), a, b FROM read_xml('__TEST_DIR__/float_specials.xml
 ----
 DOUBLE	DOUBLE	inf	nan
 DOUBLE	DOUBLE	-inf	1.5
+
+# An element with child elements is no number: its text is not the text of the children run together
+query IIII
+SELECT from_xml('<r><a><p>2</p></a></r>', 'a BIGINT'), from_xml('<r><a>1<p>2</p>3</a></r>', 'a INT'), from_xml('<r><a q="1">5<!--c--><![CDATA[6]]></a></r>', 'a INT'), from_xml('<r><a><p>2</p></a></r>', 'a BLOB')
+----
+NULL	NULL	{'a': 56}	{'a': <p>2</p>}
+
+statement ok
+COPY (SELECT '<rows><r><a>1</a></r><r><a><p>2</p></a></r><r><a>3</a></r></rows>' AS c) TO '__TEST_DIR__/primitive_children.xml' (FORMAT csv, header false, quote '')
+
+statement error
+SELECT a FROM read_xml('__TEST_DIR__/primitive_children.xml', sample_size=1)
+----
+<REGEX>:.*record 2 .*could not convert "<p>2</p>" in field "a" to BIGINT.*
+
+query I
+SELECT a FROM read_xml('__TEST_DIR__/primitive_children.xml', sample_size=1, ignore_errors=true)
+----
+1
+3

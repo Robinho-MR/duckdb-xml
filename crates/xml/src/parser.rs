@@ -1136,7 +1136,7 @@ impl<'a> RecordParser<'a> {
         Some(self.convert_text_or_null(field_name, spec, builder, &text))
     }
 
-    /// Reads an element into a primitive: its text, or for VARCHAR an element with child elements as its inner XML.
+    /// Reads an element into a primitive: its text, or for an element with child elements its inner XML.
     #[allow(clippy::too_many_arguments)]
     fn primitive_element(
         &mut self,
@@ -1181,8 +1181,8 @@ impl<'a> RecordParser<'a> {
                                 format!("end tag </{}> does not match <{}>", lossy(end), lossy(name)),
                             ));
                         }
-                        if has_children && matches!(spec.kind, Kind::Varchar) {
-                            // The markup of the content, as written
+                        if has_children {
+                            // The markup of the content, as written: VARCHAR holds it, other types do not convert it
                             let raw = &input[content_start..position];
                             self.text.truncate(text_start);
                             let raw = if self.options.trim_whitespace { trim_whitespace(raw) } else { raw };

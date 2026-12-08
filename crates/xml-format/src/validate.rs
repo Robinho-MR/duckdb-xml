@@ -118,7 +118,9 @@ impl Builtin {
         use Builtin::*;
         let int = |min: i128, max: i128| Integer(Some(min), Some(max));
         Some(match name {
-            "anySimpleType" | "anyAtomicType" | "anyURI" | "QName" | "NOTATION" => AnySimple,
+            "anySimpleType" | "anyAtomicType" => AnySimple,
+            // Any text, whitespace-collapsed
+            "anyURI" | "QName" | "NOTATION" => Token,
             "string" => String,
             "normalizedString" => NormalizedString,
             "token" => Token,
@@ -473,6 +475,14 @@ fn is_duration(value: &str) -> bool {
     }
 }
 
+/// A Gregorian value with a UTC timezone written `Z`, as it also may be written `+00:00` or `-00:00`.
+fn utc_as_z(value: &str) -> Cow<'_, str> {
+    match value.strip_suffix("+00:00").or_else(|| value.strip_suffix("-00:00")) {
+        Some(rest) => Cow::Owned(format!("{rest}Z")),
+        None => Cow::Borrowed(value),
+    }
+}
+
 /// A duration as signed months and seconds, from text `is_duration` accepts.
 fn duration_value(value: &str) -> Option<(i128, f64)> {
     let negative = value.starts_with('-');
@@ -701,11 +711,6 @@ impl SimpleType {
             "false" | "0" => Some(false),
             _ => None,
         };
-        // A UTC timezone is written Z, +00:00 or -00:00
-        let utc = |v: &str| match v.strip_suffix("+00:00").or_else(|| v.strip_suffix("-00:00")) {
-            Some(rest) => format!("{rest}Z"),
-            None => v.to_string(),
-        };
         a == b
             || match self.primitive() {
                 Some(builtin) if builtin.is_numeric() => self.compare(a, b) == Some(std::cmp::Ordering::Equal),
@@ -716,7 +721,7 @@ impl SimpleType {
                 Some(Builtin::HexBinary) => a.eq_ignore_ascii_case(b),
                 Some(Builtin::Base64Binary) => a.bytes().filter(|&c| c != b' ').eq(b.bytes().filter(|&c| c != b' ')),
                 Some(Builtin::GYear | Builtin::GYearMonth | Builtin::GMonth | Builtin::GMonthDay | Builtin::GDay) => {
-                    utc(a) == utc(b)
+                    utc_as_z(a) == utc_as_z(b)
                 }
                 _ => false,
             }
@@ -768,7 +773,8 @@ impl SimpleType {
                     _ => Some(if builtin == Builtin::Time { a.cmp(b) } else { compare_dated(a, b) }),
                 }
             }
-            Some(Builtin::GYear | Builtin::GYearMonth) => Some(compare_dated(a, b.trim())),
+            Some(Builtin::GYear | Builtin::GYearMonth) => Some(compare_dated(&utc_as_z(a), &utc_as_z(b.trim()))),
+            Some(Builtin::GMonth | Builtin::GMonthDay | Builtin::GDay) => Some(utc_as_z(a).cmp(&utc_as_z(b.trim()))),
             Some(Builtin::Duration) => compare_durations(a, b.trim()),
             _ => Some(a.cmp(b.trim())),
         }
@@ -1107,6 +1113,7 @@ impl<'d> Compiler<'d> {
                 None => SimpleType::any(),
             },
         };
+        let base_type = base.clone();
         let mut facets = Facets::default();
         let mut any = false;
         // The patterns of a step are alternatives: one this engine does not support leaves them all unchecked
@@ -1146,9 +1153,9 @@ impl<'d> Compiler<'d> {
         if unsupported_pattern {
             facets.patterns.clear();
         }
-        // Enumerated values are whitespace-normalized as the values they are compared with
+        // Enumerated values are values of the base type, whitespace-normalized as it is
         for value in &mut facets.enumeration {
-            *value = base.normalized(value).into_owned();
+            *value = base_type.normalized(value).into_owned();
         }
         if any {
             base.facets.push(facets);
@@ -1980,6 +1987,8 @@ mod tests {
         assert!(check(&xsd("xs:date", "enumeration", "2020-01-01Z"), "<r>2020-01-01+00:00</r>").is_ok());
         assert!(check(&xsd("xs:gMonthDay", "enumeration", "--12-25+00:00"), "<r>--12-25Z</r>").is_ok());
         assert!(check(&xsd("xs:gYear", "enumeration", "2020"), "<r>2020Z</r>").is_err());
+        assert!(check(&xsd("xs:gMonthDay", "maxInclusive", "--12-25+00:00"), "<r>--12-25Z</r>").is_ok());
+        assert!(check(&xsd("xs:gYear", "minInclusive", "2020-00:00"), "<r>2020Z</r>").is_ok());
         assert!(check(&xsd("xs:hexBinary", "enumeration", "0F"), "<r>0f</r>").is_ok());
         assert!(check(&xsd("xs:base64Binary", "enumeration", "Zm 9v"), "<r>Zm9v</r>").is_ok());
         assert!(check(&xsd("xs:base64Binary", "enumeration", "Zm9v"), "<r>Zm9w</r>").is_err());
@@ -2022,6 +2031,12 @@ mod tests {
         assert!(check(&xsd("xs:string", "5 "), "<r>5</r>").is_err());
         // A token collapses it in both
         assert!(check(&xsd("xs:token", " New  York"), "<r>New York </r>").is_ok());
+        assert!(check(&xsd("xs:anyURI", "http://x"), "<r> http://x </r>").is_ok());
+        // The value is one of the base type's: a whiteSpace facet beside it does not apply to it
+        let collapsed = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType>
+            <xs:restriction base="xs:normalizedString"><xs:enumeration value="a  b"/><xs:whiteSpace value="collapse"/>
+            </xs:restriction></xs:simpleType></xs:element></xs:schema>"#;
+        assert!(check(collapsed, "<r>a  b</r>").is_err());
     }
 
     #[test]

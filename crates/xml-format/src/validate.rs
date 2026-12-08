@@ -705,8 +705,8 @@ impl SimpleType {
             || (self.primitive().is_some_and(Builtin::is_numeric)
                 && self.compare(a, b) == Some(std::cmp::Ordering::Equal))
             || (self.primitive() == Some(Builtin::Boolean) && boolean(a).is_some() && boolean(a) == boolean(b))
-            || (self.primitive() == Some(Builtin::Duration)
-                && compare_durations(a, b) == Some(std::cmp::Ordering::Equal))
+            || (matches!(self.primitive(), Some(Builtin::Duration | Builtin::Date | Builtin::DateTime | Builtin::Time))
+                && self.compare(a, b) == Some(std::cmp::Ordering::Equal))
     }
 
     /// Whether two texts are the same value of the type, as a fixed value must be.
@@ -734,10 +734,26 @@ impl SimpleType {
             }
             Some(builtin @ (Builtin::Date | Builtin::DateTime | Builtin::Time)) => {
                 let b = b.trim();
-                if let (Some(x), Some(y)) = (instant(a, builtin), instant(b, builtin)) {
-                    return Some(x.cmp(&y));
+                // A value without a timezone is read as UTC, and is in fact up to 14 hours either side of it
+                let at = |text: &str| match instant(text, builtin) {
+                    Some(at) => Some((at, true)),
+                    None => instant(&format!("{text}Z"), builtin).map(|at| (at, false)),
+                };
+                match (at(a), at(b)) {
+                    (Some((x, zoned_x)), Some((y, zoned_y))) if zoned_x == zoned_y => Some(x.cmp(&y)),
+                    (Some((x, zoned_x)), Some((y, _))) => {
+                        let (local, zoned) = if zoned_x { (&y, &x) } else { (&x, &y) };
+                        let order = if (local.0 + 840, &local.1) < (zoned.0, &zoned.1) {
+                            std::cmp::Ordering::Less
+                        } else if (local.0 - 840, &local.1) > (zoned.0, &zoned.1) {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            return None;
+                        };
+                        Some(if zoned_x { order.reverse() } else { order })
+                    }
+                    _ => Some(if builtin == Builtin::Time { a.cmp(b) } else { compare_dated(a, b) }),
                 }
-                Some(if builtin == Builtin::Time { a.cmp(b) } else { compare_dated(a, b) })
             }
             Some(Builtin::GYear | Builtin::GYearMonth) => Some(compare_dated(a, b.trim())),
             Some(Builtin::Duration) => compare_durations(a, b.trim()),
@@ -1927,6 +1943,28 @@ mod tests {
     fn check(xsd: &str, xml: &str) -> Result<(), String> {
         let validator = Validator::new(xsd.as_bytes(), None)?;
         validator.validate(xml.as_bytes(), &mut Document::default())
+    }
+
+    #[test]
+    fn date_time_order() {
+        let xsd = |base: &str, facet: &str, value: &str| {
+            format!(
+                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType>
+                <xs:restriction base="{base}"><xs:{facet} value="{value}"/></xs:restriction></xs:simpleType>
+                </xs:element></xs:schema>"#
+            )
+        };
+        assert!(check(&xsd("xs:time", "maxInclusive", "10:00:00.5"), "<r>10:00:00.50</r>").is_ok());
+        assert!(check(&xsd("xs:time", "maxInclusive", "10:00:00.5"), "<r>10:00:00.51</r>").is_err());
+        let max = xsd("xs:dateTime", "maxInclusive", "2020-01-01T10:00:00.5");
+        assert!(check(&max, "<r>2020-01-01T10:00:00.500</r>").is_ok());
+        assert!(check(&max, "<r>2020-01-01T09:00:00Z</r>").is_err());
+        assert!(check(&max, "<r>2019-12-31T09:00:00Z</r>").is_ok());
+        let one = xsd("xs:dateTime", "enumeration", "2020-01-01T10:00:00+01:00");
+        assert!(check(&one, "<r>2020-01-01T09:00:00Z</r>").is_ok());
+        assert!(check(&one, "<r>2020-01-01T09:00:00</r>").is_err());
+        assert!(check(&xsd("xs:time", "enumeration", "10:00:00.0"), "<r>10:00:00</r>").is_ok());
+        assert!(check(&xsd("xs:date", "enumeration", "2020-01-01Z"), "<r>2020-01-01+00:00</r>").is_ok());
     }
 
     #[test]

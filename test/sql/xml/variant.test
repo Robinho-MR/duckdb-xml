@@ -1,0 +1,181 @@
+# name: test/sql/xml/variant.test
+# description: Reading XML as VARIANT: single_variant_column, VARIANT columns and from_xml
+# group: [xml]
+
+require xml
+
+require json
+
+# Each record as one VARIANT, typed as the inference would type its values
+query IIIII
+SELECT book.title, variant_typeof(book.price), book.price::DOUBLE, variant_typeof(book.tags.tag), book._id
+FROM read_xml('data/xml/books.xml', single_variant_column='book')
+----
+XML Developer's Guide	DOUBLE	44.95	ARRAY(2)	bk101
+Midnight Rain	DOUBLE	5.95	VARCHAR	bk102
+Maeve <Ascendant>	UINT64	5.0	VARIANT_NULL	bk103
+
+# Records keep only the fields they have
+query I
+SELECT variant_typeof(book) FROM read_xml('data/xml/variant.xml', single_variant_column='book')
+----
+OBJECT(_id, _lang, author, empty, note, price, tag, title)
+OBJECT(_id, flag, price, tag, title)
+
+query II
+SELECT count(*), count(v) FROM read_xml('data/xml/variant.xml', single_variant_column='v')
+----
+2	2
+
+query I
+SELECT book FROM read_xml('data/xml/variant.xml', single_variant_column='book', exclude_attributes=true) LIMIT 1
+----
+{'author': {'first': Ann, 'last': Lee}, 'empty': NULL, 'note': hello, 'price': 5.95, 'tag': [a, b], 'title': Rain & Sun}
+
+statement error
+SELECT * FROM read_xml('data/xml/variant.xml', single_variant_column='book', columns={a: 'INT'})
+----
+single_variant_column cannot be combined
+
+statement error
+SELECT * FROM read_xml('data/xml/variant.xml', single_variant_column='')
+----
+must not be empty
+
+# VARIANT columns and fields: an element with attributes or children is an object, repeated ones an array
+query IIIIII
+SELECT author, price, variant_typeof(price), tag, note, empty
+FROM read_xml('data/xml/variant.xml',
+    column_types={author: 'VARIANT', price: 'VARIANT', tag: 'VARIANT[]', note: 'VARIANT', empty: 'VARIANT'})
+----
+{'first': Ann, 'last': Lee}	5.95	DOUBLE	[a, b]	{'_VALUE': hello, '_type': x}	NULL
+NULL	7	UINT64	[c]	NULL	NULL
+
+query I
+SELECT book FROM read_xml('data/xml/variant.xml', row_tag='catalog', columns={book: 'STRUCT(author VARIANT, flag VARIANT)[]'})
+----
+[{'author': {'first': Ann, 'last': Lee}, 'flag': NULL}, {'author': NULL, 'flag': true}]
+
+query I
+SELECT whole FROM read_xml('data/xml/variant.xml', row_tag='catalog', columns={whole: 'VARIANT'})
+----
+NULL
+
+# from_xml with a VARIANT schema; to_xml writes it back
+query I
+SELECT from_xml(x, 'VARIANT')::VARCHAR
+FROM (VALUES ('<a x="1"><b>2</b><c>hi</c><b>3.5</b>t<b/></a>'), ('<a>7</a>'), ('<a/>'), ('not xml'), (NULL)) t(x)
+----
+{'_VALUE': t, '_x': 1, 'b': [2, 3.5, NULL], 'c': hi}
+7
+NULL
+NULL
+NULL
+
+query II
+SELECT variant_typeof(v.n), variant_typeof(v.f)
+FROM (SELECT from_xml('<a><n>-12</n><f>1e3</f></a>', 'VARIANT') v)
+----
+INT64	DOUBLE
+
+query III
+SELECT variant_typeof(v.t), variant_typeof(v.s), variant_typeof(v.h)
+FROM (SELECT from_xml('<a><t>TRUE</t><s>007x</s><h>99999999999999999999999</h></a>', 'VARIANT') v)
+----
+BOOL_TRUE	VARCHAR	VARCHAR
+
+query I
+SELECT to_xml(from_xml('<a x="1"><b>2</b><b>3.5</b><c>hi</c><d><e>q</e></d></a>', 'VARIANT'), 'a')
+----
+<a x="1"><b>2</b><b>3.5</b><c>hi</c><d><e>q</e></d></a>
+
+# Escaping in keys and values
+query I
+SELECT from_xml('<a q="&quot;\"><b>x\y&#10;</b></a>', 'VARIANT')::JSON
+----
+{"_q":"\"\\","b":"x\\y"}
+
+# DuckDB bounds how deeply a VARIANT nests: deeper elements are an error of the record
+query I
+SELECT length(from_xml('<r>' || repeat('<a><b/>', 62) || 'x' || repeat('<b/></a><a/>', 62) || '</r>', 'VARIANT')::VARCHAR) > 0
+----
+true
+
+query I
+SELECT from_xml('<r>' || repeat('<a>', 100) || 'x' || repeat('</a>', 100) || '</r>', 'VARIANT')
+----
+NULL
+
+# A JSON column holds the element as JSON, as a VARIANT does, and is written back as elements
+query I
+SELECT from_xml('<r><a><b>1</b><b>x</b></a><c>not json</c><e/></r>', 'a JSON, c JSON, e JSON')
+----
+{'a': '{"b":[1,"x"]}', 'c': '"not json"', 'e': NULL}
+
+query II
+SELECT from_xml('<r a="1"><b>2</b></r>', 'JSON') v, typeof(v)
+----
+{"_a":1,"b":2}	JSON
+
+statement ok
+COPY (SELECT '{"b":[1,2],"_x":3,"c":{"d":"t"}}'::JSON AS j, '[1,2]'::JSON AS l) TO '__TEST_DIR__/json_columns.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/json_columns.xml')
+----
+<ROWS><ROW><j x="3"><b>1</b><b>2</b><c><d>t</d></c></j><l>1</l><l>2</l></ROW></ROWS>
+
+query II
+FROM read_xml('__TEST_DIR__/json_columns.xml', columns={'j': 'JSON', 'l': 'JSON[]'})
+----
+{"_x":3,"b":[1,2],"c":{"d":"t"}}	[1, 2]
+
+# namespace declarations are not attributes, also when namespaces are kept
+query I
+SELECT from_xml('<row id="2"><a>3</a><q:b xmlns:q="urn:q">4</q:b></row>', 'VARIANT')
+----
+{'_id': 2, 'a': 3, 'q:b': 4}
+
+# a repeated element of a VARIANT field, as COPY writes a list, is an array of its occurrences
+query I
+SELECT from_xml('<r><v>1</v><v/><v><a>2</a></v><n>5</n></r>', 'v VARIANT, n INT')
+----
+{'v': [1, NULL, {'a': 2}], 'n': 5}
+
+statement ok
+COPY (SELECT 1 AS i, '[1, "two", {"a": 3}]'::JSON::VARIANT AS v) TO '__TEST_DIR__/variant_list.xml' (FORMAT xml)
+
+query II
+FROM read_xml('__TEST_DIR__/variant_list.xml', columns={'i': 'INT', 'v': 'VARIANT'})
+----
+1	[1, two, {'a': 3}]
+
+# also a MAP's VARIANT value, from the repeats next to each other, as for LIST values
+query I
+SELECT from_xml('<r><m><k>1</k><k>2</k><j>3</j></m></r>', 'm MAP(VARCHAR, VARIANT)')
+----
+{'m': {k=[1, 2], j=3}}
+
+# an xml_table VARIANT column takes attributes, text and values as scalars
+query I
+SELECT xml_table('<r><a x="1" y="t">t</a></r>', '/r/a', 'v VARIANT PATH ''@x'', t VARIANT PATH ''text()'', n VARIANT PATH ''count(*)'', l VARIANT[] PATH ''@*'', e VARIANT PATH ''@nope''')
+----
+[{'v': 1, 't': t, 'n': 0, 'l': [1, t], 'e': NULL}]
+
+# a VARIANT list of lists keeps each inner list in an element of its own
+statement ok
+COPY (SELECT [[1], NULL]::INT[][]::VARIANT AS v) TO '__TEST_DIR__/variant_nested_list.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/variant_nested_list.xml')
+----
+<ROWS><ROW><v><item>1</item></v><v>NIL</v></ROW></ROWS>
+
+# with trim_whitespace = false, a VARIANT keeps whitespace-only text of an element with attributes but no children
+statement ok
+COPY (SELECT '<R><ROW><s>  </s><t k="1">  </t><u> <x>1</x> </u></ROW></R>' AS c) TO '__TEST_DIR__/variant_ws.xml' (FORMAT csv, header false, quote '')
+
+query I
+FROM read_xml('__TEST_DIR__/variant_ws.xml', trim_whitespace=false, single_variant_column=true)
+----
+{'s': '  ', 't': {'_VALUE': '  ', '_k': 1}, 'u': {'x': 1}}

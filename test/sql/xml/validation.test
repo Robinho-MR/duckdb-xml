@@ -1,0 +1,166 @@
+# name: test/sql/xml/validation.test
+# description: Validating records against an XML Schema: read_xml's row_validation_xsd, xml_valid and xml_validate
+# group: [xml]
+
+require xml
+
+# Valid records read as usual
+query I
+SELECT _id FROM read_xml('data/xml/books.xml', row_validation_xsd='data/xml/books.xsd')
+----
+bk101
+bk102
+bk103
+
+# An invalid record is an error, as a malformed one is
+statement error
+SELECT * FROM read_xml('data/xml/books_invalid.xml', row_validation_xsd='data/xml/books.xsd')
+----
+<REGEX>:.*record 2 of .*books_invalid.xml.* is not valid against the row_validation_xsd: the text of <price> "5.955" has more than 2 fraction digits.*
+
+query I
+SELECT _id FROM read_xml('data/xml/books_invalid.xml', row_validation_xsd='data/xml/books.xsd', ignore_errors=true)
+----
+bk101
+bk107
+
+# PERMISSIVE keeps invalid records as text
+query II
+SELECT _id, coalesce(_corrupt_record LIKE '<book id="bk104" available="yes">%', false) FROM read_xml('data/xml/books_invalid.xml', row_validation_xsd='data/xml/books.xsd', mode='PERMISSIVE')
+----
+bk101	false
+NULL	false
+NULL	false
+NULL	true
+NULL	false
+NULL	false
+bk107	false
+
+# The row tag, also as a path, names the declaration
+query I
+SELECT count(*) FROM read_xml('data/xml/books_invalid.xml', row_validation_xsd='data/xml/books.xsd', row_tag='/catalog/book', ignore_errors=true)
+----
+2
+
+query I
+SELECT count(*) FROM read_xml_objects('data/xml/books_invalid.xml', row_validation_xsd='data/xml/books.xsd', ignore_errors=true)
+----
+2
+
+# The schema also gives the columns
+query II
+SELECT _id, price FROM read_xml('data/xml/books_invalid.xml', xsd='data/xml/books.xsd', row_validation_xsd='data/xml/books.xsd', ignore_errors=true)
+----
+bk101	44.95
+bk107	4.95
+
+statement error
+SELECT * FROM read_xml('data/xml/books.xml', row_validation_xsd='data/xml/books.xml')
+----
+<REGEX>:.*row_validation_xsd .*books.xml.*: the document element is <catalog>, not <xs:schema>.*
+
+statement error
+SELECT * FROM read_xml('data/xml/books.xml', row_validation_xsd='data/xml/books.xsd', row_tag='magazine')
+----
+<REGEX>:.*the XSD declares no element <magazine>.*
+
+statement error
+SELECT * FROM read_xml('data/xml/books.xml', row_validation_xsd='data/xml/missing.xsd')
+----
+<REGEX>:.*missing.xsd.*
+
+# Why each record is invalid
+query I
+SELECT xml_validate(xml, (SELECT content FROM read_text('data/xml/books.xsd'))) FROM read_xml_objects('data/xml/books_invalid.xml')
+----
+NULL
+the text of <price> "5.955" has more than 2 fraction digits
+<book> lacks the required attribute id
+attribute available of <book>: "yes" is not a valid value of its type
+<book> has an unexpected child element <title>
+<book> has an undeclared attribute x:note
+NULL
+
+statement ok
+CREATE TABLE schemas AS SELECT * FROM (VALUES
+	('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="n" type="xs:int"/></xs:schema>'),
+	('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="n"><xs:simpleType><xs:restriction base="xs:string"><xs:maxLength value="2"/></xs:restriction></xs:simpleType></xs:element></xs:schema>')
+) t(xsd)
+
+query IIII
+SELECT xml_valid('<n>12</n>', xsd), xml_valid('<n>123</n>', xsd), xml_valid('<n>ab</n>', xsd), xml_validate('<m/>', xsd) FROM schemas
+----
+true	true	false	the XSD declares no element <m>
+true	false	true	the XSD declares no element <m>
+
+query III
+SELECT xml_valid(NULL, xsd), xml_validate('<n>1</n>', NULL), xml_validate('<n>1', xsd) FROM schemas LIMIT 1
+----
+NULL	NULL	not well-formed: unclosed element <n> at byte 0
+
+# A schema that does not compile is an error
+statement error
+SELECT xml_valid('<n/>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="n" type="nope"/></xs:schema>')
+----
+<REGEX>:.*xml_valid: the XSD refers to an unknown type nope.*
+
+statement error
+SELECT xml_valid('<n/>', 'not xml')
+----
+<REGEX>:.*xml_valid: the XSD is not well-formed.*
+
+# Patterns, which are alternatives within a restriction
+query III
+SELECT xml_valid(x, '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="code"><xs:simpleType><xs:restriction base="xs:token"><xs:pattern value="[A-Z]{2}\d{3}"/><xs:pattern value="x-\p{Ll}+"/></xs:restriction></xs:simpleType></xs:element></xs:schema>') v, x, xml_validate(x, '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="code"><xs:simpleType><xs:restriction base="xs:token"><xs:pattern value="[A-Z]{2}\d{3}"/><xs:pattern value="x-\p{Ll}+"/></xs:restriction></xs:simpleType></xs:element></xs:schema>')
+FROM (VALUES ('<code>AB123</code>'), ('<code> x-abc </code>'), ('<code>AB1234</code>'), ('<code>x-Abc</code>')) t(x)
+----
+true	<code>AB123</code>	NULL
+true	<code> x-abc </code>	NULL
+false	<code>AB1234</code>	the text of <code> "AB1234" does not match the pattern of its type
+false	<code>x-Abc</code>	the text of <code> "x-Abc" does not match the pattern of its type
+
+# dates must be days of their month, and times of a day
+query IIIIII
+SELECT xml_valid('<d>2024-02-29</d>', x), xml_valid('<d>2023-02-29</d>', x), xml_valid('<d>2024-04-31</d>', x), xml_valid('<d>1900-02-29</d>', x), xml_valid('<d>2000-02-29</d>', x), xml_valid('<d>2024-02-30Z</d>', x)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="d" type="xs:date"/></xs:schema>' AS x)
+----
+true	false	false	false	true	false
+
+query IIIII
+SELECT xml_valid('<t>24:00:00</t>', x), xml_valid('<t>24:30:00</t>', x), xml_valid('<t>12:00:60</t>', x), xml_valid('<t>12:00:00+14:00</t>', x), xml_valid('<t>12:00:00+14:30</t>', x)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="t" type="xs:time"/></xs:schema>' AS x)
+----
+true	false	false	true	false
+
+# names are checked by their characters, and a whiteSpace facet changes how text is normalized
+query IIIII
+SELECT xml_valid('<v>a:b</v>', replace(x, 'T', 'NCName')), xml_valid('<v>a:b</v>', replace(x, 'T', 'Name')), xml_valid('<v>1a</v>', replace(x, 'T', 'ID')), xml_valid('<v>1a</v>', replace(x, 'T', 'NMTOKEN')), xml_valid('<v>en_US</v>', replace(x, 'T', 'language'))
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v" type="xs:T"/></xs:schema>' AS x)
+----
+false	true	false	true	false
+
+query II
+SELECT xml_valid('<v>  a   b </v>', x), xml_valid('<v>a  b</v>', x)
+FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="v"><xs:simpleType><xs:restriction base="xs:string"><xs:whiteSpace value="collapse"/><xs:length value="3"/></xs:restriction></xs:simpleType></xs:element></xs:schema>' AS x)
+----
+true	true
+
+# Text that is only whitespace is still text: a string of length one, and what a pattern matches
+query III
+SELECT xml_valid('<r> </r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:string"><xs:minLength value="1"/></xs:restriction></xs:simpleType></xs:element></xs:schema>'),
+    xml_valid('<r>&#10;</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="\n"/></xs:restriction></xs:simpleType></xs:element></xs:schema>'),
+    xml_valid('<r><s>a</s> </r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="s"/></xs:sequence></xs:complexType></xs:element></xs:schema>')
+----
+true	true	true
+
+# substitution groups (an abstract head stands for its members) and xsi:type
+query IIII
+SELECT xml_validate('<r><s>1</s></r>', x), xml_validate('<r><h>1</h></r>', x), xml_validate('<r><s xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xs:string">a</s></r>', x), xml_validate('<r><s xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="T">a</s></r>', x) FROM (SELECT '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="h" type="xs:string" abstract="true"/><xs:element name="s" substitutionGroup="h" type="xs:int"/><xs:element name="r"><xs:complexType><xs:sequence><xs:element ref="h"/></xs:sequence></xs:complexType></xs:element></xs:schema>' x)
+----
+NULL	<r> has an unexpected child element <h>	NULL	<s> has an xsi:type T the XSD does not define
+
+# a pattern that is not a regular expression is an error, not a facet left out
+statement error
+SELECT xml_valid('<r>zzz</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType><xs:restriction base="xs:string"><xs:pattern value="[a-c"/></xs:restriction></xs:simpleType></xs:element></xs:schema>')
+----
+invalid pattern "[a-c"

@@ -1,0 +1,438 @@
+# name: test/sql/xml/write.test
+# description: COPY TO (FORMAT xml)
+# group: [xml]
+
+require xml
+
+statement ok
+CREATE TABLE t AS SELECT i AS _id, i * 1.5 AS v, 'a<b' || i AS s, [i, i + 1] AS l, NULL::INT AS n, DATE '2024-01-01' + i::INT AS d, {'k': i} AS st FROM range(3) t(i)
+
+statement ok
+COPY t TO '__TEST_DIR__/t.xml' (FORMAT xml, root_tag 'data', row_tag 'rec')
+
+query IIIIII
+FROM read_xml('__TEST_DIR__/t.xml')
+----
+0	0.0	a<b0	[0, 1]	2024-01-01	{'k': 0}
+1	1.5	a<b1	[1, 2]	2024-01-02	{'k': 1}
+2	3.0	a<b2	[2, 3]	2024-01-03	{'k': 2}
+
+query I
+SELECT xpath_string(content, '/data/rec[2]/@id') FROM read_text('__TEST_DIR__/t.xml')
+----
+1
+
+# NULL is left out, unless null_value is set
+query I
+SELECT xpath_count(content, '//n') FROM read_text('__TEST_DIR__/t.xml')
+----
+0
+
+statement ok
+COPY t TO '__TEST_DIR__/t_null.xml' (FORMAT xml, null_value 'NULL', pretty false, declaration false)
+
+query I
+SELECT xpath_count(content, '//n[. = "NULL"]') FROM read_text('__TEST_DIR__/t_null.xml')
+----
+3
+
+foreach ext gz zst bz2
+
+statement ok
+COPY (SELECT i, 'x' || i AS s FROM range(250000) t(i)) TO '__TEST_DIR__/big.xml.${ext}' (FORMAT xml, batch_size 10000)
+
+query III
+SELECT count(*), sum(i), max(s) FROM read_xml('__TEST_DIR__/big.xml.${ext}')
+----
+250000	31249875000	x99999
+
+endloop
+
+# a round trip of a nested file
+statement ok
+COPY (FROM read_xml('data/xml/nested.xml')) TO '__TEST_DIR__/nested.xml' (FORMAT xml)
+
+query I
+SELECT count(*) FROM (FROM read_xml('data/xml/nested.xml') EXCEPT FROM read_xml('__TEST_DIR__/nested.xml'))
+----
+0
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, row_tag 'a b')
+----
+is not an element name
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, nope 1)
+----
+unknown option
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, encoding 'latin1')
+----
+only UTF-8
+
+# the inner lists of a list of lists are written as elements named array_element_name
+statement ok
+COPY (SELECT [[1, 2], [3]] m, 1 id) TO '__TEST_DIR__/nested_lists.xml' (FORMAT xml, array_element_name 'v', pretty false)
+
+query I
+SELECT content LIKE '%<m><v>1</v><v>2</v></m><m><v>3</v></m>%' FROM read_text('__TEST_DIR__/nested_lists.xml')
+----
+true
+
+query II
+FROM read_xml('__TEST_DIR__/nested_lists.xml', columns={'m': 'INT[][]', 'id': 'INT'})
+----
+[[1, 2], [3]]	1
+
+statement error
+COPY (SELECT [[1]] m) TO '__TEST_DIR__/bad.xml' (FORMAT xml, array_element_name '1x')
+----
+array_element_name
+
+# The root tag can carry attributes, as Spark's rootTag does
+statement ok
+COPY t TO '__TEST_DIR__/ns.xml' (FORMAT xml, root_tag 'data xmlns:p="urn:p" version=''2''')
+
+query II
+SELECT xpath_string(content, '/data/@version'), xpath_count(content, '/data/ROW') FROM read_text('__TEST_DIR__/ns.xml')
+----
+2	3
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/ns.xml')
+----
+3
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data version=2')
+----
+<REGEX>:.*the attributes of root_tag 'data version=2' are not well-formed.*
+
+statement error
+COPY (SELECT 1 AS a) TO '__TEST_DIR__/root_dup.xml' (FORMAT xml, root_tag 'data v="1" v="2"')
+----
+<REGEX>:.*the attributes of root_tag 'data v="1" v="2"' are not well-formed.*
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data a="<"')
+----
+<REGEX>:.*not well-formed.*
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data a="x&y"')
+----
+<REGEX>:.*not well-formed.*
+
+statement error
+COPY t TO '__TEST_DIR__/bad.xml' (FORMAT xml, root_tag 'data 1a="x"')
+----
+<REGEX>:.*not well-formed.*
+
+statement ok
+COPY t TO '__TEST_DIR__/root_attrs.xml' (FORMAT xml, root_tag 'data a="x&amp;y" b="&#65;"')
+
+query I
+SELECT xml_valid(content) FROM read_text('__TEST_DIR__/root_attrs.xml')
+----
+true
+
+# Every type is written as to_xml writes it: dates, timestamps and decimals from their vectors, nested types recursively
+statement ok
+CREATE TABLE typed AS SELECT
+	i AS _id,
+	CASE WHEN i % 7 = 0 THEN NULL ELSE DATE '2000-01-01' + (i * 37)::INT END AS _d,
+	CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN DATE '0044-03-15' - INTERVAL 100 YEAR WHEN 2 THEN 'infinity'::TIMESTAMP ELSE TIMESTAMP '1960-01-01 00:00:00.5' - to_seconds(i) END AS ts,
+	((i % 70) * 1.25 - 40)::DECIMAL(4,2) AS d4, (i * -123.678)::DECIMAL(9,3) AS d9, (i * 98765432.1)::DECIMAL(18,1) AS d18, (i * 0.000001)::DECIMAL(30,8) AS d30,
+	CASE WHEN i % 3 = 0 THEN NULL ELSE {'_k': DATE '2020-02-29' + i::INT, 'v': (i / 3)::DECIMAL(10,2), 'n': {'x': CASE WHEN i % 2 = 0 THEN NULL ELSE 'a<&>' || i END, '_y': i}, 'e': [1, NULL, i]} END AS s,
+	[{'a': i, '_b': 'q"' || i}, NULL, {'a': NULL, '_b': NULL}] AS ls,
+	CASE WHEN i % 6 = 0 THEN NULL ELSE [[i, i + 1], [], NULL, [NULL]] END AS ll,
+	MAP {'m1': i, 'm2': NULL} AS mp,
+	(['a','b','c'])[i % 3 + 1]::ENUM('a','b','c') AS en,
+	{'_VALUE': i, '_attr': 'z'} AS sv
+FROM range(3000) t(i)
+
+statement ok
+COPY typed TO '__TEST_DIR__/typed.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT (SELECT content FROM read_text('__TEST_DIR__/typed.xml')) = '<ROWS>' || (SELECT string_agg(to_xml(typed), '' ORDER BY _id) FROM typed) || '</ROWS>' || chr(10)
+----
+true
+
+# doubles are written as DuckDB casts them to VARCHAR, and read back as they were
+statement ok
+CREATE TABLE doubles AS SELECT unnest([1e300, 1e-7, 1e-5, 1e-4, 100.0, 1e15, 1e16, 1.2345678901234568e17, 0.1, 5e-324, 'nan', 'inf', '-inf', -1e-300]::DOUBLE[]) AS d, TRY_CAST(d AS FLOAT) AS fl
+
+statement ok
+COPY doubles TO '__TEST_DIR__/doubles.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT (SELECT content FROM read_text('__TEST_DIR__/doubles.xml')) = '<ROWS>' || (SELECT string_agg(to_xml(doubles), '') FROM doubles) || '</ROWS>' || chr(10)
+----
+true
+
+query I
+SELECT content[1:143] FROM read_text('__TEST_DIR__/doubles.xml')
+----
+<ROWS><ROW><d>1e+300</d></ROW><ROW><d>1e-07</d><fl>1e-07</fl></ROW><ROW><d>1e-05</d><fl>1e-05</fl></ROW><ROW><d>0.0001</d><fl>0.0001</fl></ROW>
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/doubles.xml', columns={'d': 'DOUBLE', 'fl': 'FLOAT'}) r POSITIONAL JOIN doubles o WHERE (r.d IS NOT DISTINCT FROM o.d OR (isnan(r.d) AND isnan(o.d))) AND (r.fl IS NOT DISTINCT FROM o.fl OR (isnan(r.fl) AND isnan(o.fl)))
+----
+14
+
+query I
+SELECT to_xml({'m': MAP {'k1': {'a': 1}, 'k2': NULL}})
+----
+<ROW><m><k1><a>1</a></k1></m></ROW>
+
+# Partitioned writes name their files .xml, and read back with the partitions as columns
+statement ok
+COPY (SELECT i, i % 3 AS p, 'x' || i AS s FROM range(10) t(i)) TO '__TEST_DIR__/xml_parts' (FORMAT xml, PARTITION_BY p)
+
+query III
+SELECT p, count(*), min(s) FROM read_xml('__TEST_DIR__/xml_parts/*/*.xml') WHERE p >= 1 GROUP BY p ORDER BY p
+----
+1	3	x1
+2	3	x2
+
+query I
+SELECT count(*) FROM glob('__TEST_DIR__/xml_parts/p=0/*.xml')
+----
+1
+
+# Names that are not XML names are refused, nested ones too, rather than written as malformed XML
+statement error
+COPY (SELECT {'k y': 1} AS st) TO '__TEST_DIR__/bad_names.xml' (FORMAT xml)
+----
+field "k y" of column "st" is not a valid XML name
+
+statement error
+COPY (SELECT [{'_a b': 1}] AS st) TO '__TEST_DIR__/bad_names.xml' (FORMAT xml)
+----
+field "_a b" of column "st" is not a valid XML name
+
+statement error
+COPY (SELECT MAP {'ok': 1, '2': 2} AS m) TO '__TEST_DIR__/bad_names.xml' (FORMAT xml)
+----
+'2' is not a valid XML name
+
+statement error
+SELECT to_xml({'a b': 1})
+----
+'a b' is not a valid XML name
+
+statement error
+SELECT to_xml(MAP {'a<b': 1})
+----
+'a<b' is not a valid XML name
+
+# BLOBs are written in DuckDB's text form and read back from it, as the VARCHAR to BLOB cast does
+statement ok
+COPY (SELECT '\x00\xFFa'::BLOB AS b, 'x'::BLOB AS c) TO '__TEST_DIR__/blob.xml' (FORMAT xml)
+
+query II
+SELECT b = '\x00\xFFa'::BLOB, c FROM read_xml('__TEST_DIR__/blob.xml', columns={'b': 'BLOB', 'c': 'BLOB'})
+----
+true	x
+
+query I
+SELECT from_xml('<r><b>a\b</b></r>', 'b BLOB') IS NULL
+----
+true
+
+# carriage returns are written as references wherever they are, so that they read back
+query I
+SELECT from_xml(to_xml({'s': 'a' || chr(13) || 'b&c' || chr(13) || chr(10) || '<'}), 's VARCHAR').s = 'a' || chr(13) || 'b&c' || chr(13) || chr(10) || '<'
+----
+true
+
+statement ok
+COPY (SELECT 'a' || chr(13) || 'b&c' || chr(13) AS s) TO '__TEST_DIR__/cr.xml' (FORMAT xml)
+
+query I
+SELECT s = 'a' || chr(13) || 'b&c' || chr(13) FROM read_xml('__TEST_DIR__/cr.xml', columns={'s': 'VARCHAR'}, trim_whitespace=false)
+----
+true
+
+# null_value writes the NULLs inside lists and structs too, and they read back as NULL
+statement ok
+COPY (SELECT [1, NULL, 2] AS l, {'a': NULL, 'b': 1} AS s, [[1], NULL, [NULL], []] AS ll, [{'p': 1}, NULL] AS ls) TO '__TEST_DIR__/nested_nulls.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/nested_nulls.xml')
+----
+<ROWS><ROW><l>1</l><l>NIL</l><l>2</l><s><a>NIL</a><b>1</b></s><ll><item>1</item></ll><ll>NIL</ll><ll><item>NIL</item></ll><ll></ll><ls><p>1</p></ls><ls>NIL</ls></ROW></ROWS>
+
+query IIII
+FROM read_xml('__TEST_DIR__/nested_nulls.xml', null_value='NIL', columns={'l': 'INT[]', 's': 'STRUCT(a INT, b INT)', 'll': 'INT[][]', 'ls': 'STRUCT(p INT)[]'})
+----
+[1, NULL, 2]	{'a': NULL, 'b': 1}	[[1], NULL, [NULL], []]	[{'p': 1}, NULL]
+
+# values that DuckDB writes but the fast paths do not read convert through DuckDB's cast
+statement ok
+COPY (SELECT date, timestamp, timestamp_s, timestamp_ms, timestamp_ns, time FROM test_all_types()) TO '__TEST_DIR__/extreme_dates.xml' (FORMAT xml)
+
+query I
+SELECT count(*) FROM read_xml('__TEST_DIR__/extreme_dates.xml', columns={'date': 'DATE', 'timestamp': 'TIMESTAMP', 'timestamp_s': 'TIMESTAMP_S', 'timestamp_ms': 'TIMESTAMP_MS', 'timestamp_ns': 'TIMESTAMP_NS', 'time': 'TIME'}) r POSITIONAL JOIN (SELECT date, timestamp, timestamp_s, timestamp_ms, timestamp_ns, time FROM test_all_types()) o
+WHERE r.date IS NOT DISTINCT FROM o.date AND r.timestamp IS NOT DISTINCT FROM o.timestamp AND r.timestamp_s IS NOT DISTINCT FROM o.timestamp_s AND r.timestamp_ms IS NOT DISTINCT FROM o.timestamp_ms AND r.timestamp_ns IS NOT DISTINCT FROM o.timestamp_ns AND r.time IS NOT DISTINCT FROM o.time
+----
+3
+
+# with null_value, a NULL list is still omitted (an element holding NIL is a list of one NULL), and MAP NULLs round trip
+statement ok
+COPY (SELECT NULL::INT[] AS l, [NULL]::INT[] AS l1, MAP {'k': NULL::INT} AS m, NULL::MAP(VARCHAR, INT) AS mn) TO '__TEST_DIR__/list_map_nulls.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/list_map_nulls.xml')
+----
+<ROWS><ROW><l1>NIL</l1><m><k>NIL</k></m><mn>NIL</mn></ROW></ROWS>
+
+query IIII
+FROM read_xml('__TEST_DIR__/list_map_nulls.xml', null_value='NIL', columns={'l': 'INT[]', 'l1': 'INT[]', 'm': 'MAP(VARCHAR, INT)', 'mn': 'MAP(VARCHAR, INT)'})
+----
+NULL	[NULL]	{k=NULL}	NULL
+
+# also for a NULL list in a struct that is a MAP value
+statement ok
+COPY (SELECT MAP {'k': {'f': NULL::INT[], 'g': 1}} AS m) TO '__TEST_DIR__/map_struct_list_null.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/map_struct_list_null.xml')
+----
+<ROWS><ROW><m><k><g>1</g></k></m></ROW></ROWS>
+
+query I
+FROM read_xml('__TEST_DIR__/map_struct_list_null.xml', null_value='NIL', columns={'m': 'MAP(VARCHAR, STRUCT(f INT[], g INT))'})
+----
+{k={'f': NULL, 'g': 1}}
+
+# a NULL inner list of a list of lists in a MAP value holds the null text, as in a column
+statement ok
+COPY (SELECT [[1], NULL]::INT[][] AS c, MAP {'k': [[1], NULL]::INT[][]} AS m) TO '__TEST_DIR__/map_nested_list_null.xml' (FORMAT xml, null_value 'NIL', pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/map_nested_list_null.xml')
+----
+<ROWS><ROW><c><item>1</item></c><c>NIL</c><m><k><item>1</item></k><k>NIL</k></m></ROW></ROWS>
+
+query II
+FROM read_xml('__TEST_DIR__/map_nested_list_null.xml', null_value='NIL', columns={'c': 'INT[][]', 'm': 'MAP(VARCHAR, INT[][])'})
+----
+[[1], NULL]	{k=[[1], NULL]}
+
+# an inner ARRAY of a list is an element of its own, as an inner LIST is
+statement ok
+COPY (SELECT [[1, 2]]::INT[2][] AS a, MAP {'k': [[1, 2]]::INT[2][]} AS m) TO '__TEST_DIR__/nested_array.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/nested_array.xml')
+----
+<ROWS><ROW><a><item>1</item><item>2</item></a><m><k><item>1</item><item>2</item></k></m></ROW></ROWS>
+
+query I
+SELECT to_xml({'a': [[1, 2]]::INT[2][]})
+----
+<ROW><a><item>1</item><item>2</item></a></ROW>
+
+# a character XML 1.0 cannot represent, even as a reference, is an error rather than a document a strict reader rejects
+statement error
+COPY (SELECT 'a' || chr(1) || 'b' AS s) TO '__TEST_DIR__/control.xml' (FORMAT xml)
+----
+<REGEX>:.*contains the character U\+0001, which XML 1.0 cannot represent.*
+
+statement error
+SELECT to_xml({'s': 'x' || chr(65535)})
+----
+<REGEX>:.*contains the character U\+FFFF.*
+
+query I
+SELECT replace(replace(to_xml({'s': 'tab' || chr(9) || 'cr' || chr(13) || chr(10) || 'é'}), chr(10), '\n'), chr(9), '\t')
+----
+<ROW><s>tab\tcr&#13;\né</s></ROW>
+
+# a STRUCT field named with the attribute prefix is an element when nested or the prefix alone, as a column is
+statement ok
+COPY (SELECT {'_': 5, '_l': [1, 2], '_t': {'y': 1}, '_a': 3} AS st, MAP {'k': {'_': 1, '_l': [1], '_a': 2}} AS m) TO '__TEST_DIR__/prefixed_fields.xml' (FORMAT xml, pretty false, declaration false)
+
+query I
+SELECT rtrim(content, chr(10)) FROM read_text('__TEST_DIR__/prefixed_fields.xml')
+----
+<ROWS><ROW><st a="3"><_>5</_><_l>1</_l><_l>2</_l><_t><y>1</y></_t></st><m><k a="2"><_>1</_><_l>1</_l></k></m></ROW></ROWS>
+
+query II
+FROM read_xml('__TEST_DIR__/prefixed_fields.xml', columns={'st': 'STRUCT(_ INT, _l INT[], _t STRUCT(y INT), _a INT)', 'm': 'MAP(VARCHAR, STRUCT(_ INT, _l INT[], _a INT))'})
+----
+{'_': 5, '_l': [1, 2], '_t': {'y': 1}, '_a': 3}	{k={'_': 1, '_l': [1], '_a': 2}}
+
+query I
+SELECT to_xml({'_': 1, '_l': [1, 2], '_a': 3})
+----
+<ROW a="3"><_>1</_><_l>1</_l><_l>2</_l></ROW>
+
+# MAP keys are written as STRUCT fields are: the attribute prefix makes attributes, the value tag text
+query I
+SELECT to_xml({'m': MAP {'_x': '1', 'y': '2', '_VALUE': 't'}})
+----
+<ROW><m x="1"><y>2</y>t</m></ROW>
+
+query I
+SELECT from_xml(to_xml({'m': (from_xml('<r><m a="1"><x>2</x>t</m></r>', 'm MAP(VARCHAR, VARCHAR)')).m}), 'm MAP(VARCHAR, VARCHAR)')
+----
+{'m': {_a=1, x=2, _VALUE=t}}
+
+# A row with both text and child elements is written unindented, so it reads back the same
+statement ok
+COPY (SELECT * FROM (VALUES (1, 't', 'u'), (2, NULL, 'v'), (3, 'w', NULL)) v(i, _VALUE, c)) TO '__TEST_DIR__/mixed_rows.xml' (FORMAT xml)
+
+query I
+SELECT replace(content, chr(10), '|') FROM read_text('__TEST_DIR__/mixed_rows.xml')
+----
+<?xml version="1.0" encoding="UTF-8"?>|<ROWS>|  <ROW>t<i>1</i><c>u</c></ROW>|  <ROW>|    <i>2</i>|    <c>v</c>|  </ROW>|  <ROW>w<i>3</i></ROW>|</ROWS>|
+
+query III
+SELECT i, _VALUE, c FROM read_xml('__TEST_DIR__/mixed_rows.xml', trim_whitespace=false) ORDER BY i
+----
+1	t	u
+2	NULL	v
+3	w	NULL
+
+# Each file is compressed as its own name asks, also the files PARTITION_BY names
+statement ok
+COPY (SELECT range % 2 AS k, range AS v FROM range(6)) TO '__TEST_DIR__/xml_partitions_gz' (FORMAT xml, PARTITION_BY k, FILE_EXTENSION 'xml.gz')
+
+query II
+SELECT regexp_extract(filename, '[^/]*$'), left(hex(content), 4) FROM read_blob('__TEST_DIR__/xml_partitions_gz/*/*') ORDER BY filename
+----
+data_0.xml.gz	1F8B
+data_0.xml.gz	1F8B
+
+query II
+SELECT count(*), sum(v) FROM read_xml('__TEST_DIR__/xml_partitions_gz/*/*.xml.gz')
+----
+6	15
+
+# The value column is text: its name need not be an XML name, as at the top level so in STRUCTs
+statement ok
+COPY (SELECT 1 AS "@id", 'v' AS "#text", {'@k': 2, '#text': 'w'} AS s) TO '__TEST_DIR__/value_name.xml' (FORMAT xml, attribute_prefix '@', value_tag '#text', pretty false, declaration false)
+
+query I
+SELECT trim(content, chr(10)) FROM read_text('__TEST_DIR__/value_name.xml')
+----
+<ROWS><ROW id="1">v<s k="2">w</s></ROW></ROWS>
+
+query III
+SELECT "@id", "#text", s FROM read_xml('__TEST_DIR__/value_name.xml', attribute_prefix='@', value_tag='#text')
+----
+1	v	{'@k': 2, '#text': w}
+
+# to_xml writes a value as COPY writes it: the text of an element before its child elements
+statement ok
+COPY (SELECT {'_k': 1, 'c': 2, '_VALUE': 'x'} AS s) TO '__TEST_DIR__/like_to_xml.xml' (FORMAT xml, pretty false, declaration false)
+
+query II
+SELECT to_xml({'s': {'_k': 1, 'c': 2, '_VALUE': 'x'}}, 'ROW'), trim(content, chr(10)) FROM read_text('__TEST_DIR__/like_to_xml.xml')
+----
+<ROW><s k="1">x<c>2</c></s></ROW>	<ROWS><ROW><s k="1">x<c>2</c></s></ROW></ROWS>

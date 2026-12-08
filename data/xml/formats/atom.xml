@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <title>Example</title>
+  <entry><title type="html">A &amp; B</title><link href="http://a/1" rel="alternate"/><link href="http://a/1.jpg" rel="enclosure"/><id>urn:1</id><updated>2003-12-13T18:30:02Z</updated><media:thumbnail url="t1.jpg"/></entry>
+  <entry><title>C</title><link href="http://a/2"/><id>urn:2</id><updated>2003-12-14T18:30:02+01:00</updated></entry>
+</feed>

@@ -1,0 +1,4 @@
+/build
+/target
+/duckdb_unittest_tempdir
+/test/sql/xml_scratch

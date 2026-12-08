@@ -1030,7 +1030,7 @@ impl<'d> Compiler<'d> {
             let text = || Some(value.trim().to_string());
             any = true;
             match doc.local_name(facet) {
-                "enumeration" => facets.enumeration.push(value.split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
+                "enumeration" => facets.enumeration.push(value.to_string()),
                 "length" => facets.length = number(),
                 "minLength" => facets.min_length = number(),
                 "maxLength" => facets.max_length = number(),
@@ -1058,6 +1058,10 @@ impl<'d> Compiler<'d> {
         }
         if unsupported_pattern {
             facets.patterns.clear();
+        }
+        // Enumerated values are whitespace-normalized as the values they are compared with
+        for value in &mut facets.enumeration {
+            *value = base.normalized(value).into_owned();
         }
         if any {
             base.facets.push(facets);
@@ -1865,6 +1869,23 @@ mod tests {
     fn check(xsd: &str, xml: &str) -> Result<(), String> {
         let validator = Validator::new(xsd.as_bytes(), None)?;
         validator.validate(xml.as_bytes(), &mut Document::default())
+    }
+
+    #[test]
+    fn enumeration_whitespace() {
+        let xsd = |base: &str, value: &str| {
+            format!(
+                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType>
+                <xs:restriction base="{base}"><xs:enumeration value="{value}"/></xs:restriction></xs:simpleType>
+                </xs:element></xs:schema>"#
+            )
+        };
+        // A string keeps its whitespace, in the enumerated value too
+        assert!(check(&xsd("xs:string", "New  York"), "<r>New  York</r>").is_ok());
+        assert!(check(&xsd("xs:string", "New  York"), "<r>New York</r>").is_err());
+        assert!(check(&xsd("xs:string", "5 "), "<r>5</r>").is_err());
+        // A token collapses it in both
+        assert!(check(&xsd("xs:token", " New  York"), "<r>New York </r>").is_ok());
     }
 
     #[test]

@@ -473,6 +473,61 @@ fn is_duration(value: &str) -> bool {
     }
 }
 
+/// A duration as signed months and seconds, from text `is_duration` accepts.
+fn duration_value(value: &str) -> Option<(i128, f64)> {
+    let negative = value.starts_with('-');
+    let rest = value.strip_prefix('-').unwrap_or(value).strip_prefix('P')?;
+    let (mut months, mut seconds) = (0i128, 0f64);
+    let mut in_time = false;
+    let mut number = String::new();
+    for c in rest.chars() {
+        match c {
+            'T' => in_time = true,
+            '0'..='9' | '.' => number.push(c),
+            unit => {
+                let n: f64 = number.parse().ok()?;
+                match (in_time, unit) {
+                    (false, 'Y') => months += number.parse::<i128>().ok()? * 12,
+                    (false, 'M') => months += number.parse::<i128>().ok()?,
+                    (false, 'D') => seconds += n * 86400.0,
+                    (true, 'H') => seconds += n * 3600.0,
+                    (true, 'M') => seconds += n * 60.0,
+                    (true, 'S') => seconds += n,
+                    _ => return None,
+                }
+                number.clear();
+            }
+        }
+    }
+    Some(if negative { (-months, -seconds) } else { (months, seconds) })
+}
+
+/// Orders durations as XSD does, by adding them to four dateTimes; None when they do not agree (P1M and P30D).
+fn compare_durations(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (a, b) = (duration_value(a)?, duration_value(b)?);
+    // Seconds from 1970 of the first of a month, months counted from year 0
+    let first_of = |months: i128| {
+        let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = y.div_euclid(400);
+        let year_of_era = y - era * 400;
+        let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5;
+        let days = era * 146097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719468;
+        days as f64 * 86400.0
+    };
+    let mut order = None;
+    for start in [1696 * 12 + 8, 1697 * 12 + 1, 1903 * 12 + 2, 1903 * 12 + 6] {
+        let x = first_of(start + a.0) + a.1;
+        let y = first_of(start + b.0) + b.1;
+        let this = x.partial_cmp(&y)?;
+        if order.is_some_and(|o| o != this) {
+            return None;
+        }
+        order = Some(this);
+    }
+    order
+}
+
 fn is_base64(value: &str) -> bool {
     let bytes: Vec<u8> = value.bytes().filter(|b| *b != b' ').collect();
     let data = bytes.iter().rposition(|&b| b != b'=').map_or(0, |p| p + 1);
@@ -650,6 +705,8 @@ impl SimpleType {
             || (self.primitive().is_some_and(Builtin::is_numeric)
                 && self.compare(a, b) == Some(std::cmp::Ordering::Equal))
             || (self.primitive() == Some(Builtin::Boolean) && boolean(a).is_some() && boolean(a) == boolean(b))
+            || (self.primitive() == Some(Builtin::Duration)
+                && compare_durations(a, b) == Some(std::cmp::Ordering::Equal))
     }
 
     /// Whether two texts are the same value of the type, as a fixed value must be.
@@ -658,7 +715,7 @@ impl SimpleType {
     }
 
     /// Orders values: numbers by value, dates and times with timezones as instants, else dates by year and then
-    /// their text, and times by their text.
+    /// their text, times by their text, and durations partially (None when not ordered).
     fn compare(&self, a: &str, b: &str) -> Option<std::cmp::Ordering> {
         match self.primitive() {
             Some(builtin) if builtin.is_numeric() => {
@@ -683,6 +740,7 @@ impl SimpleType {
                 Some(if builtin == Builtin::Time { a.cmp(b) } else { compare_dated(a, b) })
             }
             Some(Builtin::GYear | Builtin::GYearMonth) => Some(compare_dated(a, b.trim())),
+            Some(Builtin::Duration) => compare_durations(a, b.trim()),
             _ => Some(a.cmp(b.trim())),
         }
     }
@@ -1869,6 +1927,28 @@ mod tests {
     fn check(xsd: &str, xml: &str) -> Result<(), String> {
         let validator = Validator::new(xsd.as_bytes(), None)?;
         validator.validate(xml.as_bytes(), &mut Document::default())
+    }
+
+    #[test]
+    fn duration_order() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_durations("P1D", "PT23H"), Some(Greater));
+        assert_eq!(compare_durations("PT10H", "PT9H"), Some(Greater));
+        assert_eq!(compare_durations("P1Y", "P12M"), Some(Equal));
+        assert_eq!(compare_durations("P1M", "P27D"), Some(Greater));
+        assert_eq!(compare_durations("P1M", "P30D"), None);
+        assert_eq!(compare_durations("-P1D", "PT0S"), Some(Less));
+        assert_eq!(compare_durations("PT1.5S", "PT1.25S"), Some(Greater));
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:simpleType>
+            <xs:restriction base="xs:duration"><xs:maxInclusive value="PT23H"/></xs:restriction></xs:simpleType>
+            </xs:element></xs:schema>"#;
+        assert!(check(xsd, "<r>PT9H</r>").is_ok());
+        assert!(check(xsd, "<r>P1D</r>").is_err());
+        assert!(check(xsd, "<r>PT100H</r>").is_err());
+        let fixed = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:element name="r" type="xs:duration" fixed="PT1H"/></xs:schema>"#;
+        assert!(check(fixed, "<r>PT60M</r>").is_ok());
+        assert!(check(fixed, "<r>PT61M</r>").is_err());
     }
 
     #[test]

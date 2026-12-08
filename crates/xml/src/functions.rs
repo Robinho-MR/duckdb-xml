@@ -304,7 +304,12 @@ struct UnaryFunction {
 struct UnaryLocal {
     doc: Document,
     out: String,
+    /// The names of the types `schema_of_xml` inferred last: documents mostly share theirs.
+    type_names: Vec<(XmlType, String)>,
 }
+
+/// Types whose names [`UnaryLocal`] keeps.
+const TYPE_NAMES_KEPT: usize = 8;
 
 /// Writes a JSON string literal.
 fn json_string(text: &str, out: &mut String) {
@@ -400,6 +405,21 @@ fn type_name(factory: Factory, ty: &XmlType) -> Result<String> {
     Ok(logical_type_for(factory, &finalize(ty.clone()))?.to_text())
 }
 
+/// [`type_name`], through the names of the types inferred before.
+fn cached_type_name<'c>(factory: Factory, ty: &XmlType, cache: &'c mut Vec<(XmlType, String)>) -> Result<&'c str> {
+    let index = match cache.iter().position(|(known, _)| known == ty) {
+        Some(index) => index,
+        None => {
+            if cache.len() == TYPE_NAMES_KEPT {
+                cache.remove(0);
+            }
+            cache.push((ty.clone(), type_name(factory, ty)?));
+            cache.len() - 1
+        }
+    };
+    Ok(&cache[index].1)
+}
+
 impl ScalarFunctionCallbacks for UnaryFunction {
     type BindData = ();
     type LocalState = UnaryLocal;
@@ -409,7 +429,7 @@ impl ScalarFunctionCallbacks for UnaryFunction {
     }
 
     fn init(&self, _bind: &(), _context: &Context) -> Result<UnaryLocal> {
-        Ok(UnaryLocal { doc: Document::default(), out: String::new() })
+        Ok(UnaryLocal { doc: Document::default(), out: String::new(), type_names: Vec::new() })
     }
 
     fn exec(
@@ -463,7 +483,8 @@ impl ScalarFunctionCallbacks for UnaryFunction {
                             if e.message.contains("nested too deeply") { "" } else { "the XML is not well-formed: " };
                         invalid(format!("{}: {what}{e}", self.name))
                     })?;
-                    local.out.push_str(&type_name(context.factory(), &inferrer.record_type)?);
+                    let name = cached_type_name(context.factory(), &inferrer.record_type, &mut local.type_names)?;
+                    local.out.push_str(name);
                 }
                 TextFunction::Escape => {
                     let mut out = Vec::with_capacity(text.len());

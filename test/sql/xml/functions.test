@@ -212,3 +212,10 @@ statement error
 SELECT schema_of_xml('<!DOCTYPE r [<!ENTITY e "&e;">]><r><x>&e;</x></r>')
 ----
 entities are nested too deeply
+
+# schema_of_xml keeps the types of documents with many different schemas apart
+query I
+SELECT count(*) FILTER (s != 'STRUCT(f' || (i % 12) || ' ' || CASE WHEN i % 2 = 0 THEN 'BIGINT' ELSE 'VARCHAR' END || ')')
+FROM (SELECT i, schema_of_xml('<r><f' || (i % 12) || '>' || CASE WHEN i % 2 = 0 THEN '1' ELSE 'x' END || '</f' || (i % 12) || '></r>') s FROM range(5000) t(i))
+----
+0

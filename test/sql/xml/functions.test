@@ -219,3 +219,11 @@ SELECT count(*) FILTER (s != 'STRUCT(f' || (i % 12) || ' ' || CASE WHEN i % 2 = 
 FROM (SELECT i, schema_of_xml('<r><f' || (i % 12) || '>' || CASE WHEN i % 2 = 0 THEN '1' ELSE 'x' END || '</f' || (i % 12) || '></r>') s FROM range(5000) t(i))
 ----
 0
+
+# XPath keeps whitespace-only text nodes, as its data model has them
+query IIIII
+SELECT xpath_string('<p><b>New</b> <i>York</i></p>', '/p'), xml_extract('<p><b>New</b> <i>York</i></p>', '/p')[1],
+	xpath_long('<a>&#9;</a>', 'string-length(/a)'), xpath_count('<a><b> </b></a>', '/a/b/node()'),
+	xpath_long('<a> <b/> </a>', 'count(/a/node())')
+----
+New York	<p><b>New</b> <i>York</i></p>	1	1	3

@@ -50,9 +50,16 @@ fn bom_length(text: &[u8]) -> usize {
     }
 }
 
-fn parse_document<'d>(doc: &'d mut Document, text: &[u8], function: &str) -> Result<&'d Document> {
-    doc.reparse(text, &ParseOptions::default())
-        .map_err(|e| invalid(format!("{function}: the XML is not well-formed: {e}")))?;
+/// XPath sees every text node, whitespace too, as its data model has them.
+pub(crate) const XPATH_PARSE: ParseOptions = ParseOptions { ignore_namespaces: false, keep_whitespace_text: true };
+
+fn parse_document<'d>(
+    doc: &'d mut Document,
+    text: &[u8],
+    options: &ParseOptions,
+    function: &str,
+) -> Result<&'d Document> {
+    doc.reparse(text, options).map_err(|e| invalid(format!("{function}: the XML is not well-formed: {e}")))?;
     Ok(doc)
 }
 
@@ -159,7 +166,7 @@ impl ScalarFunctionCallbacks for XPathFunction {
                     &local.cached.as_ref().unwrap().1
                 }
             };
-            let doc = parse_document(&mut local.doc, text, self.name)?;
+            let doc = parse_document(&mut local.doc, text, &XPATH_PARSE, self.name)?;
             let value = expression
                 .evaluate(doc, doc.root())
                 .map_err(|e| invalid(format!("{}: evaluating the XPath expression failed: {e}", self.name)))?;
@@ -465,7 +472,7 @@ impl ScalarFunctionCallbacks for UnaryFunction {
             local.out.clear();
             match self.kind {
                 TextFunction::ToJson => {
-                    let doc = parse_document(&mut local.doc, text, self.name)?;
+                    let doc = parse_document(&mut local.doc, text, &ParseOptions::default(), self.name)?;
                     let root = doc.document_element();
                     local.out.push('{');
                     json_string(doc.name(root), &mut local.out);

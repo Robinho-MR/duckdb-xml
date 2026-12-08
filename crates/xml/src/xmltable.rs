@@ -16,7 +16,7 @@ use duckdb_ext::logical_type::LogicalType;
 use duckdb_ext::scalar_function::{ScalarFunctionCallbacks, ScalarInput};
 use duckdb_ext::vector::{StringT, Vector};
 use duckdb_ext::{Error, Result};
-use xml_format::dom::{Document, ParseOptions};
+use xml_format::dom::Document;
 use xml_format::infer::MappingOptions;
 use xml_format::tokenizer::trim_whitespace;
 use xml_format::xpath::{string_of, to_string, write_xml, XNode, XPath, XValue};
@@ -432,7 +432,7 @@ impl ScalarFunctionCallbacks for XmlTable {
             };
             local
                 .doc
-                .reparse(text, &ParseOptions::default())
+                .reparse(text, &crate::functions::XPATH_PARSE)
                 .map_err(|e| invalid(format!("the XML is not well-formed: {e}")))?;
             let doc = &local.doc;
             let rows = match bind.row_path.evaluate(doc, doc.root()) {

@@ -143,3 +143,9 @@ statement error
 SELECT xml_table(doc, k::VARCHAR, 'id INT') FROM docs
 ----
 the row expression must be a constant VARCHAR
+
+# The string value of a column keeps whitespace between elements
+query I
+SELECT xml_table('<r><p><b>New</b> <i>York</i></p></r>', '/r/p', 'v VARCHAR PATH ''.''')
+----
+[{'v': New York}]

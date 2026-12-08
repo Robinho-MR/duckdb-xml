@@ -48,6 +48,12 @@ fn unify(a: SchemaType, b: SchemaType) -> SchemaType {
     }
 }
 
+/// The width and scale of a `DECIMAL(w,s)` type name.
+fn decimal_precision(name: &str) -> Option<(u32, u32)> {
+    let (width, scale) = name.strip_prefix("DECIMAL(")?.strip_suffix(')')?.split_once(',')?;
+    Some((width.trim().parse().ok()?, scale.trim().parse().ok()?))
+}
+
 impl SchemaType {
     fn varchar() -> SchemaType {
         SchemaType::Scalar("VARCHAR".into())
@@ -263,13 +269,22 @@ impl<'d> Schema<'d> {
                 .and_then(|v| v.trim().parse::<u32>().ok())
         };
         if let SchemaType::Scalar(base_name) = &base {
-            if base_name.starts_with("DECIMAL") {
-                let (digits, fraction) = (facet("totalDigits"), facet("fractionDigits"));
-                if digits.is_some() || fraction.is_some() {
-                    let scale = fraction.unwrap_or(0).min(38);
-                    let width = digits.unwrap_or(38).clamp(scale.max(1), 38);
-                    return SchemaType::Scalar(format!("DECIMAL({width},{scale})"));
-                }
+            if let Some((base_width, base_scale)) = decimal_precision(base_name) {
+                // A restricted base keeps its facets; xs:decimal itself (38,18) has none
+                let restricted = (base_width, base_scale) != (38, 18);
+                let digits = facet("totalDigits").or(restricted.then_some(base_width));
+                let fraction = facet("fractionDigits").or(restricted.then_some(base_scale));
+                let (width, scale) = match (digits, fraction) {
+                    (None, None) => return base,
+                    (Some(digits), Some(fraction)) => (digits, fraction.min(digits)),
+                    (None, Some(fraction)) => (38, fraction),
+                    // Any of the digits may be fraction digits
+                    (Some(digits), None) if digits <= 19 => (2 * digits, digits),
+                    (Some(_), None) => (38, 18),
+                };
+                let scale = scale.min(38);
+                let width = width.clamp(scale.max(1), 38);
+                return SchemaType::Scalar(format!("DECIMAL({width},{scale})"));
             }
         }
         base
@@ -545,6 +560,24 @@ mod tests {
         // The root is the global element nothing refers to, and its records its only child
         assert_eq!(columns(BOOKS, None), expected);
         assert!(schema_columns(BOOKS.as_bytes(), Some("nope"), &MappingOptions::default()).is_err());
+    }
+
+    #[test]
+    fn decimal_precision_facets() {
+        let xsd = r#"<schema xmlns="http://www.w3.org/2001/XMLSchema"><element name="r"><complexType><sequence>
+  <element name="a"><simpleType><restriction base="decimal"><totalDigits value="5"/></restriction></simpleType></element>
+  <element name="b"><simpleType><restriction base="decimal"><fractionDigits value="3"/></restriction></simpleType></element>
+  <element name="c"><simpleType><restriction base="decimal"><totalDigits value="40"/></restriction></simpleType></element>
+  <element name="d" type="Money"/>
+  <element name="e"><simpleType><restriction base="Money"><totalDigits value="6"/></restriction></simpleType></element>
+  <element name="f"><simpleType><restriction base="decimal"><totalDigits value="3"/><fractionDigits value="5"/></restriction></simpleType></element>
+</sequence></complexType></element>
+<simpleType name="Money"><restriction base="decimal"><totalDigits value="10"/><fractionDigits value="2"/></restriction></simpleType>
+</schema>"#;
+        assert_eq!(
+            columns(xsd, Some("r")),
+            "a DECIMAL(10,5), b DECIMAL(38,3), c DECIMAL(38,18), d DECIMAL(10,2), e DECIMAL(6,2), f DECIMAL(3,3)"
+        );
     }
 
     #[test]

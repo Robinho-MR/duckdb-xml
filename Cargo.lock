@@ -375,6 +375,7 @@ dependencies = [
  "duckdb-ext",
  "encoding_rs",
  "flate2",
+ "libc",
  "memchr",
  "xml-format",
  "zstd",

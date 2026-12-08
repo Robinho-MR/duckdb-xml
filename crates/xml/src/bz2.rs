@@ -101,11 +101,50 @@ pub struct ParallelBz2Reader {
     tail: Option<Box<dyn Read + Send>>,
 }
 
+/// The CPUs of the process, as its main thread may run on. A DuckDB worker that opens a file may be pinned to one CPU,
+/// which the threads it spawns would inherit, and which `available_parallelism` would count.
+#[cfg(target_os = "linux")]
+fn process_cpus() -> Option<libc::cpu_set_t> {
+    // SAFETY: a zeroed cpu_set_t is a valid empty set, which sched_getaffinity fills in
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let ok = libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0;
+        ok.then_some(set)
+    }
+}
+
+/// How many decoding threads the process's CPUs support, at most `limit`.
+pub fn decoding_threads(limit: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    if let Some(set) = process_cpus() {
+        // SAFETY: `set` is a valid cpu_set_t
+        let count = unsafe { libc::CPU_COUNT(&set) } as usize;
+        return count.clamp(1, limit);
+    }
+    thread::available_parallelism().map_or(1, |n| n.get()).min(limit)
+}
+
+/// Spawns a thread that may run on any CPU of the process, not only on those of the spawning thread.
+fn spawn_unpinned<F: FnOnce() + Send + 'static>(f: F) {
+    #[cfg(target_os = "linux")]
+    let cpus = process_cpus();
+    thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        if let Some(set) = cpus {
+            // SAFETY: sets the affinity of the calling thread to a valid cpu_set_t; failing leaves it as it was
+            unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
+        }
+        f()
+    });
+}
+
 impl ParallelBz2Reader {
     pub fn new<R: Read + Send + 'static>(raw: R, threads: usize) -> Self {
         let threads = threads.max(1);
         let (result_sender, results) = sync_channel::<Receiver<Decoded>>(threads + 2);
-        thread::spawn(move || cut_streams(raw, threads, result_sender));
+        spawn_unpinned(move || cut_streams(raw, threads, result_sender));
         ParallelBz2Reader { results, pending: None, output: Vec::new(), position: 0, done: false, tail: None }
     }
 
@@ -181,7 +220,7 @@ fn spawn_decoders(threads: usize) -> SyncSender<(Arc<Vec<u8>>, SyncSender<Decode
     let jobs = Arc::new(Mutex::new(jobs));
     for _ in 0..threads {
         let jobs = jobs.clone();
-        thread::spawn(move || loop {
+        spawn_unpinned(move || loop {
             let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
             let Ok((raw, sender)) = job else { return };
             let output = decode_stream(&raw);
@@ -334,5 +373,34 @@ mod tests {
         assert!(ParallelBz2Reader::new(io::Cursor::new(file[..file.len() - 20].to_vec()), 3)
             .read_to_end(&mut out)
             .is_err());
+    }
+
+    /// Threads spawned from a thread pinned to one CPU, as DuckDB's workers may be, still use all of the process's
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpinned_threads() {
+        let all = decoding_threads(usize::MAX);
+        let own_cpus = || unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set), 0);
+            set
+        };
+        thread::spawn(move || {
+            let mut pinned = own_cpus();
+            let first = (0..libc::CPU_SETSIZE as usize).find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &pinned) }).unwrap();
+            unsafe {
+                libc::CPU_ZERO(&mut pinned);
+                libc::CPU_SET(first, &mut pinned);
+                assert_eq!(libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &pinned), 0);
+            }
+            assert_eq!(decoding_threads(usize::MAX), all);
+            let (sender, receiver) = sync_channel(1);
+            spawn_unpinned(move || {
+                let _ = sender.send(unsafe { libc::CPU_COUNT(&own_cpus()) } as usize);
+            });
+            assert_eq!(receiver.recv().unwrap(), all);
+        })
+        .join()
+        .unwrap();
     }
 }

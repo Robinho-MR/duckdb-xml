@@ -1328,10 +1328,16 @@ impl<'d> Compiler<'d> {
                 let mut particles = Vec::new();
                 for child in self.elements_of(id) {
                     if matches!(doc.local_name(child), "element" | "any" | "group" | "sequence" | "choice" | "all") {
-                        particles.push(self.particle(child)?);
+                        // A particle that may not occur is not part of the content model, not even an empty choice
+                        let particle = self.particle(child)?;
+                        if particle.max > 0 {
+                            particles.push(particle);
+                        }
                     }
                 }
                 match kind {
+                    // A choice left with no particles matches empty content, as in Xerces
+                    "choice" if particles.is_empty() => Term::Sequence(particles),
                     "choice" => Term::Choice(particles),
                     "all" => Term::All(particles),
                     _ => Term::Sequence(particles),
@@ -1992,6 +1998,20 @@ mod tests {
         assert!(check(&xsd("xs:hexBinary", "enumeration", "0F"), "<r>0f</r>").is_ok());
         assert!(check(&xsd("xs:base64Binary", "enumeration", "Zm 9v"), "<r>Zm9v</r>").is_ok());
         assert!(check(&xsd("xs:base64Binary", "enumeration", "Zm9v"), "<r>Zm9w</r>").is_err());
+    }
+
+    #[test]
+    fn absent_particle_is_no_choice() {
+        let xsd = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType>
+            <xs:choice><xs:element name="a" minOccurs="0" maxOccurs="0"/><xs:element name="b"/></xs:choice>
+            </xs:complexType></xs:element></xs:schema>"#;
+        assert!(check(xsd, "<r/>").is_err());
+        assert!(check(xsd, "<r><b/></r>").is_ok());
+        assert!(check(xsd, "<r><a/></r>").is_err());
+        let none = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType>
+            <xs:choice minOccurs="2" maxOccurs="2"><xs:element name="a" minOccurs="0" maxOccurs="0"/></xs:choice>
+            </xs:complexType></xs:element></xs:schema>"#;
+        assert!(check(none, "<r/>").is_ok());
     }
 
     #[test]

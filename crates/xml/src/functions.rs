@@ -741,6 +741,40 @@ pub struct ToXmlBind {
     options: MappingOptions,
 }
 
+/// Checks the names a value of type `ty` is written with, as [`value_xml`] would on each value: the fields of its
+/// STRUCTs. The names of MAP keys and inside VARIANTs are only known from the values.
+fn check_to_xml_names(ty: &LogicalType, options: &MappingOptions) -> Result<()> {
+    match ty.id() {
+        LogicalTypeId::Struct => {
+            let prefix = options.attribute_prefix.as_str();
+            for (field, field_type) in ty.struct_children()? {
+                if field != options.value_tag {
+                    let nested = crate::copy::is_nested(field_type.id());
+                    match crate::copy::attribute_name(&field, prefix, nested) {
+                        Some(attribute) if !crate::copy::is_xml_name(attribute) => {
+                            return Err(invalid(format!(
+                                "XML: '{attribute}' is not a valid XML name, for an attribute"
+                            )))
+                        }
+                        Some(_) => {}
+                        None if !crate::copy::is_xml_name(&field)
+                            && field_type.id() != LogicalTypeId::Variant
+                            && !crate::copy::is_json(&field_type) =>
+                        {
+                            return Err(invalid(format!("XML: '{field}' is not a valid XML name, for an element")))
+                        }
+                        None => {}
+                    }
+                }
+                check_to_xml_names(&field_type, options)?;
+            }
+        }
+        LogicalTypeId::List | LogicalTypeId::Array => check_to_xml_names(&ty.list_child()?, options)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Writes `value` as the content of an element named `name` (or as repeated elements for a list).
 /// The type of a value, that of the value inside for a VARIANT.
 fn value_type(value: &Value) -> Result<LogicalType> {
@@ -947,7 +981,11 @@ impl ScalarFunctionCallbacks for ToXml {
         if !crate::copy::is_xml_name(&row_tag) {
             return Err(invalid(format!("to_xml: '{row_tag}' is not an element name")));
         }
-        Ok(ToXmlBind { row_tag, options: MappingOptions::default() })
+        let options = MappingOptions::default();
+        if let Some(argument) = arguments.first() {
+            check_to_xml_names(&argument.logical_type, &options)?;
+        }
+        Ok(ToXmlBind { row_tag, options })
     }
 
     fn init(&self, _bind: &ToXmlBind, _context: &Context) -> Result<()> {
@@ -963,24 +1001,27 @@ impl ScalarFunctionCallbacks for ToXml {
         mut result: Vector<'_>,
     ) -> Result<()> {
         let count = input.row_count()?;
-        let argument = input.arg(0)?;
+        let mut argument = input.arg(0)?;
         let factory = context.factory();
+        let ty = argument.logical_type()?;
+        // A list of rows is wrapped, so that the result is one document
+        let wrap = ty.id() == LogicalTypeId::List;
+        argument.flatten_recursive()?;
+        let node = crate::copy::node(argument, &ty, &bind.options)?;
         let mut strings = Strings::default();
         let mut out = Vec::new();
         for row in 0..count {
-            let value = argument.value_at(row)?;
-            if value.is_null() {
+            if !node.is_valid(row)? {
                 strings.push_null_value();
                 continue;
             }
             out.clear();
-            if value.type_()?.id() == LogicalTypeId::List {
-                // A list of rows: wrap them, so that the result is one document
+            if wrap {
                 out.extend_from_slice(b"<ROWS>");
-                value_xml(factory, &bind.row_tag, &value, &bind.options, None, &mut out)?;
+            }
+            node.write(factory, &bind.row_tag, row, &bind.options, None, &mut out)?;
+            if wrap {
                 out.extend_from_slice(b"</ROWS>");
-            } else {
-                value_xml(factory, &bind.row_tag, &value, &bind.options, None, &mut out)?;
             }
             crate::copy::check_representable(&out)?;
             strings.push(&out);

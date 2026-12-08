@@ -297,7 +297,7 @@ fn write_float(out: &mut Vec<u8>, value: f64) {
 }
 
 /// Typed reads of a column of scalars.
-enum Cells<'a> {
+pub(crate) enum Cells<'a> {
     Varchar(duckdb_ext::vector::Values<'a, StringT>),
     Bool(duckdb_ext::vector::Values<'a, bool>),
     I64(Box<dyn Fn(usize) -> Option<i64> + 'a>),
@@ -502,7 +502,7 @@ fn cell_text(cells: &Cells<'_>, row: usize, attribute: bool, out: &mut Vec<u8>) 
 }
 
 /// How a column (or field, or list element) is written as elements, read straight from its vectors.
-enum Node<'a> {
+pub(crate) enum Node<'a> {
     Leaf(Cells<'a>),
     Struct {
         rows: duckdb_ext::vector::Rows<'a>,
@@ -537,7 +537,7 @@ pub(crate) fn attribute_name<'n>(name: &'n str, prefix: &str, nested: bool) -> O
 }
 
 /// The renderer of a vector, which must be flat (recursively).
-fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> Result<Node<'a>> {
+pub(crate) fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> Result<Node<'a>> {
     Ok(match ty.id() {
         LogicalTypeId::Struct => {
             let prefix = options.attribute_prefix.as_str();
@@ -572,7 +572,7 @@ fn node<'a>(vector: Vector<'a>, ty: &LogicalType, options: &MappingOptions) -> R
 }
 
 impl Node<'_> {
-    fn is_valid(&self, row: usize) -> Result<bool> {
+    pub(crate) fn is_valid(&self, row: usize) -> Result<bool> {
         Ok(match self {
             Node::Leaf(Cells::Generic(vector)) | Node::Generic(vector) => !vector.value_at(row)?.is_null(),
             Node::Leaf(cells) => cell_text(cells, row, false, &mut Vec::new())?,
@@ -606,7 +606,7 @@ impl Node<'_> {
 
     /// Writes row `row` as the content of an element named `name` (or as repeated elements for a list), as
     /// [`value_xml`] writes a value; nothing for NULL.
-    fn write(
+    pub(crate) fn write(
         &self,
         factory: Factory,
         name: &str,

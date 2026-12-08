@@ -701,12 +701,25 @@ impl SimpleType {
             "false" | "0" => Some(false),
             _ => None,
         };
+        // A UTC timezone is written Z, +00:00 or -00:00
+        let utc = |v: &str| match v.strip_suffix("+00:00").or_else(|| v.strip_suffix("-00:00")) {
+            Some(rest) => format!("{rest}Z"),
+            None => v.to_string(),
+        };
         a == b
-            || (self.primitive().is_some_and(Builtin::is_numeric)
-                && self.compare(a, b) == Some(std::cmp::Ordering::Equal))
-            || (self.primitive() == Some(Builtin::Boolean) && boolean(a).is_some() && boolean(a) == boolean(b))
-            || (matches!(self.primitive(), Some(Builtin::Duration | Builtin::Date | Builtin::DateTime | Builtin::Time))
-                && self.compare(a, b) == Some(std::cmp::Ordering::Equal))
+            || match self.primitive() {
+                Some(builtin) if builtin.is_numeric() => self.compare(a, b) == Some(std::cmp::Ordering::Equal),
+                Some(Builtin::Duration | Builtin::Date | Builtin::DateTime | Builtin::Time) => {
+                    self.compare(a, b) == Some(std::cmp::Ordering::Equal)
+                }
+                Some(Builtin::Boolean) => boolean(a).is_some() && boolean(a) == boolean(b),
+                Some(Builtin::HexBinary) => a.eq_ignore_ascii_case(b),
+                Some(Builtin::Base64Binary) => a.bytes().filter(|&c| c != b' ').eq(b.bytes().filter(|&c| c != b' ')),
+                Some(Builtin::GYear | Builtin::GYearMonth | Builtin::GMonth | Builtin::GMonthDay | Builtin::GDay) => {
+                    utc(a) == utc(b)
+                }
+                _ => false,
+            }
     }
 
     /// Whether two texts are the same value of the type, as a fixed value must be.
@@ -1965,6 +1978,11 @@ mod tests {
         assert!(check(&one, "<r>2020-01-01T09:00:00</r>").is_err());
         assert!(check(&xsd("xs:time", "enumeration", "10:00:00.0"), "<r>10:00:00</r>").is_ok());
         assert!(check(&xsd("xs:date", "enumeration", "2020-01-01Z"), "<r>2020-01-01+00:00</r>").is_ok());
+        assert!(check(&xsd("xs:gMonthDay", "enumeration", "--12-25+00:00"), "<r>--12-25Z</r>").is_ok());
+        assert!(check(&xsd("xs:gYear", "enumeration", "2020"), "<r>2020Z</r>").is_err());
+        assert!(check(&xsd("xs:hexBinary", "enumeration", "0F"), "<r>0f</r>").is_ok());
+        assert!(check(&xsd("xs:base64Binary", "enumeration", "Zm 9v"), "<r>Zm9v</r>").is_ok());
+        assert!(check(&xsd("xs:base64Binary", "enumeration", "Zm9v"), "<r>Zm9w</r>").is_err());
     }
 
     #[test]
